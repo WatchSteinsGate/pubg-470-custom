@@ -1,0 +1,4 @@
+bins/
+*.ipa
+*.dylib
+.DS_Store

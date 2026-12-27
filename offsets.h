@@ -1,0 +1,112 @@
+#pragma once
+#include <cstdint>
+
+// PUBG Mobile 4.7.0 (vn.vng.pubgmobile.1 / 21730) - ARM64 iOS
+// Extracted from ShadowTrackerExtra & PxExtObjc
+
+namespace Offsets {
+    // =========================================================
+    // 1. ShadowTrackerExtra Static RVAs (add ASLR slide)
+    // =========================================================
+    constexpr uintptr_t ImageBase          = 0x100000000;
+    constexpr uintptr_t GUObjectArray      = 0x0AAac2E8; // RVA from ImageBase (0x10aaac2e8)
+    constexpr uintptr_t GetGNames          = 0x05231F04; // RVA from ImageBase (0x105231f04) -> TNameEntryArray*
+    constexpr uintptr_t GNamesSingleton    = 0x0A85EE60; // RVA used by GetGNames (0x10a85ee60)
+
+    // =========================================================
+    // 2. UObject / UWorld / ULevel / NetDriver
+    // =========================================================
+    constexpr uintptr_t UObject_ProcessEvent_VIdx = 0x260 / 8; // vtable[76]
+    constexpr uintptr_t UFunction_FuncFlags  = 0x70;
+    constexpr uintptr_t UWorldProxy_World    = 0x78;  // UWorld* inside UWorldProxy (found via GUObjectArray +0x810 -> +0x78)
+    constexpr uintptr_t UWorld_PersistentLevel = 0x30;
+    constexpr uintptr_t UWorld_NetDriver     = 0x38;
+    constexpr uintptr_t UWorld_GameState     = 0x428;
+
+    constexpr uintptr_t UNetDriver_ServerConnection = 0x78;
+    constexpr uintptr_t UNetConnection_PlayerController = 0x30;
+
+    // ULevel encrypted actor list (see 0x273a2cc in PxExtObjc)
+    // Two modes:
+    //   1) Scatter table at [encObj + 0x0] (+0x80 offsets for 8 bytes)
+    //   2) Direct encrypted uint64 at [encObj + 0x8]: each byte transformed by (b - 4) & 0xFF
+    constexpr uintptr_t ULevel_ActorArray_A  = 0xA0;
+    constexpr uintptr_t ULevel_ActorArray_B  = 0x448;
+
+    // =========================================================
+    // 3. APlayerController / APlayerCameraManager
+    // =========================================================
+    constexpr uintptr_t PC_PlayerCameraManager = 0x548;
+    constexpr uintptr_t PC_TeamOrID           = 0x920; // [PC + 0x920]
+    constexpr uintptr_t PC_LobbyWeaponMgr     = 0x3080; // ULobbyWeaponManagerComponent*
+
+    constexpr uintptr_t CamMgr_POV_Location   = 0x530; // FVector (x, y, z)
+    constexpr uintptr_t CamMgr_POV_Rotation   = 0x548; // FRotator (pitch, yaw, roll)
+    constexpr uintptr_t CamMgr_POV_FOV        = 0x554; // float
+
+    // =========================================================
+    // 4. AActor / STExtraBaseCharacter / Mesh / Movement
+    // =========================================================
+    constexpr uintptr_t Actor_bHiddenFlags    = 0xE8;  // uint16 bitfield (bit 0)
+    constexpr uintptr_t Actor_RootComponent   = 0x208; // USceneComponent*
+    constexpr uintptr_t Character_Mesh        = 0x510; // USkeletalMeshComponent*
+
+    constexpr uintptr_t Char_TeamID           = 0x990; // int32
+    constexpr uintptr_t Char_TeamID2          = 0x9A8; // int32
+    constexpr uintptr_t Char_bIsBot_0         = 0xA50; // uint8
+    constexpr uintptr_t Char_bIsBot_1         = 0xA51; // uint8
+    constexpr uintptr_t Char_bIsBot_2         = 0xA69; // uint8
+
+    constexpr uintptr_t Char_Health           = 0xE70; // float
+    constexpr uintptr_t Char_HealthMax        = 0xE74; // float
+    constexpr uintptr_t Char_bDead            = 0xE8C; // uint8 (bit 0)
+    constexpr uintptr_t Char_MovementComp     = 0xEC0; // UCharacterMovementComponent*
+    constexpr uintptr_t CharMove_Velocity     = 0x110; // FVector
+
+    constexpr uintptr_t Char_MoveSpeedComp    = 0x1898; // speed/jump/gravity floats (+0x230, +0x258, +0x2a4, +0x398)
+    constexpr uintptr_t Char_bIsFiring        = 0x18B0; // uint8
+    constexpr uintptr_t Char_PlayerName       = 0x1C98; // FString
+    constexpr uintptr_t Char_HealthKnock      = 0x1CB0; // float
+    constexpr uintptr_t Char_AvatarComp2      = 0x30E0; // UCharacterAvatarComponent2*
+
+    // =========================================================
+    // 5. Camera / iPad View / Weapon / Small Crosshair
+    // =========================================================
+    constexpr uintptr_t Char_ThirdPersonCam   = 0x1DF8; // UCameraComponent*
+    constexpr uintptr_t CameraComp_FOV        = 0x39C;  // float (iPad View!)
+
+    constexpr uintptr_t Char_WeaponMgr        = 0x2768; // UWeaponManagerComponent*
+    constexpr uintptr_t WeaponMgr_CurrWeapon  = 0x5E8;  // ASTExtraShootWeapon*
+
+    constexpr uintptr_t Weapon_ShootEntity    = 0xFB0;  // UShootWeaponEntity* (alt: 0x13B8)
+    constexpr uintptr_t Weapon_ShootEntityAlt = 0x13B8; // UShootWeaponEntity*
+    constexpr uintptr_t Weapon_AttrComp       = 0x13C0; // weapon attribute/recoil subobject
+
+    constexpr uintptr_t ShootEntity_BulletEnt = 0x398;  // UShootWeaponBulletEntity*
+    constexpr uintptr_t Bullet_FireSpeed      = 0x570;  // float
+    constexpr uintptr_t Bullet_Ammo           = 0x658;  // int32
+
+    // Small Crosshair: write {100.0f, 1.0f} (0x0000c842, 0x0000803f) to ShootEntity + 0xD28
+    constexpr uintptr_t ShootEntity_Crosshair = 0xD28;  // 2x float (8 bytes)
+    // Spread/Recoil zeroing targets on ShootEntity (+0xB90..0xC80, +0xD20) & AttrComp (+0x2E8..0x2F0)
+
+    // =========================================================
+    // 6. anogs.framework Antiban / Scanner Offsets (14 Safe)
+    // =========================================================
+    namespace Anogs {
+        constexpr uintptr_t black_module_macho   = 0x1ACC0;
+        constexpr uintptr_t bmc                  = 0x1A5B0;
+        constexpr uintptr_t scan_engine_objvm    = 0x93AE0;
+        constexpr uintptr_t crack_scaner_objvm   = 0x6D2E0;
+        constexpr uintptr_t jailbroken_check     = 0xC1C30;
+        constexpr uintptr_t sysctl_P_TRACED      = 0x3D20C;
+        constexpr uintptr_t debugger_report      = 0x105824;
+        constexpr uintptr_t shell_report         = 0x105C1C;
+        constexpr uintptr_t DoRiskFileTCJTask    = 0x880A0;
+        constexpr uintptr_t sc_protect           = 0x7F804;
+        constexpr uintptr_t ts2_mod              = 0x826E0;
+        constexpr uintptr_t ts2_iih              = 0x8288C;
+        constexpr uintptr_t enable_ios_aac       = 0x83A70;
+        constexpr uintptr_t dyld_enum_180f54     = 0x180F54;
+    }
+}

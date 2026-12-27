@@ -1,0 +1,34 @@
+name: Build iOS ARM64 Dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile CustomCheat.dylib (arm64 iOS)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 \
+            -dynamiclib -fobjc-arc -std=c++17 -O2 \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            -install_name "@executable_path/Frameworks/CustomCheat.dylib" \
+            src/core/ue4_world.cpp \
+            src/core/ue4_names.cpp \
+            src/antiban/antiban.cpp \
+            src/features/features.cpp \
+            src/ui/overlay.mm \
+            -o CustomCheat.dylib
+          ldid -S CustomCheat.dylib || codesign -f -s - CustomCheat.dylib
+          file CustomCheat.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CustomCheat-arm64
+          path: CustomCheat.dylib
