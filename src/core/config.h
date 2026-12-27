@@ -49,12 +49,21 @@ struct MemoryConfig {
     bool speedBoost = false;
 };
 
+struct SkinConfig {
+    bool modSkin = false;
+    int32_t outfitId = 1405628;    // X-Suit / Mythic outfit ID
+    int32_t helmetId = 1501003001; // Lv3 Helmet skin ID
+    int32_t bagId = 1502003001;    // Lv3 Bag skin ID
+    int32_t weaponSkinId = 1101004046; // M416 Glacier / Mythic weapon skin
+};
+
 struct CheatConfig {
     bool menuOpen = true;
-    int activeTab = 0;           // 0 = ESP, 1 = Aim, 2 = Memory, 3 = Security
+    int activeTab = 0;           // 0 = ESP, 1 = Aim, 2 = Memory, 3 = Skin/Misc
     EspConfig esp;
     AimConfig aim;
     MemoryConfig mem;
+    SkinConfig skin;
 };
 
 inline CheatConfig& Get() {

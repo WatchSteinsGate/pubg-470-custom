@@ -12,6 +12,8 @@ struct AimDelta {
 };
 
 void ApplyMemoryFeatures(uintptr_t localPawn);
+void ApplySkinMod(uintptr_t pc, uintptr_t localPawn);
+void ResetGuestAccount();
 AimDelta UpdateInputAimbot(const std::vector<UE4::PlayerSnapshot>& players, float screenW, float screenH, bool touchFiring);
 
 } // namespace Features

@@ -162,7 +162,7 @@ static void InstallTouchAimSwizzle() {
     title.font = [UIFont boldSystemFontOfSize:14.0f];
     [_menuPanel addSubview:title];
 
-    NSArray<NSString *> *tabs = @[@"ESP", @"AIMBOT", @"MEMORY", @"SECURITY"];
+    NSArray<NSString *> *tabs = @[@"ESP", @"AIMBOT", @"MEMORY", @"SKIN/SEC"];
     CGFloat tabW = 80.0f;
     for (NSInteger t = 0; t < 4; ++t) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -208,19 +208,30 @@ static void InstallTouchAimSwizzle() {
     [self addSwitchToPage:2 row:5 tag:305 title:@"No Spread (Weapon Mem)" on:NO];
     [self addSwitchToPage:2 row:6 tag:306 title:@"Speed Boost (Movement Mem)" on:NO];
 
-    // Tab 3: Security / Antiban
-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(6.0f, 8.0f, 320.0f, 180.0f)];
+    // Tab 3: Skin Mod + Guest Reset + Security
+    [self addSwitchToPage:3 row:0 tag:400 title:@"Enable Skin Mod (Outfit/Weapon)" on:NO];
+
+    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    resetBtn.frame = CGRectMake(4.0f, 44.0f, 320.0f, 32.0f);
+    resetBtn.backgroundColor = [UIColor colorWithRed:0.75f green:0.18f blue:0.22f alpha:1.0f];
+    resetBtn.layer.cornerRadius = 6.0f;
+    [resetBtn setTitle:@"Reset Guest Account (Clear Keychain & Cache)" forState:UIControlStateNormal];
+    [resetBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    resetBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
+    [resetBtn addTarget:self action:@selector(onGuestReset:) forControlEvents:UIControlEventTouchUpInside];
+    [_tabPages[3] addSubview:resetBtn];
+
+    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(4.0f, 84.0f, 320.0f, 180.0f)];
     _statusLabel.numberOfLines = 0;
-    _statusLabel.font = [UIFont systemFontOfSize:12.0f];
+    _statusLabel.font = [UIFont systemFontOfSize:11.5f];
     _statusLabel.textColor = [UIColor colorWithWhite:0.9f alpha:1.0f];
     _statusLabel.text =
         @"Antiban Status: 14 Safe anogs Scanners Neutralized\n"
         @"- Queue / Handshake / Report Pipe: INTACT\n"
         @"- Jailbreak / Debugger / dyld Enum: BLOCKED\n"
         @"- ObjVM / Crack / Black-Module Scans: BLOCKED\n\n"
-        @"Safe Mode Recommendation:\n"
-        @"Use ESP + Overlay Crosshair + Input-Level Aimbot\n"
-        @"(FOV <= 90, Smooth >= 6). Avoid No Recoil / Speed.";
+        @"Safe Mode: ESP + Overlay Crosshair + Input-Level\n"
+        @"Aimbot (FOV <= 90, Smooth >= 6). Restart after Guest Reset.";
     [_tabPages[3] addSubview:_statusLabel];
 
     [self selectTab:0];
@@ -297,8 +308,15 @@ static void InstallTouchAimSwizzle() {
         case 304: cfg.mem.noRecoil = sw.isOn; break;
         case 305: cfg.mem.noSpread = sw.isOn; break;
         case 306: cfg.mem.speedBoost = sw.isOn; break;
+
+        case 400: cfg.skin.modSkin = sw.isOn; break;
         default: break;
     }
+}
+
+- (void)onGuestReset:(UIButton *)btn {
+    Features::ResetGuestAccount();
+    [btn setTitle:@"Guest Cleared — Restart App Now" forState:UIControlStateNormal];
 }
 
 - (void)onSlider:(UISlider *)sl {
@@ -317,8 +335,10 @@ static void InstallTouchAimSwizzle() {
     CGFloat h = self.bounds.size.height;
 
     uintptr_t world = UE4::GetGWorld();
+    uintptr_t pc = world ? UE4::GetLocalPlayerController(world) : 0;
     uintptr_t localPawn = world ? UE4::GetLocalPawn(world) : 0;
     if (localPawn) Features::ApplyMemoryFeatures(localPawn);
+    if (pc || localPawn) Features::ApplySkinMod(pc, localPawn);
 
     std::vector<UE4::PlayerSnapshot> players;
     int enemyCount = 0;
