@@ -21,10 +21,11 @@ namespace Antiban {
 
 static bool IsSuspiciousImage(const char* name) {
     if (!name) return false;
+    if (strstr(name, "ShadowTrackerExtra") && !strstr(name, ".dylib")) return false;
     static const char* kHidden[] = {
-        "CustomCheat", "Dobby", "Cydia", "Frida", "Shadow",
-        "Tweak", "AnogsHooks", "PxExtObjc", "MobileSubstrate",
-        "ellekit", "libhooker", "substitute"
+        "CustomCheat", "Dobby", "Cydia", "Frida", "Shadow.dylib",
+        "Shadow.framework", "Tweak", "AnogsHooks", "PxExtObjc",
+        "MobileSubstrate", "ellekit", "libhooker", "substitute"
     };
     for (const char* s : kHidden) {
         if (strcasestr(name, s)) return true;
@@ -59,7 +60,7 @@ static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, voi
 static bool IsBlockedPath(const char* path) {
     if (!path) return false;
     return strstr(path, "unzipmrpcs.data") || strstr(path, "iedsafe") ||
-           strstr(path, "ios.crashsight") || IsSuspiciousImage(path);
+           strstr(path, "ios.crashsight");
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
