@@ -67,7 +67,7 @@ namespace Offsets {
 
     constexpr uintptr_t Char_MoveSpeedComp    = 0x1898; // speed/jump/gravity floats (+0x230, +0x258, +0x2a4, +0x398)
     constexpr uintptr_t Char_bIsFiring        = 0x18B0; // uint8
-    constexpr uintptr_t Char_PlayerName       = 0x1C98; // FString
+    constexpr uintptr_t Char_PlayerName       = 0x960;  // FString (verified 0x277d084 in PxExtObjc)
     constexpr uintptr_t Char_HealthKnock      = 0x1CB0; // float
     constexpr uintptr_t Char_AvatarComp2      = 0x30E0; // UCharacterAvatarComponent2*
     constexpr uintptr_t Char_BackpackComp     = 0xCD0;  // UBackpackComponent*

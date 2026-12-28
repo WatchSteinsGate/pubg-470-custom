@@ -167,12 +167,13 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
         _espBoneLayer   = [self makeShapeLayer:[UIColor colorWithRed:0.98f green:0.92f blue:0.30f alpha:0.95f].CGColor width:1.15f];
         _espHealthLayer = [self makeShapeLayer:[UIColor colorWithRed:0.15f green:0.95f blue:0.35f alpha:0.95f].CGColor width:2.5f];
         _espAlertLayer  = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:0.25f blue:0.22f alpha:0.95f].CGColor width:1.5f];
+        _espAlertLayer.fillColor = [UIColor colorWithRed:1.0f green:0.20f blue:0.20f alpha:0.80f].CGColor;
         _aimFovLayer    = [self makeShapeLayer:[UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:0.85f].CGColor width:1.1f];
 
         _textPool = [NSMutableArray array];
-        for (int i = 0; i < 96; ++i) {
+        for (int i = 0; i < 256; ++i) {
             UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectZero];
-            lbl.font = [UIFont boldSystemFontOfSize:9.5f];
+            lbl.font = [UIFont boldSystemFontOfSize:10.0f];
             lbl.textColor = [UIColor whiteColor];
             lbl.textAlignment = NSTextAlignmentCenter;
             lbl.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -767,24 +768,48 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
     };
 
     if (hasWorld && cfg.player.enabled) {
+        constexpr float DEG2RAD = 3.14159265358979323846f / 180.0f;
         for (const auto& p : players) {
             if (p.offscreenArrow && cfg.player.arrow360) {
-                CGPathAddEllipseInRect(alertPath, nullptr, CGRectMake(p.arrowPos.X - 5, p.arrowPos.Y - 5, 10, 10));
+                float rad = (p.arrowYaw - 90.0f) * DEG2RAD;
+                float cx = p.arrowPos.X;
+                float cy = p.arrowPos.Y;
+                float tipX = cx + std::cosf(rad) * 13.0f;
+                float tipY = cy + std::sinf(rad) * 13.0f;
+                float w1X = cx + std::cosf(rad + 2.45f) * 11.0f;
+                float w1Y = cy + std::sinf(rad + 2.45f) * 11.0f;
+                float w2X = cx + std::cosf(rad - 2.45f) * 11.0f;
+                float w2Y = cy + std::sinf(rad - 2.45f) * 11.0f;
+                CGPathMoveToPoint(alertPath, nullptr, tipX, tipY);
+                CGPathAddLineToPoint(alertPath, nullptr, w1X, w1Y);
+                CGPathAddLineToPoint(alertPath, nullptr, w2X, w2Y);
+                CGPathCloseSubpath(alertPath);
             }
             if (!p.onScreen) continue;
 
-            float topY = p.screenHead.Y;
-            float botY = p.screenFeet.Y;
-            if (botY <= topY + 4.0f) continue;
-            float boxH = botY - topY;
-            float boxW = boxH * 0.52f;
+            float dy = std::fabsf(p.screenFeet.Y - p.screenHead.Y);
+            float topY = p.screenHead.Y - 0.25f * dy;
+            float botY = p.screenFeet.Y + 1.25f * dy;
+            float boxH = fmax(8.0f, botY - topY);
+            float boxW = boxH * 0.7f;
             float leftX = p.screenHead.X - boxW * 0.5f;
+            float rightX = leftX + boxW;
 
             if (cfg.player.box) {
-                CGPathAddRect(boxPath, nullptr, CGRectMake(leftX, topY, boxW, boxH));
+                float cw = boxW * 0.25f;
+                float ch = boxH * 0.25f;
+                AddLineSeg(boxPath, leftX, topY, leftX + cw, topY);
+                AddLineSeg(boxPath, leftX, topY, leftX, topY + ch);
+                AddLineSeg(boxPath, rightX - cw, topY, rightX, topY);
+                AddLineSeg(boxPath, rightX, topY, rightX, topY + ch);
+                AddLineSeg(boxPath, leftX, topY + boxH, leftX + cw, topY + boxH);
+                AddLineSeg(boxPath, leftX, topY + boxH - ch, leftX, topY + boxH);
+                AddLineSeg(boxPath, rightX - cw, topY + boxH, rightX, topY + boxH);
+                AddLineSeg(boxPath, rightX, topY + boxH - ch, rightX, topY + boxH);
             }
             if (cfg.player.line) {
-                AddLineSeg(linePath, W * 0.5f, 40.0f, p.screenHead.X, topY);
+                float lineBot = (p.screenHead.Y > 1.0f) ? (p.screenHead.Y - 30.0f) : 1.0f;
+                AddLineSeg(linePath, W * 0.5f, 34.0f, p.screenHead.X, lineBot);
             }
             if (cfg.player.bone && p.bonesValid) {
                 DrawBoneLink(bonePath, p, UE4::B_HEAD, UE4::B_NECK);
@@ -802,19 +827,27 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
                 DrawBoneLink(bonePath, p, UE4::B_L_THIGH, UE4::B_L_CALF);
                 DrawBoneLink(bonePath, p, UE4::B_L_CALF, UE4::B_L_FOOT);
             }
+            float barW = fmax(68.0f, fmin(140.0f, boxW * 1.12f));
+            float barH = fmax(15.0f, fmin(22.0f, boxH * 0.08f));
+            float barX = p.screenHead.X - barW * 0.5f;
+            float barY = topY - barH - 8.0f;
             if (cfg.player.health) {
                 float pct = fmax(0.0f, fmin(1.0f, p.health / (p.healthMax > 1.0f ? p.healthMax : 100.0f)));
-                AddLineSeg(healthPath, leftX - 4.0f, botY, leftX - 4.0f, botY - boxH * pct);
+                float fillW = barW * pct;
+                CGPathAddRect(healthPath, nullptr, CGRectMake(barX, barY, barW, 4.0f));
+                if (fillW > 1.0f) {
+                    AddLineSeg(healthPath, barX, barY + 2.0f, barX + fillW, barY + 2.0f);
+                }
             }
             if (cfg.player.name || cfg.player.distance) {
                 NSMutableString *s = [NSMutableString string];
                 if (cfg.player.name) [s appendFormat:@"%s", p.name];
                 if (cfg.player.distance) [s appendFormat:@" [%.0fm]", p.distanceMeters];
                 UIColor *c = p.isBot ? [UIColor cyanColor] : (p.isVisible ? [UIColor whiteColor] : [UIColor colorWithRed:1.0f green:0.85f blue:0.35f alpha:1.0f]);
-                pushLabel(p.screenHead.X, topY - 15.0f, 130.0f, 13.0f, s, c);
+                pushLabel(p.screenHead.X, barY - 14.0f, 150.0f, 13.0f, s, c);
             }
             if (cfg.player.weapon && p.weaponName[0]) {
-                pushLabel(p.screenHead.X, botY + 2.0f, 100.0f, 12.0f, [NSString stringWithUTF8String:p.weaponName], [UIColor colorWithRed:1.0f green:0.82f blue:0.35f alpha:1.0f]);
+                pushLabel(p.screenHead.X, topY + boxH + 2.0f, 110.0f, 12.0f, [NSString stringWithUTF8String:p.weaponName], [UIColor colorWithRed:1.0f green:0.82f blue:0.35f alpha:1.0f]);
             }
         }
     }

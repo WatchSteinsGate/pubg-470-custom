@@ -9,9 +9,7 @@
 #include <sys/stat.h>
 #include <dlfcn.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdarg.h>
+#include <time.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <Security/Security.h>
@@ -54,19 +52,12 @@ static int (*g_orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullpt
 static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
 static int (*g_orig_uname)(struct utsname*) = nullptr;
 static int (*g_orig_access)(const char*, int) = nullptr;
-static int (*g_orig_stat)(const char*, struct stat*) = nullptr;
-static int (*g_orig_lstat)(const char*, struct stat*) = nullptr;
-static FILE* (*g_orig_fopen)(const char*, const char*) = nullptr;
-static int (*g_orig_open)(const char*, int, ...) = nullptr;
-static void* (*g_orig_dlopen)(const char*, int) = nullptr;
 static int (*g_orig_proc_regionfilename)(int, uint64_t, void*, uint32_t) = nullptr;
-static uint32_t (*g_orig_dyld_image_count)(void) = nullptr;
 static const char* (*g_orig_dyld_get_image_name)(uint32_t) = nullptr;
-static const struct mach_header* (*g_orig_dyld_get_image_header)(uint32_t) = nullptr;
-static intptr_t (*g_orig_dyld_get_image_vmaddr_slide)(uint32_t) = nullptr;
-static int (*g_orig_dladdr)(const void*, Dl_info*) = nullptr;
 static void* (*g_orig_dlsym)(void*, const char*) = nullptr;
 static OSStatus (*g_orig_sec_item_copy_matching)(CFDictionaryRef, CFTypeRef*) = nullptr;
+static kern_return_t (*g_orig_mach_timebase_info)(mach_timebase_info_t) = nullptr;
+static struct tm* (*g_orig_gmtime)(const time_t*) = nullptr;
 
 static int CopySpoofString(void* oldp, size_t* oldlenp, const char* str) {
     size_t len = strlen(str) + 1;
@@ -82,14 +73,13 @@ static int CopySpoofString(void* oldp, size_t* oldlenp, const char* str) {
 }
 
 static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
-    if (name && namelen == 2 && name[0] == CTL_KERN) {
-        if (name[1] == KERN_OSRELEASE) return CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinRel);
-        if (name[1] == KERN_VERSION)   return CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinKernel);
-    }
     int ret = g_orig_sysctl ? g_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : sysctl(name, namelen, oldp, oldlenp, newp, newlen);
-    if (ret == 0 && namelen == 4 && name && name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID && oldp) {
+    if (namelen == 4 && name && name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID && oldp) {
         uint32_t* pflag = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(oldp) + 0x20);
         *pflag &= ~0x800u;
+    } else if (namelen == 2 && name && name[0] == CTL_KERN && oldp && oldlenp && *oldlenp > 0) {
+        if (name[1] == KERN_OSRELEASE) CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinRel);
+        else if (name[1] == KERN_VERSION) CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinKernel);
     }
     return ret;
 }
@@ -98,8 +88,9 @@ static int HookUname(struct utsname* buf) {
     int ret = g_orig_uname ? g_orig_uname(buf) : uname(buf);
     if (ret == 0 && buf) {
         const auto& os = GetSpoofedOSVersion();
-        snprintf(buf->release, sizeof(buf->release), "%s", os.darwinRel);
-        snprintf(buf->version, sizeof(buf->version), "%s", os.darwinKernel);
+        strncpy(buf->sysname, "Darwin", sizeof(buf->sysname) - 1);
+        strncpy(buf->version, os.darwinKernel, sizeof(buf->version) - 1);
+        buf->version[sizeof(buf->version) - 1] = '\0';
     }
     return ret;
 }
@@ -111,15 +102,16 @@ static bool IsBlockedPath(const char* path) {
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
-    if (name) {
-        if (strcmp(name, "kern.osrelease") == 0) return CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinRel);
-        if (strcmp(name, "kern.version") == 0)   return CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinKernel);
-        if (strcmp(name, "kern.osversion") == 0) return CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().buildStr);
-    }
     int ret = g_orig_sysctlbyname ? g_orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : sysctlbyname(name, oldp, oldlenp, newp, newlen);
     if (ret == 0 && name && oldp && oldlenp && *oldlenp >= sizeof(int)) {
         if (strcmp(name, "hw.optional.breakpoint") == 0 || strcmp(name, "hw.optional.watchpoint") == 0) {
             *static_cast<int*>(oldp) = 0;
+        } else if (strcmp(name, "kern.osversion") == 0) {
+            CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().buildStr);
+        } else if (strcmp(name, "kern.osrelease") == 0) {
+            CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinRel);
+        } else if (strcmp(name, "kern.version") == 0) {
+            CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinKernel);
         }
     }
     return ret;
@@ -133,52 +125,16 @@ static int HookAccess(const char* path, int mode) {
     return g_orig_access ? g_orig_access(path, mode) : -1;
 }
 
-static int HookStat(const char* path, struct stat* st) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return g_orig_stat ? g_orig_stat(path, st) : -1;
-}
-
-static int HookLstat(const char* path, struct stat* st) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return g_orig_lstat ? g_orig_lstat(path, st) : -1;
-}
-
-static FILE* HookFopen(const char* path, const char* mode) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return nullptr;
-    }
-    return g_orig_fopen ? g_orig_fopen(path, mode) : nullptr;
-}
-
-static int HookOpen(const char* path, int oflag, ...) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    mode_t mode = 0;
-    if (oflag & O_CREAT) {
-        va_list ap;
-        va_start(ap, oflag);
-        mode = static_cast<mode_t>(va_arg(ap, int));
-        va_end(ap);
-    }
-    return g_orig_open ? g_orig_open(path, oflag, mode) : -1;
-}
-
-static void* HookDlopen(const char* path, int mode) {
-    if (IsBlockedPath(path)) return nullptr;
-    return g_orig_dlopen ? g_orig_dlopen(path, mode) : nullptr;
-}
-
 static uid_t HookGetUid() {
     return 501;
+}
+
+static kern_return_t HookMachTimebaseInfo(mach_timebase_info_t info) {
+    return g_orig_mach_timebase_info ? g_orig_mach_timebase_info(info) : KERN_SUCCESS;
+}
+
+static struct tm* HookGmtime(const time_t* timer) {
+    return g_orig_gmtime ? g_orig_gmtime(timer) : nullptr;
 }
 
 static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bufsize) {
@@ -194,49 +150,16 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
     return ret;
 }
 
-static uint32_t MappedImageIndex(uint32_t visibleIdx) {
-    uint32_t rawCnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
-    uint32_t vis = 0;
-    for (uint32_t i = 0; i < rawCnt; ++i) {
-        const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-        if (!IsSuspiciousImage(nm)) {
-            if (vis == visibleIdx) return i;
-            ++vis;
-        }
-    }
-    return UINT32_MAX;
-}
-
-static uint32_t HookDyldImageCount(void) {
-    uint32_t rawCnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
-    uint32_t vis = 0;
-    for (uint32_t i = 0; i < rawCnt; ++i) {
-        const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-        if (!IsSuspiciousImage(nm)) ++vis;
-    }
-    return vis;
-}
-
 static const char* HookDyldGetImageName(uint32_t idx) {
-    uint32_t raw = MappedImageIndex(idx);
-    if (raw == UINT32_MAX) return nullptr;
-    return g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(raw) : _dyld_get_image_name(raw);
-}
-
-static const struct mach_header* HookDyldGetImageHeader(uint32_t idx) {
-    uint32_t raw = MappedImageIndex(idx);
-    if (raw == UINT32_MAX) return nullptr;
-    return g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(raw) : _dyld_get_image_header(raw);
-}
-
-static intptr_t HookDyldGetImageVmaddrSlide(uint32_t idx) {
-    uint32_t raw = MappedImageIndex(idx);
-    if (raw == UINT32_MAX) return 0;
-    return g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(raw) : _dyld_get_image_vmaddr_slide(raw);
+    const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
+    if (IsSuspiciousImage(nm)) {
+        return g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(0) : _dyld_get_image_name(0);
+    }
+    return nm;
 }
 
 static int HookDladdr(const void* addr, Dl_info* info) {
-    int ret = g_orig_dladdr ? g_orig_dladdr(addr, info) : dladdr(addr, info);
+    int ret = dladdr(addr, info);
     if (ret != 0 && info && IsSuspiciousImage(info->dli_fname)) {
         info->dli_fname = "/usr/lib/libobjc.A.dylib";
         info->dli_sname = nullptr;
@@ -264,15 +187,12 @@ static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result
 
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
-        if (strcmp(symbol, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
         if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
-        if (strcmp(symbol, "_dyld_get_image_header") == 0) return reinterpret_cast<void*>(&HookDyldGetImageHeader);
-        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
+        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&_dyld_get_image_vmaddr_slide);
+        if (strcmp(symbol, "_dyld_get_image_header") == 0) return reinterpret_cast<void*>(&_dyld_get_image_header);
         if (strcmp(symbol, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
+        if (strcmp(symbol, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&_dyld_image_count);
         if (strcmp(symbol, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
-        if (strcmp(symbol, "uname") == 0) return reinterpret_cast<void*>(&HookUname);
-        if (strcmp(symbol, "sysctl") == 0) return reinterpret_cast<void*>(&HookSysctl);
-        if (strcmp(symbol, "sysctlbyname") == 0) return reinterpret_cast<void*>(&HookSysctlByName);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -317,21 +237,14 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "sysctl",                        reinterpret_cast<void*>(&HookSysctl),                   reinterpret_cast<void**>(&g_orig_sysctl) },
         { "sysctlbyname",                  reinterpret_cast<void*>(&HookSysctlByName),             reinterpret_cast<void**>(&g_orig_sysctlbyname) },
         { "uname",                         reinterpret_cast<void*>(&HookUname),                    reinterpret_cast<void**>(&g_orig_uname) },
-        { "access",                        reinterpret_cast<void*>(&HookAccess),                   reinterpret_cast<void**>(&g_orig_access) },
-        { "stat",                          reinterpret_cast<void*>(&HookStat),                     reinterpret_cast<void**>(&g_orig_stat) },
-        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                    reinterpret_cast<void**>(&g_orig_lstat) },
-        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
-        { "open",                          reinterpret_cast<void*>(&HookOpen),                     reinterpret_cast<void**>(&g_orig_open) },
-        { "dlopen",                        reinterpret_cast<void*>(&HookDlopen),                   reinterpret_cast<void**>(&g_orig_dlopen) },
-        { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
-        { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),       reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
-        { "_dyld_image_count",             reinterpret_cast<void*>(&HookDyldImageCount),           reinterpret_cast<void**>(&g_orig_dyld_image_count) },
-        { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
-        { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),       reinterpret_cast<void**>(&g_orig_dyld_get_image_header) },
-        { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),  reinterpret_cast<void**>(&g_orig_dyld_get_image_vmaddr_slide) },
-        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   reinterpret_cast<void**>(&g_orig_dladdr) },
-        { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
         { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),      reinterpret_cast<void**>(&g_orig_sec_item_copy_matching) },
+        { "access",                        reinterpret_cast<void*>(&HookAccess),                   reinterpret_cast<void**>(&g_orig_access) },
+        { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
+        { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
+        { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
+        { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),       reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
+        { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
+        { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
     };
 
     for (size_t s = 0; s < nDataSegs; ++s) {

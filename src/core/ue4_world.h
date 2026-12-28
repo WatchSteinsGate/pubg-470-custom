@@ -41,6 +41,7 @@ struct PlayerSnapshot {
     bool bonesScreenOk[B_COUNT] = {};
     FVector2D screenFeet;
     FVector2D screenHead;
+    float arrowYaw = 0.0f;
     bool onScreen = false;
     bool bonesValid = false;
     FVector2D arrowPos;

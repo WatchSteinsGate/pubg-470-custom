@@ -75,15 +75,7 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     if (!Mem::IsValidPtr(currWpn)) return;
     if (!UE4Names::IsActorA(currWpn, "STExtraShootWeapon")) return;
 
-    uintptr_t shootEnt = 0;
-    uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
-    if (Mem::IsValidPtr(wpn0)) {
-        uintptr_t sub = Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt);
-        if (Mem::IsValidPtr(sub)) shootEnt = sub;
-    }
-    if (!Mem::IsValidPtr(shootEnt)) {
-        shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
-    }
+    uintptr_t shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
     uintptr_t attr = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_AttrComp);
     if (!Mem::IsValidPtr(shootEnt)) return;
 
@@ -92,26 +84,28 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
         Mem::Write(shootEnt + Offsets::ShootEntity_Crosshair, dev);
     }
 
-    if (mem.noWeaponShake) {
+    if (mem.noWeaponShake && Mem::IsValidPtr(attr)) {
         static const uint8_t zeros[16] = {};
         for (uintptr_t off = 0xB90; off <= 0xC70; off += 0x10) {
             vm_write(mach_task_self(), shootEnt + off, reinterpret_cast<vm_offset_t>(zeros), 16);
         }
         Mem::Write<uint64_t>(shootEnt + 0xC74, 0);
         Mem::Write<uint32_t>(shootEnt + 0xC7C, 0);
-        if (Mem::IsValidPtr(attr)) {
-            Mem::Write<float>(attr + 0x2E8, 0.0f);
-            Mem::Write<float>(attr + 0x2EC, 0.0f);
-            Mem::Write<float>(attr + 0x2F0, 0.0f);
-        }
+        Mem::Write<float>(attr + 0x2E8, 0.0f);
+        Mem::Write<float>(attr + 0x2EC, 0.0f);
+        Mem::Write<float>(attr + 0x2F0, 0.0f);
         Mem::Write<double>(shootEnt + 0xD20, 0.0);
     }
 
     if (mem.hitX) {
-        Mem::Write<float>(shootEnt + Offsets::Bullet_FireSpeed, 300000.0f);
-        uintptr_t bulletEnt = Mem::Read<uintptr_t>(shootEnt + Offsets::ShootEntity_BulletEnt);
+        uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
+        uintptr_t bulletEnt = Mem::IsValidPtr(wpn0) ? Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt) : 0;
         if (Mem::IsValidPtr(bulletEnt)) {
             Mem::Write<float>(bulletEnt + Offsets::Bullet_FireSpeed, 300000.0f);
+        }
+        uintptr_t bulletAlt = Mem::Read<uintptr_t>(shootEnt + Offsets::ShootEntity_BulletEnt);
+        if (Mem::IsValidPtr(bulletAlt)) {
+            Mem::Write<float>(bulletAlt + Offsets::Bullet_FireSpeed, 300000.0f);
         }
     }
 }

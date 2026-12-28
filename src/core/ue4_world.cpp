@@ -334,15 +334,22 @@ static std::vector<WorldObjectSnapshot> g_cachedWorldObjs;
 static uintptr_t g_lastLevel = 0;
 
 static void ComputeOffscreenArrow(const FVector& worldPos, const FMinimalViewInfo& pov,
-    float screenW, float screenH, float radius, FVector2D& outPos)
+    float screenW, float screenH, float radiusCfg, FVector2D& outPos, float& outYawDeg)
 {
     constexpr float DEG2RAD = 3.14159265358979323846f / 180.0f;
     float dy = worldPos.Y - pov.Location.Y;
     float dx = worldPos.X - pov.Location.X;
     float yaw = std::atan2f(dy, dx) / DEG2RAD - pov.Rotation.Yaw;
+    while (yaw > 180.0f) yaw -= 360.0f;
+    while (yaw < -180.0f) yaw += 360.0f;
+    outYawDeg = yaw;
+    float minHalf = (screenW < screenH ? screenW : screenH) * 0.5f - 26.0f;
+    float r = radiusCfg;
+    if (r > minHalf) r = minHalf;
+    if (r < 50.0f) r = 50.0f;
     float rad = (yaw - 90.0f) * DEG2RAD;
-    outPos.X = screenW * 0.5f + std::cosf(rad) * radius;
-    outPos.Y = screenH * 0.5f + std::sinf(rad) * radius;
+    outPos.X = screenW * 0.5f + std::cosf(rad) * r;
+    outPos.Y = screenH * 0.5f + std::sinf(rad) * r;
 }
 
 bool CollectWorld(
@@ -432,12 +439,19 @@ bool CollectWorld(
             uintptr_t movComp = Mem::Read<uintptr_t>(actor + Offsets::Char_MovementComp);
             if (Mem::IsValidPtr(movComp)) snap.velocity = Mem::Read<FVector>(movComp + Offsets::CharMove_Velocity);
 
-            bool feetOk = WorldToScreen(snap.worldPos, pov, screenW, screenH, snap.screenFeet);
-            FVector approxHead = snap.worldPos; approxHead.Z += 72.0f;
-            bool headApproxOk = WorldToScreen(approxHead, pov, screenW, screenH, snap.screenHead);
-            snap.onScreen = feetOk || headApproxOk;
+            bool actorOk = WorldToScreen(snap.worldPos, pov, screenW, screenH, snap.screenFeet);
+            FVector headWorld = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 80.0f };
+            float headVec[3]{};
+            if (UE4Names::GetBoneWorldPos(actor, "Head", headVec)) {
+                headWorld = { headVec[0], headVec[1], headVec[2] };
+            }
+            bool headOk = WorldToScreen(headWorld, pov, screenW, screenH, snap.screenHead);
+            bool inBounds = headOk && actorOk &&
+                snap.screenHead.X >= -40.0f && snap.screenHead.X <= screenW + 40.0f &&
+                snap.screenHead.Y >= -40.0f && snap.screenHead.Y <= screenH + 40.0f;
+            snap.onScreen = inBounds;
 
-            if (needBones && snap.onScreen && snap.distanceMeters <= 220.0f) {
+            if (needBones && snap.onScreen && snap.distanceMeters <= 250.0f) {
                 int validCnt = 0;
                 for (int b = 0; b < B_COUNT; ++b) {
                     if (!cfg.player.bone && b > B_PELVIS) break;
@@ -452,9 +466,9 @@ bool CollectWorld(
                 snap.bonesValid = (validCnt >= 3);
             }
             if (!snap.bonesValid) {
-                snap.bones[B_HEAD] = approxHead;
+                snap.bones[B_HEAD] = headWorld;
                 snap.bones[B_NECK] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 56.0f };
-                snap.bones[B_PELVIS] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 32.0f };
+                snap.bones[B_PELVIS] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 20.0f };
                 snap.bonesScreenOk[B_HEAD] = WorldToScreen(snap.bones[B_HEAD], pov, screenW, screenH, snap.screenBones[B_HEAD]);
                 snap.bonesScreenOk[B_NECK] = WorldToScreen(snap.bones[B_NECK], pov, screenW, screenH, snap.screenBones[B_NECK]);
                 snap.bonesScreenOk[B_PELVIS] = WorldToScreen(snap.bones[B_PELVIS], pov, screenW, screenH, snap.screenBones[B_PELVIS]);
@@ -464,11 +478,11 @@ bool CollectWorld(
                 snap.isVisible = UE4Names::LineOfSightTo(pc, actor);
             }
 
-            if (cfg.player.arrow360 && (!snap.onScreen ||
-                snap.screenHead.X < 0 || snap.screenHead.X > screenW ||
-                snap.screenHead.Y < 0 || snap.screenHead.Y > screenH)) {
-                ComputeOffscreenArrow(snap.worldPos, pov, screenW, screenH, cfg.player.arrowRadius, snap.arrowPos);
-                snap.offscreenArrow = true;
+            if (cfg.player.arrow360 && !snap.onScreen) {
+                ComputeOffscreenArrow(snap.worldPos, pov, screenW, screenH, cfg.player.arrowRadius, snap.arrowPos, snap.arrowYaw);
+                if (std::fabsf(snap.arrowYaw) > 40.0f) {
+                    snap.offscreenArrow = true;
+                }
             }
             outPlayers.push_back(snap);
         } else if (wantSlowScan && ctype != CA_OTHER) {

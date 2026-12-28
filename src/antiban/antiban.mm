@@ -204,43 +204,12 @@ bool ApplySafeAnogsPatches() {
 // ============================================================================
 // ObjC Spoofers (UIDevice / ASIdentifierManager / NSProcessInfo) & Cleaner
 // ============================================================================
-struct OSVerStruct { long major; long minor; long patch; };
-
-static id g_spoofedVendorUUID = nil;
-
 static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
-    if (!g_spoofedVendorUUID) {
-        Class cls = objc_getClass("NSUUID");
-        id u = reinterpret_cast<id(*)(id, SEL)>(objc_msgSend)(cls, sel_registerName("UUID"));
-        if (u) CFRetain(reinterpret_cast<CFTypeRef>(u));
-        g_spoofedVendorUUID = u;
-    }
-    return g_spoofedVendorUUID;
+    return nil;
 }
 
 static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {
     return nil;
-}
-
-static OSVerStruct HookOperatingSystemVersion(id /*self*/, SEL /*_cmd*/) {
-    const auto& os = GetSpoofedOSVersion();
-    return { os.major, os.minor, os.patch };
-}
-
-static id HookOperatingSystemVersionString(id /*self*/, SEL /*_cmd*/) {
-    const auto& os = GetSpoofedOSVersion();
-    char buf[96];
-    snprintf(buf, sizeof(buf), "Version %s (Build %s)", os.versionStr, os.buildStr);
-    Class strCls = objc_getClass("NSString");
-    return reinterpret_cast<id(*)(id, SEL, const char*)>(objc_msgSend)(
-        strCls, sel_registerName("stringWithUTF8String:"), buf);
-}
-
-static id HookSystemVersion(id /*self*/, SEL /*_cmd*/) {
-    const auto& os = GetSpoofedOSVersion();
-    Class strCls = objc_getClass("NSString");
-    return reinterpret_cast<id(*)(id, SEL, const char*)>(objc_msgSend)(
-        strCls, sel_registerName("stringWithUTF8String:"), os.versionStr);
 }
 
 static void InstallObjCSpoofers() {
@@ -248,21 +217,13 @@ static void InstallObjCSpoofers() {
         if (Method m = class_getInstanceMethod(devCls, sel_registerName("identifierForVendor"))) {
             method_setImplementation(m, reinterpret_cast<IMP>(&HookIdentifierForVendor));
         }
-        if (Method m = class_getInstanceMethod(devCls, sel_registerName("systemVersion"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookSystemVersion));
+        if (Method m = class_getInstanceMethod(devCls, sel_registerName("advertisingIdentifier"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
         }
     }
     if (Class idMgr = objc_getClass("ASIdentifierManager")) {
         if (Method m = class_getInstanceMethod(idMgr, sel_registerName("advertisingIdentifier"))) {
             method_setImplementation(m, reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
-        }
-    }
-    if (Class procCls = objc_getClass("NSProcessInfo")) {
-        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersion"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookOperatingSystemVersion));
-        }
-        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersionString"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookOperatingSystemVersionString));
         }
     }
 }
