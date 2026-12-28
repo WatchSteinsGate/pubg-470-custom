@@ -279,36 +279,78 @@ void ResetGuestAccount() {
     ];
     for (id secClass in secClasses) {
         SecItemDelete((__bridge CFDictionaryRef)@{ (__bridge id)kSecClass : secClass });
+        SecItemDelete((__bridge CFDictionaryRef)@{
+            (__bridge id)kSecClass : secClass,
+            (__bridge id)kSecAttrSynchronizable : (__bridge id)kSecAttrSynchronizableAny
+        });
     }
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
     if (bundleId) {
         [[NSUserDefaults standardUserDefaults] removePersistentDomainForName:bundleId];
         [[NSUserDefaults standardUserDefaults] synchronize];
     }
+    [NSUserDefaults resetStandardUserDefaults];
+
     NSHTTPCookieStorage *cs = [NSHTTPCookieStorage sharedHTTPCookieStorage];
     for (NSHTTPCookie *ck in [cs.cookies copy]) [cs deleteCookie:ck];
+    [[NSURLCache sharedURLCache] removeAllCachedResponses];
 
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *home = NSHomeDirectory();
-    NSArray<NSString *> *subDirs = @[
-        @"Library/Preferences", @"Library/Caches", @"Library/Cookies",
-        @"Library/WebKit", @"Library/Application Support", @"tmp"
+    NSArray<NSString *> *wipeDirs = @[
+        @"Library/Preferences",
+        @"Library/Caches",
+        @"Library/Cookies",
+        @"Library/WebKit",
+        @"Library/Application Support",
+        @"Library/HTTPStorages",
+        @"Library/Saved Application State",
+        @"Library/SplashBoard",
+        @"tmp"
     ];
-    for (NSString *rel in subDirs) {
+    for (NSString *rel in wipeDirs) {
         NSString *dir = [home stringByAppendingPathComponent:rel];
-        NSDirectoryEnumerator *en = [fm enumeratorAtPath:dir];
-        for (NSString *file in en) {
-            NSString *full = [dir stringByAppendingPathComponent:file];
-            NSString *low = file.lowercaseString;
-            if ([rel isEqualToString:@"Library/WebKit"] || [rel isEqualToString:@"Library/Cookies"] ||
-                [low hasSuffix:@".sqlite"] || [low hasSuffix:@".sqlite3"] || [low hasSuffix:@".db"] ||
-                [low hasSuffix:@".sqlite-wal"] || [low hasSuffix:@".sqlite-shm"] ||
-                [low hasSuffix:@"-wal"] || [low hasSuffix:@"-shm"] || [low hasSuffix:@".realm"] ||
-                [low hasSuffix:@".coredata"] || [low hasSuffix:@".plist"] || [low containsString:@"ano"] ||
-                [low containsString:@"tss"] || [low containsString:@"guest"]) {
-                [fm removeItemAtPath:full error:nil];
-            }
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *item in items) {
+            [fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:nil];
         }
+    }
+
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                     ?: [home stringByAppendingPathComponent:@"Documents"];
+    NSArray<NSString *> *docTargets = @[
+        @"ano_tmp", @"tss_tmp", @"mmkv", @"MSDK", @"iTop", @"GCloud",
+        @"Beacon", @"Bugly", @"CrashSight", @"unzipmrpcs.data", @"iedsafe", @"ios.crashsight",
+        @"ShadowTrackerExtra/Saved/SaveGames",
+        @"ShadowTrackerExtra/Saved/RoleInfo",
+        @"ShadowTrackerExtra/Saved/Config",
+        @"ShadowTrackerExtra/Saved/Logs"
+    ];
+    for (NSString *sub in docTargets) {
+        [fm removeItemAtPath:[docs stringByAppendingPathComponent:sub] error:nil];
+    }
+
+    NSMutableArray<NSString *> *toRemove = [NSMutableArray array];
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:docs];
+    for (NSString *rel in en) {
+        NSString *low = rel.lowercaseString;
+        if ([low containsString:@"/paks"] || [low hasPrefix:@"paks"] ||
+            [low containsString:@"downloadedpaks"] || [low containsString:@"/content/"]) {
+            continue;
+        }
+        if ([low hasSuffix:@".sqlite"] || [low hasSuffix:@".sqlite3"] || [low hasSuffix:@".db"] ||
+            [low hasSuffix:@".sqlite-wal"] || [low hasSuffix:@".sqlite-shm"] ||
+            [low hasSuffix:@"-wal"] || [low hasSuffix:@"-shm"] || [low hasSuffix:@".realm"] ||
+            [low hasSuffix:@".coredata"] || [low hasSuffix:@".plist"] || [low hasSuffix:@".mmkv"] ||
+            [low hasSuffix:@".crc"] || [low containsString:@"guest"] || [low containsString:@"msdk"] ||
+            [low containsString:@"itop"] || [low containsString:@"gcloud"] || [low containsString:@"openid"] ||
+            [low containsString:@"token"] || [low containsString:@"account"] ||
+            [low containsString:@"ano"] || [low containsString:@"tss"]) {
+            [toRemove addObject:[docs stringByAppendingPathComponent:rel]];
+        }
+    }
+    for (NSString *path in toRemove) {
+        [fm removeItemAtPath:path error:nil];
     }
 }
 

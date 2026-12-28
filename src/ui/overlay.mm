@@ -610,7 +610,10 @@ typedef void (^CycleBlock)(int idx);
 
 - (void)onCleanAppData:(UIButton *)sender {
     Features::ResetGuestAccount();
-    [sender setTitle:@"Cleaned! Restart game" forState:UIControlStateNormal];
+    [sender setTitle:@"Cleaned! Restarting..." forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        exit(0);
+    });
 }
 
 - (void)populateSkinTab:(UIScrollView *)p {
