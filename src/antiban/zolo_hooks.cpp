@@ -7,6 +7,8 @@
 #include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <Security/Security.h>
+#include <CoreFoundation/CoreFoundation.h>
 #include <cstring>
 #include <cctype>
 
@@ -30,7 +32,9 @@ static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = 
 static int (*g_orig_access)(const char*, int) = nullptr;
 static int (*g_orig_proc_regionfilename)(int, uint64_t, void*, uint32_t) = nullptr;
 static const char* (*g_orig_dyld_get_image_name)(uint32_t) = nullptr;
+static int (*g_orig_dladdr)(const void*, Dl_info*) = nullptr;
 static void* (*g_orig_dlsym)(void*, const char*) = nullptr;
+static OSStatus (*g_orig_sec_item_copy_matching)(CFDictionaryRef, CFTypeRef*) = nullptr;
 
 static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
     int ret = g_orig_sysctl ? g_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : -1;
@@ -78,9 +82,37 @@ static const char* HookDyldGetImageName(uint32_t idx) {
     return name;
 }
 
+static int HookDladdr(const void* addr, Dl_info* info) {
+    int ret = g_orig_dladdr ? g_orig_dladdr(addr, info) : 0;
+    if (ret != 0 && info && IsSuspiciousImage(info->dli_fname)) {
+        info->dli_fname = "/usr/lib/libobjc.A.dylib";
+        info->dli_sname = nullptr;
+        info->dli_saddr = nullptr;
+    }
+    return ret;
+}
+
+static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result) {
+    if (query) {
+        CFStringRef desc = CFCopyDescription(query);
+        if (desc) {
+            char buf[512] = {};
+            if (CFStringGetCString(desc, buf, sizeof(buf), kCFStringEncodingUTF8)) {
+                if (strstr(buf, "com.apple.itunes") || strstr(buf, "UDID")) {
+                    CFRelease(desc);
+                    return errSecItemNotFound;
+                }
+            }
+            CFRelease(desc);
+        }
+    }
+    return g_orig_sec_item_copy_matching ? g_orig_sec_item_copy_matching(query, result) : errSecItemNotFound;
+}
+
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
+        if (strcmp(symbol, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
         if (strcmp(symbol, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : nullptr;
@@ -129,7 +161,9 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "getuid",               reinterpret_cast<void*>(&HookGetUid),              nullptr },
         { "proc_regionfilename",  reinterpret_cast<void*>(&HookProcRegionFilename),  reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
         { "_dyld_get_image_name", reinterpret_cast<void*>(&HookDyldGetImageName),    reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
+        { "dladdr",               reinterpret_cast<void*>(&HookDladdr),              reinterpret_cast<void**>(&g_orig_dladdr) },
         { "dlsym",                reinterpret_cast<void*>(&HookDlsym),               reinterpret_cast<void**>(&g_orig_dlsym) },
+        { "SecItemCopyMatching",  reinterpret_cast<void*>(&HookSecItemCopyMatching), reinterpret_cast<void**>(&g_orig_sec_item_copy_matching) },
     };
 
     for (size_t s = 0; s < nDataSegs; ++s) {
@@ -169,9 +203,10 @@ void InstallZoloCHooks(uintptr_t anogsBase) {
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; ++i) {
         const struct mach_header* mh = _dyld_get_image_header(i);
-        if (reinterpret_cast<uintptr_t>(mh) == anogsBase) {
+        const char* name = _dyld_get_image_name(i);
+        if (reinterpret_cast<uintptr_t>(mh) == anogsBase ||
+            (name && strstr(name, "ShadowTrackerExtra") && !strstr(name, ".dylib"))) {
             RebindInImage(mh, _dyld_get_image_vmaddr_slide(i));
-            break;
         }
     }
 }
