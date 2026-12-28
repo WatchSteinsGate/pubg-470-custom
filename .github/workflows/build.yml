@@ -20,7 +20,7 @@ jobs:
             -install_name "@executable_path/Frameworks/CustomCheat.dylib" \
             src/core/ue4_world.cpp \
             src/core/ue4_names.cpp \
-            src/antiban/antiban.cpp \
+            src/antiban/antiban.mm \
             src/antiban/zolo_hooks.cpp \
             src/features/features.mm \
             src/ui/overlay.mm \

@@ -3,12 +3,14 @@
 
 namespace Antiban {
 
-// Applies the 14 verified safe scanner/anti-debug/dyld-enum patches,
-// activates all 112 Zolo anogs.__HOOK_DATA slots, and installs
-// Zolo's C/dyld/sysctl/access/proc_regionfilename/getuid hooks.
+// Call immediately from dylib constructor to hook anogs.__HOOK_DATA, C/dyld/sysctl
+// symbols, ObjC device/OS spoofers, and register dynamic image add callback.
+void InitOnLoad();
+
+// Re-apply anogs hooks & symbol rebinding across currently loaded images.
 bool ApplySafeAnogsPatches();
 
-// Zolo's UE4 AntiCheat component zeroing (MoveAntiCheat, BulletHitInfoUpload, WeaponAntiCheat).
+// Zero UE4 AntiCheat components safely with class validation.
 void ZeroUE4AntiCheat(uintptr_t localPawn);
 
 } // namespace Antiban

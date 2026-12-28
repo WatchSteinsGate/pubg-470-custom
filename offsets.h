@@ -18,6 +18,8 @@ namespace Offsets {
     // =========================================================
     constexpr uintptr_t UObject_ProcessEvent_VIdx = 0x260 / 8; // vtable[76]
     constexpr uintptr_t UFunction_FuncFlags  = 0x70;
+    constexpr uintptr_t UStruct_SuperStruct  = 0x40;
+    constexpr uintptr_t UObject_ClassPrivate = 0x10;
     constexpr uintptr_t UWorldProxy_World    = 0x78;  // UWorld* inside UWorldProxy (found via GUObjectArray +0x810 -> +0x78)
     constexpr uintptr_t UWorld_PersistentLevel = 0x30;
     constexpr uintptr_t UWorld_NetDriver     = 0x38;
@@ -68,9 +70,10 @@ namespace Offsets {
     constexpr uintptr_t Char_PlayerName       = 0x1C98; // FString
     constexpr uintptr_t Char_HealthKnock      = 0x1CB0; // float
     constexpr uintptr_t Char_AvatarComp2      = 0x30E0; // UCharacterAvatarComponent2*
+    constexpr uintptr_t Char_BackpackComp     = 0xCD0;  // UBackpackComponent*
 
     // =========================================================
-    // 5. Camera / iPad View / Weapon / Small Crosshair
+    // 5. Camera / iPad View / Weapon / Items / Vehicles / Skins
     // =========================================================
     constexpr uintptr_t Char_ThirdPersonCam   = 0x1DF8; // UCameraComponent*
     constexpr uintptr_t CameraComp_FOV        = 0x39C;  // float (iPad View!)
@@ -81,14 +84,31 @@ namespace Offsets {
     constexpr uintptr_t Weapon_ShootEntity    = 0xFB0;  // UShootWeaponEntity* (alt: 0x13B8)
     constexpr uintptr_t Weapon_ShootEntityAlt = 0x13B8; // UShootWeaponEntity*
     constexpr uintptr_t Weapon_AttrComp       = 0x13C0; // weapon attribute/recoil subobject
+    constexpr uintptr_t Weapon_ItemID         = 0x604;  // fallback int32 item/define ID
 
     constexpr uintptr_t ShootEntity_BulletEnt = 0x398;  // UShootWeaponBulletEntity*
     constexpr uintptr_t Bullet_FireSpeed      = 0x570;  // float
     constexpr uintptr_t Bullet_Ammo           = 0x658;  // int32
-
-    // Small Crosshair: write {100.0f, 1.0f} (0x0000c842, 0x0000803f) to ShootEntity + 0xD28
     constexpr uintptr_t ShootEntity_Crosshair = 0xD28;  // 2x float (8 bytes)
-    // Spread/Recoil zeroing targets on ShootEntity (+0xB90..0xC80, +0xD20) & AttrComp (+0x2E8..0x2F0)
+
+    constexpr uintptr_t PickUp_ItemID         = 0x758;  // PickUpWrapperActor item ID
+    constexpr uintptr_t PickUp_ItemIDAlt      = 0x5FC;  // fallback item ID
+    constexpr uintptr_t TombBox_Type          = 0x641;  // 7=LootBox, 1=Airdrop, 0=TombBox
+    constexpr uintptr_t TombBox_Instigator    = 0x5F8;  // APawn* / killer character
+    constexpr uintptr_t TombBox_WeaponID      = 0x604;  // weapon define ID
+    constexpr uintptr_t TombBox_AvatarComp    = 0x718;  // box avatar component
+    constexpr uintptr_t TombBox_AvatarVIdx    = 0xBF;   // ChangeItemAvatar vtable index (0x5f8)
+    constexpr uintptr_t Vehicle_SubComp       = 0xBE8;  // non-null vehicle state comp
+    constexpr uintptr_t Vehicle_Type          = 0x70D;  // uint8 (1..51)
+    constexpr uintptr_t LobbyVeh_SkinComp     = 0x570;  // ULobbyVehicle skin component
+    constexpr uintptr_t CharMove_VehAvatar    = 0x1528; // UVehicleAvatarComponent*
+
+    constexpr uintptr_t AvatarComp2_SlotsData = 0x440;  // TArray data ptr (stride 0x3C)
+    constexpr uintptr_t AvatarComp2_SlotsCnt  = 0x448;  // int32 count
+    constexpr uintptr_t AvatarComp2_SlotStride = 0x3C;
+    constexpr uintptr_t LobbyWpnMgr_Data      = 0x3F0;  // TArray data ptr (stride 0x50)
+    constexpr uintptr_t LobbyWpnMgr_Cnt       = 0x3F8;
+    constexpr uintptr_t LobbyWpnMgr_Stride    = 0x50;
 
     // =========================================================
     // 6. anogs.framework Antiban / Scanner Offsets (14 Safe)

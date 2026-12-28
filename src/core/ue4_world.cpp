@@ -2,16 +2,25 @@
 #include "ue4_names.h"
 #include "config.h"
 #include <cstring>
+#include <cstdio>
+#include <cmath>
+#include <unordered_map>
 
 namespace UE4 {
 
 static uintptr_t g_gameBase = 0;
 static int32_t g_worldProxyIdx = -1;
 
+static const char* kBoneNames[B_COUNT] = {
+    "Head", "neck_01", "pelvis",
+    "upperarm_r", "lowerarm_r", "hand_r",
+    "upperarm_l", "lowerarm_l", "hand_l",
+    "thigh_r", "calf_r", "foot_r",
+    "thigh_l", "calf_l", "foot_l"
+};
+
 uintptr_t GetGameBase() {
-    if (!g_gameBase) {
-        g_gameBase = Mem::GetImageBase("ShadowTrackerExtra");
-    }
+    if (!g_gameBase) g_gameBase = Mem::GetImageBase("ShadowTrackerExtra");
     return g_gameBase;
 }
 
@@ -26,10 +35,8 @@ static uintptr_t ResolveWorldFromProxy(uintptr_t obj) {
 uintptr_t GetGWorld() {
     uintptr_t base = GetGameBase();
     if (!base) return 0;
-
     uintptr_t objArrayPtr = Mem::Read<uintptr_t>(base + Offsets::GUObjectArray);
     if (!Mem::IsValidPtr(objArrayPtr)) return 0;
-
     uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
     int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
     if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return 0;
@@ -37,9 +44,7 @@ uintptr_t GetGWorld() {
     if (g_worldProxyIdx >= 0 && g_worldProxyIdx < count) {
         uintptr_t cachedObj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(g_worldProxyIdx) * 0x18);
         uintptr_t w = ResolveWorldFromProxy(cachedObj);
-        if (w && Mem::IsValidPtr(Mem::Read<uintptr_t>(w + Offsets::UWorld_PersistentLevel))) {
-            return w;
-        }
+        if (w && Mem::IsValidPtr(Mem::Read<uintptr_t>(w + Offsets::UWorld_PersistentLevel))) return w;
         g_worldProxyIdx = -1;
     }
 
@@ -67,7 +72,6 @@ uintptr_t GetLocalPlayerController(uintptr_t world) {
 uintptr_t GetLocalPawn(uintptr_t world) {
     uintptr_t pc = GetLocalPlayerController(world);
     if (!pc) return 0;
-    // AController::AcknowledgedPawn / Pawn (fallback via PC + 0x518 or Actor array team/root match)
     uintptr_t pawn = Mem::Read<uintptr_t>(pc + 0x518);
     if (Mem::IsValidPtr(pawn) && Mem::IsValidPtr(Mem::Read<uintptr_t>(pawn + Offsets::Actor_RootComponent))) {
         return pawn;
@@ -95,8 +99,7 @@ static uintptr_t DecryptArrayPtr(uintptr_t encObj) {
         if (!Mem::SafeRead(a + 0x80, idx, sizeof(idx))) return 0;
         uint64_t ptr = 0;
         for (int k = 0; k < 8; ++k) {
-            uint8_t byteVal = Mem::Read<uint8_t>(a + idx[k]);
-            ptr |= static_cast<uint64_t>(byteVal) << (k * 8);
+            ptr |= static_cast<uint64_t>(Mem::Read<uint8_t>(a + idx[k])) << (k * 8);
         }
         return static_cast<uintptr_t>(ptr);
     }
@@ -117,9 +120,7 @@ bool DecryptActorArray(uintptr_t level, std::vector<uintptr_t>& outActors) {
     if (!Mem::IsValidPtr(level)) return false;
 
     uintptr_t arrPtr = DecryptArrayPtr(level + Offsets::ULevel_ActorArray_A);
-    if (!Mem::IsValidPtr(arrPtr)) {
-        arrPtr = DecryptArrayPtr(level + Offsets::ULevel_ActorArray_B);
-    }
+    if (!Mem::IsValidPtr(arrPtr)) arrPtr = DecryptArrayPtr(level + Offsets::ULevel_ActorArray_B);
     if (!Mem::IsValidPtr(arrPtr)) return false;
 
     TArrayRaw arr = Mem::Read<TArrayRaw>(arrPtr);
@@ -151,9 +152,182 @@ static void ReadFString(uintptr_t fstringAddr, char* out, size_t maxLen) {
     out[j] = '\0';
 }
 
-bool CollectPlayers(float screenW, float screenH, std::vector<PlayerSnapshot>& outPlayers, int& outEnemyCount) {
+static const char* LookupWeaponName(int32_t id) {
+    switch (id) {
+        case 101001: return "AKM"; case 101002: return "M16A4"; case 101003: return "SCAR-L";
+        case 101004: return "M416"; case 101005: return "Groza"; case 101006: return "AUG";
+        case 101007: return "QBZ"; case 101008: return "M762"; case 101009: return "Mk47";
+        case 101010: return "G36C"; case 101012: return "HoneyBadger"; case 101100: return "FAMAS";
+        case 102001: return "UZI"; case 102002: return "UMP"; case 102003: return "Vector";
+        case 102004: return "Thompson"; case 102005: return "Bizon"; case 102007: return "MP5K";
+        case 103001: return "Kar98k"; case 103002: return "M24"; case 103003: return "AWM";
+        case 103004: return "Win94"; case 103005: return "SKS"; case 103006: return "VSS";
+        case 103007: return "Mini14"; case 103008: return "MK14"; case 103009: return "SLR";
+        case 103010: return "QBU"; case 104001: return "S686"; case 104002: return "S1897";
+        case 104003: return "S12K"; case 104004: return "DBS"; case 104101: return "M1014"; case 104102: return "NS2000";
+        case 105001: return "M249"; case 105002: return "DP-28"; case 105010: return "MG3";
+        case 106001: return "P92"; case 106002: return "P1911"; case 106003: return "R1895";
+        case 106004: return "P18C"; case 106005: return "R45"; case 106006: return "Sawed-off";
+        case 106007: return "Flare"; case 106010: return "Deagle";
+        case 107001: return "Crossbow";
+        case 108001: return "Machete"; case 108002: return "Crowbar";
+        case 108003: return "Sickle"; case 108004: return "Pan";
+        default: return nullptr;
+    }
+}
+
+static bool FilterAndLabelItem(int32_t id, const Config::ItemEspConfig& ic, char* outLbl, size_t n, uint32_t& col) {
+    const char* w = LookupWeaponName(id);
+    if (w) {
+        int cat = id / 1000;
+        bool on = false;
+        if (cat == 101) { on = ic.ar; col = 0xFF64B5F6; }
+        else if (cat == 103) { on = ic.srDmr; col = 0xFFFF5252; }
+        else if (cat == 102) { on = ic.smg; col = 0xFFFFB74D; }
+        else if (cat == 104) { on = ic.shotgun; col = 0xFFFF8A65; }
+        else if (cat == 105) { on = ic.lmg; col = 0xFFFFD54F; }
+        else if (cat == 106) { on = ic.pistol; col = 0xFFBDBDBD; }
+        else if (cat == 107) { on = ic.srDmr; col = 0xFFAED581; }
+        else if (cat == 108) { on = ic.melee; col = 0xFFB0BEC5; }
+        if (!on) return false;
+        std::snprintf(outLbl, n, "%s", w);
+        return true;
+    }
+    const char* nm = nullptr;
+    bool on = false;
+    col = 0xFFE0E0E0;
+    switch (id) {
+        case 301001: nm = "9mm"; on = ic.ammo9mm; col = 0xFFFFF59D; break;
+        case 302001: nm = "7.62mm"; on = ic.ammo762; col = 0xFFFFCC80; break;
+        case 303001: nm = "5.56mm"; on = ic.ammo556; col = 0xFFA5D6A7; break;
+        case 304001: nm = "12G"; on = ic.ammo12g; col = 0xFFFFAB91; break;
+        case 305001: nm = ".45 ACP"; on = ic.ammo45; col = 0xFFCE93D8; break;
+        case 306001: nm = "300 Mag"; on = ic.ammo300; col = 0xFFFF5252; break;
+        case 307001: nm = "Bolt"; on = ic.ammoBolt; col = 0xFFB0BEC5; break;
+        case 203001: nm = "Red Dot"; on = ic.scopeRedDot; col = 0xFF80DEEA; break;
+        case 203002: nm = "Holo"; on = ic.scopeHolo; col = 0xFF80DEEA; break;
+        case 203003: nm = "2x"; on = ic.scope2x; col = 0xFF4DD0E1; break;
+        case 203014: nm = "3x"; on = ic.scope3x; col = 0xFF4DD0E1; break;
+        case 203004: nm = "4x"; on = ic.scope4x; col = 0xFF26C6DA; break;
+        case 203015: nm = "6x"; on = ic.scope6x; col = 0xFF00BCD4; break;
+        case 203005: nm = "8x"; on = ic.scope8x; col = 0xFFFF4081; break;
+        case 601001: nm = "Drink"; on = ic.heal; col = 0xFF81C784; break;
+        case 601002: nm = "Adren"; on = ic.heal; col = 0xFF66BB6A; break;
+        case 601003: nm = "Pills"; on = ic.heal; col = 0xFF81C784; break;
+        case 601004: nm = "Bandage"; on = ic.heal; col = 0xFFA5D6A7; break;
+        case 601005: nm = "First Aid"; on = ic.heal; col = 0xFF4CAF50; break;
+        case 601006: nm = "Med Kit"; on = ic.heal; col = 0xFF00E676; break;
+        case 602004: nm = "Grenade"; on = ic.grenade; col = 0xFFFF5252; break;
+        case 602002: nm = "Smoke"; on = ic.smoke; col = 0xFFCFD8DC; break;
+        case 602001: nm = "Stun"; on = ic.stun; col = 0xFFFFF176; break;
+        case 602003: nm = "Molotov"; on = ic.molotov; col = 0xFFFF7043; break;
+        case 501006: case 501009: case 501012: case 501015:
+            nm = "Bag Lv3"; on = ic.bagLv3; col = 0xFFFFB74D; break;
+        case 502003: case 502006:
+            nm = "Helmet Lv3"; on = ic.helmetLv3; col = 0xFFFFB74D; break;
+        case 503003: case 503006:
+            nm = "Vest Lv3"; on = ic.vestLv3; col = 0xFFFFB74D; break;
+        default: return false;
+    }
+    std::snprintf(outLbl, n, "%s", nm);
+    return on;
+}
+
+static bool FilterAndLabelVehicle(uint8_t vtype, const Config::ItemEspConfig& ic, char* outLbl, size_t n) {
+    struct VMap { const char* name; int idx; };
+    const char* name = nullptr;
+    int idx = -1;
+    switch (vtype) {
+        case 1: case 2: name = "Motorbike"; idx = 0; break;
+        case 3: case 39: name = "Dacia"; idx = 1; break;
+        case 8: case 9: case 10: case 13: case 42: name = "UAZ"; idx = 2; break;
+        case 4: case 7: case 41: name = "Buggy"; idx = 3; break;
+        case 5: case 6: case 40: name = "Pickup"; idx = 4; break;
+        case 11: name = "Mini Bus"; idx = 5; break;
+        case 14: case 15: name = "Mirado"; idx = 6; break;
+        case 12: name = "PG117"; idx = 7; break;
+        case 16: name = "Aquarail"; idx = 8; break;
+        case 17: name = "Rony"; idx = 9; break;
+        case 18: name = "Scooter"; idx = 10; break;
+        case 19: name = "Snow Mobile"; idx = 11; break;
+        case 20: name = "Tuk Tuk"; idx = 12; break;
+        case 21: name = "Snow Bike"; idx = 13; break;
+        case 22: name = "Surf Board"; idx = 14; break;
+        case 24: name = "Snow Board"; idx = 15; break;
+        case 25: name = "Amphibious"; idx = 16; break;
+        case 26: name = "Lada Niva"; idx = 17; break;
+        case 34: name = "UAV"; idx = 18; break;
+        case 35: case 36: name = "Lamborghini"; idx = 20; break;
+        case 37: name = "Mega Drop"; idx = 19; break;
+        case 38: name = "Gold Mirado"; idx = 21; break;
+        case 43: case 23: name = "UH60"; idx = 23; break;
+        case 46: name = "CoupeRB"; idx = 24; break;
+        case 49: name = "Helicopter"; idx = 26; break;
+        case 51: name = "UTV"; idx = 25; break;
+        default: name = "Vehicle"; idx = 2; break;
+    }
+    if (idx < 0 || idx >= 27 || !ic.veh[idx]) return false;
+    std::snprintf(outLbl, n, "%s", name);
+    return true;
+}
+
+enum CachedActorType : uint8_t {
+    CA_UNKNOWN = 0, CA_OTHER, CA_PLAYER, CA_VEHICLE, CA_PICKUP, CA_TOMBBOX, CA_AIRDROP, CA_GRENADE
+};
+
+static std::unordered_map<uintptr_t, CachedActorType> g_clsTypeCache;
+
+static CachedActorType ClassifyActor(uintptr_t actor) {
+    uintptr_t cls = Mem::Read<uintptr_t>(actor + Offsets::UObject_ClassPrivate);
+    if (!Mem::IsValidPtr(cls)) return CA_OTHER;
+    auto it = g_clsTypeCache.find(cls);
+    if (it != g_clsTypeCache.end()) return it->second;
+
+    CachedActorType t = CA_OTHER;
+    if (UE4Names::IsActorA(actor, "STExtraPlayerCharacter") || UE4Names::IsActorA(actor, "STExtraBaseCharacter")) {
+        t = CA_PLAYER;
+    } else if (UE4Names::IsActorA(actor, "STExtraVehicleBase")) {
+        t = CA_VEHICLE;
+    } else if (UE4Names::IsActorA(actor, "PickUpWrapperActor") || UE4Names::IsActorA(actor, "PickUpListWrapperActor")) {
+        t = CA_PICKUP;
+    } else if (UE4Names::IsActorA(actor, "PlayerTombBox")) {
+        t = CA_TOMBBOX;
+    } else if (UE4Names::IsActorA(actor, "AirDrop")) {
+        t = CA_AIRDROP;
+    } else if (UE4Names::IsActorA(actor, "STExtraGrenadeBase")) {
+        t = CA_GRENADE;
+    }
+    if (g_clsTypeCache.size() > 4096) g_clsTypeCache.clear();
+    g_clsTypeCache[cls] = t;
+    return t;
+}
+
+static std::vector<WorldObjectSnapshot> g_cachedWorldObjs;
+static uintptr_t g_lastLevel = 0;
+
+static void ComputeOffscreenArrow(const FVector& worldPos, const FMinimalViewInfo& pov,
+    float screenW, float screenH, float radius, FVector2D& outPos)
+{
+    constexpr float DEG2RAD = 3.14159265358979323846f / 180.0f;
+    float dy = worldPos.Y - pov.Location.Y;
+    float dx = worldPos.X - pov.Location.X;
+    float yaw = std::atan2f(dy, dx) / DEG2RAD - pov.Rotation.Yaw;
+    float rad = (yaw - 90.0f) * DEG2RAD;
+    outPos.X = screenW * 0.5f + std::cosf(rad) * radius;
+    outPos.Y = screenH * 0.5f + std::sinf(rad) * radius;
+}
+
+bool CollectWorld(
+    float screenW, float screenH, uint32_t frameTick,
+    std::vector<PlayerSnapshot>& outPlayers,
+    std::vector<WorldObjectSnapshot>& outObjects,
+    int& outPlayerCount, int& outBotCount,
+    FMinimalViewInfo& outPov)
+{
     outPlayers.clear();
-    outEnemyCount = 0;
+    outObjects.clear();
+    outPlayerCount = 0;
+    outBotCount = 0;
 
     uintptr_t world = GetGWorld();
     if (!world) return false;
@@ -161,70 +335,156 @@ bool CollectPlayers(float screenW, float screenH, std::vector<PlayerSnapshot>& o
     if (!pc) return false;
     FMinimalViewInfo pov{};
     if (!GetCameraPOV(pc, pov)) return false;
+    outPov = pov;
 
+    const auto& cfg = Config::Get();
     uintptr_t localPawn = GetLocalPawn(world);
     int32_t localTeam = localPawn ? Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID) : -1;
-
     uintptr_t level = Mem::Read<uintptr_t>(world + Offsets::UWorld_PersistentLevel);
+    if (level != g_lastLevel) {
+        g_cachedWorldObjs.clear();
+        g_lastLevel = level;
+    }
+
+    bool rescanSlowObjs = ((frameTick & 7u) == 0u);
+    bool wantSlowScan = rescanSlowObjs && (cfg.item.drawItem || cfg.item.drawVehicles || cfg.item.lootBox || cfg.player.grenadeWarning);
+    if (rescanSlowObjs) g_cachedWorldObjs.clear();
+
     std::vector<uintptr_t> actors;
     if (!DecryptActorArray(level, actors)) return false;
+
+    const bool needBones = cfg.player.bone || cfg.aim.enabled || cfg.custom.enabled;
+    const bool needVis = (cfg.aim.enabled && cfg.aim.checkVisible) || (cfg.custom.enabled && cfg.custom.checkVisible);
 
     for (uintptr_t actor : actors) {
         if (!Mem::IsValidPtr(actor) || actor == localPawn) continue;
         if (Mem::Read<uint16_t>(actor + Offsets::Actor_bHiddenFlags) & 1) continue;
-        if (Mem::Read<uint8_t>(actor + Offsets::Char_bDead) & 1) continue;
 
-        uintptr_t root = Mem::Read<uintptr_t>(actor + Offsets::Actor_RootComponent);
-        uintptr_t mesh = Mem::Read<uintptr_t>(actor + Offsets::Character_Mesh);
-        if (!Mem::IsValidPtr(root) || !Mem::IsValidPtr(mesh)) continue;
+        CachedActorType ctype = ClassifyActor(actor);
+        if (ctype == CA_PLAYER) {
+            if (Mem::Read<uint8_t>(actor + Offsets::Char_bDead) & 1) continue;
+            float hp = Mem::Read<float>(actor + Offsets::Char_Health);
+            float hpMax = Mem::Read<float>(actor + Offsets::Char_HealthMax);
+            if (hpMax <= 1.0f || hpMax > 500.0f) continue;
 
-        float hp = Mem::Read<float>(actor + Offsets::Char_Health);
-        float hpMax = Mem::Read<float>(actor + Offsets::Char_HealthMax);
-        if (hpMax <= 1.0f || hpMax > 500.0f) continue;
+            int32_t team = Mem::Read<int32_t>(actor + Offsets::Char_TeamID);
+            if (localTeam > 0 && team == localTeam) continue;
 
-        int32_t team = Mem::Read<int32_t>(actor + Offsets::Char_TeamID);
-        if (localTeam > 0 && team == localTeam) continue;
+            PlayerSnapshot snap;
+            snap.actor = actor;
+            snap.teamId = team;
+            snap.health = hp;
+            snap.healthMax = hpMax;
+            snap.isKnocked = (hp <= 0.0f);
+            snap.isBot = (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_0) != 0) ||
+                         (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_1) != 0) ||
+                         (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_2) != 0);
+            if (cfg.player.skipBot && snap.isBot) continue;
 
-        PlayerSnapshot snap;
-        snap.actor = actor;
-        snap.teamId = team;
-        snap.health = hp;
-        snap.healthMax = hpMax;
-        snap.isKnocked = (hp <= 0.0f);
-        snap.isBot = (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_0) != 0) ||
-                     (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_1) != 0) ||
-                     (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_2) != 0);
+            uintptr_t root = Mem::Read<uintptr_t>(actor + Offsets::Actor_RootComponent);
+            if (!Mem::IsValidPtr(root)) continue;
+            snap.worldPos = Mem::Read<FVector>(root + 0x1C0);
+            snap.distanceMeters = pov.Location.DistToMeters(snap.worldPos);
+            if (snap.distanceMeters > cfg.player.espDistance) continue;
 
-        if (snap.isBot) {
-            std::snprintf(snap.name, sizeof(snap.name), "Bot");
-        } else {
-            ReadFString(actor + Offsets::Char_PlayerName, snap.name, sizeof(snap.name));
-            if (snap.name[0] == '\0') std::snprintf(snap.name, sizeof(snap.name), "Player");
+            if (snap.isBot) { outBotCount++; std::snprintf(snap.name, sizeof(snap.name), "Bot"); }
+            else {
+                outPlayerCount++;
+                ReadFString(actor + Offsets::Char_PlayerName, snap.name, sizeof(snap.name));
+                if (snap.name[0] == '\0') std::snprintf(snap.name, sizeof(snap.name), "Player");
+            }
+
+            if (cfg.player.weapon) {
+                uintptr_t wMgr = Mem::Read<uintptr_t>(actor + Offsets::Char_WeaponMgr);
+                uintptr_t cw = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
+                int32_t wid = cw ? UE4Names::GetWeaponID(cw) : 0;
+                if (const char* wn = LookupWeaponName(wid)) std::snprintf(snap.weaponName, sizeof(snap.weaponName), "%s", wn);
+            }
+
+            uintptr_t movComp = Mem::Read<uintptr_t>(actor + Offsets::Char_MovementComp);
+            if (Mem::IsValidPtr(movComp)) snap.velocity = Mem::Read<FVector>(movComp + Offsets::CharMove_Velocity);
+
+            bool feetOk = WorldToScreen(snap.worldPos, pov, screenW, screenH, snap.screenFeet);
+            FVector approxHead = snap.worldPos; approxHead.Z += 72.0f;
+            bool headApproxOk = WorldToScreen(approxHead, pov, screenW, screenH, snap.screenHead);
+            snap.onScreen = feetOk || headApproxOk;
+
+            if (needBones && snap.onScreen && snap.distanceMeters <= 220.0f) {
+                int validCnt = 0;
+                for (int b = 0; b < B_COUNT; ++b) {
+                    if (!cfg.player.bone && b > B_PELVIS) break;
+                    float vec[3]{};
+                    if (UE4Names::GetBoneWorldPos(actor, kBoneNames[b], vec)) {
+                        snap.bones[b] = { vec[0], vec[1], vec[2] };
+                        snap.bonesScreenOk[b] = WorldToScreen(snap.bones[b], pov, screenW, screenH, snap.screenBones[b]);
+                        if (b == B_HEAD && snap.bonesScreenOk[b]) snap.screenHead = snap.screenBones[b];
+                        validCnt++;
+                    }
+                }
+                snap.bonesValid = (validCnt >= 3);
+            }
+            if (!snap.bonesValid) {
+                snap.bones[B_HEAD] = approxHead;
+                snap.bones[B_NECK] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 56.0f };
+                snap.bones[B_PELVIS] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 32.0f };
+                snap.bonesScreenOk[B_HEAD] = WorldToScreen(snap.bones[B_HEAD], pov, screenW, screenH, snap.screenBones[B_HEAD]);
+                snap.bonesScreenOk[B_NECK] = WorldToScreen(snap.bones[B_NECK], pov, screenW, screenH, snap.screenBones[B_NECK]);
+                snap.bonesScreenOk[B_PELVIS] = WorldToScreen(snap.bones[B_PELVIS], pov, screenW, screenH, snap.screenBones[B_PELVIS]);
+            }
+
+            if (needVis && snap.onScreen && snap.distanceMeters <= 220.0f) {
+                snap.isVisible = UE4Names::LineOfSightTo(pc, actor);
+            }
+
+            if (cfg.player.arrow360 && (!snap.onScreen ||
+                snap.screenHead.X < 0 || snap.screenHead.X > screenW ||
+                snap.screenHead.Y < 0 || snap.screenHead.Y > screenH)) {
+                ComputeOffscreenArrow(snap.worldPos, pov, screenW, screenH, cfg.player.arrowRadius, snap.arrowPos);
+                snap.offscreenArrow = true;
+            }
+            outPlayers.push_back(snap);
+        } else if (wantSlowScan && ctype != CA_OTHER) {
+            WorldObjectSnapshot obj;
+            obj.actor = actor;
+            float wp[3]{};
+            if (!UE4Names::GetActorWorldPos(actor, wp)) continue;
+            obj.worldPos = { wp[0], wp[1], wp[2] };
+            obj.distanceMeters = pov.Location.DistToMeters(obj.worldPos);
+
+            if (ctype == CA_VEHICLE && cfg.item.drawVehicles && obj.distanceMeters <= cfg.item.vehicleDistance) {
+                if (!Mem::IsValidPtr(Mem::Read<uintptr_t>(actor + Offsets::Vehicle_SubComp))) continue;
+                uint8_t vt = Mem::Read<uint8_t>(actor + Offsets::Vehicle_Type);
+                if (!FilterAndLabelVehicle(vt, cfg.item, obj.label, sizeof(obj.label))) continue;
+                obj.kind = OBJ_VEHICLE; obj.colorHex = 0xFF4FC3F7;
+                g_cachedWorldObjs.push_back(obj);
+            } else if (ctype == CA_PICKUP && cfg.item.drawItem && obj.distanceMeters <= cfg.item.itemDistance) {
+                int32_t id = Mem::Read<int32_t>(actor + Offsets::PickUp_ItemID);
+                if (id <= 0) id = Mem::Read<int32_t>(actor + Offsets::PickUp_ItemIDAlt);
+                if (!FilterAndLabelItem(id, cfg.item, obj.label, sizeof(obj.label), obj.colorHex)) continue;
+                obj.kind = OBJ_ITEM; obj.itemOrVehId = id;
+                g_cachedWorldObjs.push_back(obj);
+            } else if (ctype == CA_TOMBBOX && cfg.item.lootBox && obj.distanceMeters <= cfg.item.itemDistance) {
+                uint8_t bt = Mem::Read<uint8_t>(actor + Offsets::TombBox_Type);
+                std::snprintf(obj.label, sizeof(obj.label), "%s", bt == 7 ? "LootBox" : (bt == 1 ? "Airdrop" : "TombBox"));
+                obj.kind = (bt == 1) ? OBJ_AIRDROP : OBJ_TOMBBOX; obj.colorHex = 0xFFFFD54F;
+                g_cachedWorldObjs.push_back(obj);
+            } else if (ctype == CA_AIRDROP && cfg.item.lootBox && obj.distanceMeters <= 300.0f) {
+                std::snprintf(obj.label, sizeof(obj.label), "Airdrop");
+                obj.kind = OBJ_AIRDROP; obj.colorHex = 0xFFFF7043;
+                g_cachedWorldObjs.push_back(obj);
+            } else if (ctype == CA_GRENADE && cfg.player.grenadeWarning && obj.distanceMeters <= 50.0f) {
+                int32_t gid = Mem::Read<int32_t>(actor + 0x67C);
+                std::snprintf(obj.label, sizeof(obj.label), "%s", gid == 602002 ? "Smoke" : (gid == 602001 ? "Stun" : (gid == 602003 ? "Molotov" : "Boom!")));
+                obj.kind = OBJ_GRENADE; obj.colorHex = 0xFFFF3B30;
+                g_cachedWorldObjs.push_back(obj);
+            }
         }
+    }
 
-        uintptr_t movComp = Mem::Read<uintptr_t>(actor + Offsets::Char_MovementComp);
-        if (Mem::IsValidPtr(movComp)) {
-            snap.velocity = Mem::Read<FVector>(movComp + Offsets::CharMove_Velocity);
-        }
-
-        snap.worldPos = Mem::Read<FVector>(root + 0x1C0);
-        snap.headPos = snap.worldPos;
-        snap.headPos.Z += 72.0f;
-        snap.neckPos = snap.worldPos;
-        snap.neckPos.Z += 56.0f;
-        snap.pelvisPos = snap.worldPos;
-        snap.pelvisPos.Z += 36.0f;
-        snap.distanceMeters = pov.Location.DistToMeters(snap.worldPos);
-
-        bool s1 = WorldToScreen(snap.worldPos, pov, screenW, screenH, snap.screenFeet);
-        bool s2 = WorldToScreen(snap.headPos, pov, screenW, screenH, snap.screenHead);
-        WorldToScreen(snap.neckPos, pov, screenW, screenH, snap.screenNeck);
-        WorldToScreen(snap.pelvisPos, pov, screenW, screenH, snap.screenPelvis);
-        snap.onScreen = s1 && s2;
-        snap.bonesValid = snap.onScreen;
-
-        outEnemyCount++;
-        outPlayers.push_back(snap);
+    for (auto obj : g_cachedWorldObjs) {
+        obj.distanceMeters = pov.Location.DistToMeters(obj.worldPos);
+        obj.onScreen = WorldToScreen(obj.worldPos, pov, screenW, screenH, obj.screenPos);
+        if (obj.onScreen) outObjects.push_back(obj);
     }
     return true;
 }

@@ -1,120 +1,223 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <cstring>
+#include <cmath>
+#include <vector>
 #include "../core/config.h"
 #include "../core/ue4_world.h"
 #include "../features/features.h"
+#include "../features/skin_tables.h"
 #include "../antiban/antiban.h"
 
-// Global touch-aim state updated at 60Hz and read by UITouch swizzles
-static Features::AimDelta g_aimDelta{};
-static bool g_touchActive = false;
+// Camera-isolated UITouch swizzle state for CUSTOM Touch Aimbot
+static Features::AimTargetInfo g_touchAim{};
+static __weak UITouch *g_camTouch = nil;
+static float g_camAccX = 0.0f, g_camAccY = 0.0f;
+static float g_prevAccX = 0.0f, g_prevAccY = 0.0f;
 static IMP g_origLocationInView = nullptr;
 static IMP g_origPrevLocationInView = nullptr;
 static IMP g_origSendEvent = nullptr;
 
+static UIWindow* FindActiveKeyWindow() {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) {
+                if (w.isKeyWindow) return w;
+            }
+            if (ws.windows.firstObject) return ws.windows.firstObject;
+        }
+    }
+    UIWindow *kw = app.keyWindow;
+    if (kw) return kw;
+    for (UIWindow *w in app.windows) {
+        if (w.isKeyWindow || w.windowLevel == UIWindowLevelNormal) return w;
+    }
+    return app.windows.firstObject;
+}
+
+static bool IsTouchInAimZone(UITouch *t) {
+    UIWindow *win = t.window ?: FindActiveKeyWindow();
+    if (!win) return false;
+    CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origLocationInView)(t, @selector(locationInView:), win);
+    if (Config::Get().custom.touchZone == 1) return true;
+    return pt.x > (win.bounds.size.width * 0.35f);
+}
+
 static CGPoint SwizzledLocationInView(id self, SEL _cmd, UIView *view) {
     CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origLocationInView)(self, _cmd, view);
-    if (g_aimDelta.active && g_touchActive) {
-        pt.x += g_aimDelta.dx;
-        pt.y += g_aimDelta.dy;
+    if (self == g_camTouch && g_touchAim.hasTarget && Config::Get().custom.enabled) {
+        pt.x += g_camAccX;
+        pt.y += g_camAccY;
     }
     return pt;
 }
 
 static CGPoint SwizzledPrevLocationInView(id self, SEL _cmd, UIView *view) {
     CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origPrevLocationInView)(self, _cmd, view);
+    if (self == g_camTouch && g_touchAim.hasTarget && Config::Get().custom.enabled) {
+        pt.x += g_prevAccX;
+        pt.y += g_prevAccY;
+    }
     return pt;
 }
 
 static void SwizzledSendEvent(id self, SEL _cmd, UIEvent *event) {
     if (event.type == UIEventTypeTouches) {
         NSSet<UITouch *> *touches = [event allTouches];
-        bool anyActive = false;
-        for (UITouch *t in touches) {
-            if (t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseMoved || t.phase == UITouchPhaseStationary) {
-                anyActive = true;
-                break;
+        UITouch *tracked = g_camTouch;
+        if (tracked && (![touches containsObject:tracked] ||
+            tracked.phase == UITouchPhaseEnded || tracked.phase == UITouchPhaseCancelled)) {
+            tracked = nil;
+            g_camTouch = nil;
+            g_camAccX = g_camAccY = g_prevAccX = g_prevAccY = 0.0f;
+        }
+        if (!tracked) {
+            for (UITouch *t in touches) {
+                if ((t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseMoved || t.phase == UITouchPhaseStationary) &&
+                    (IsTouchInAimZone(t) || (Config::Get().custom.triggerMode == 0 && g_touchAim.firing))) {
+                    g_camTouch = t;
+                    g_camAccX = g_camAccY = g_prevAccX = g_prevAccY = 0.0f;
+                    break;
+                }
             }
         }
-        g_touchActive = anyActive;
+        if (g_camTouch && Config::Get().custom.enabled && (g_touchAim.dx != 0.0f || g_touchAim.dy != 0.0f)) {
+            g_prevAccX = g_camAccX;
+            g_prevAccY = g_camAccY;
+            g_camAccX += g_touchAim.dx;
+            g_camAccY += g_touchAim.dy;
+            g_touchAim.dx = 0.0f;
+            g_touchAim.dy = 0.0f;
+        }
     }
     ((void(*)(id, SEL, UIEvent *))g_origSendEvent)(self, _cmd, event);
 }
 
 static void InstallTouchAimSwizzle() {
-    Method mLoc = class_getInstanceMethod([UITouch class], @selector(locationInView:));
-    if (mLoc) g_origLocationInView = method_setImplementation(mLoc, (IMP)SwizzledLocationInView);
-
-    Method mPrev = class_getInstanceMethod([UITouch class], @selector(previousLocationInView:));
-    if (mPrev) g_origPrevLocationInView = method_setImplementation(mPrev, (IMP)SwizzledPrevLocationInView);
-
-    Method mEvt = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
-    if (mEvt) g_origSendEvent = method_setImplementation(mEvt, (IMP)SwizzledSendEvent);
+    if (g_origSendEvent) return;
+    if (Method m = class_getInstanceMethod([UITouch class], @selector(locationInView:))) {
+        g_origLocationInView = method_setImplementation(m, (IMP)SwizzledLocationInView);
+    }
+    if (Method m = class_getInstanceMethod([UITouch class], @selector(previousLocationInView:))) {
+        g_origPrevLocationInView = method_setImplementation(m, (IMP)SwizzledPrevLocationInView);
+    }
+    if (Method m = class_getInstanceMethod([UIApplication class], @selector(sendEvent:))) {
+        g_origSendEvent = method_setImplementation(m, (IMP)SwizzledSendEvent);
+    }
 }
+
+static UIColor* ColBgWin()   { return [UIColor colorWithRed:15/255.f green:16/255.f blue:24/255.f alpha:0.95f]; }
+static UIColor* ColBgSide()  { return [UIColor colorWithRed:23/255.f green:25/255.f blue:38/255.f alpha:0.97f]; }
+static UIColor* ColAccent()  { return [UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:1.0f]; }
+static UIColor* ColBorder()  { return [UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:0.26f]; }
+static UIColor* ColTextMain(){ return [UIColor colorWithWhite:0.92f alpha:1.0f]; }
+static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f]; }
 
 @interface OverlayMenuView : UIView
 @property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, strong) UITextField *hideRecContainer;
+@property (nonatomic, strong) UIView *espCanvas;
 @property (nonatomic, strong) CAShapeLayer *espBoxLayer;
 @property (nonatomic, strong) CAShapeLayer *espLineLayer;
+@property (nonatomic, strong) CAShapeLayer *espBoneLayer;
 @property (nonatomic, strong) CAShapeLayer *espHealthLayer;
+@property (nonatomic, strong) CAShapeLayer *espAlertLayer;
 @property (nonatomic, strong) CAShapeLayer *aimFovLayer;
 @property (nonatomic, strong) UIView *menuPanel;
-@property (nonatomic, strong) NSMutableArray<UIView *> *tabPages;
+@property (nonatomic, strong) UIButton *bubbleBtn;
+@property (nonatomic, strong) UILabel *enemyCountLabel;
+@property (nonatomic, strong) NSMutableArray<UIScrollView *> *tabPages;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *textPool;
-@property (nonatomic, strong) UILabel *enemyCountLabel;
-@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *skinPickBtns;
 @property (nonatomic, assign) BOOL panelVisible;
+@property (nonatomic, assign) uint32_t frameTick;
 @end
 
 @implementation OverlayMenuView
+
+- (CAShapeLayer *)makeShapeLayer:(CGColorRef)col width:(CGFloat)w {
+    CAShapeLayer *l = [CAShapeLayer layer];
+    l.frame = self.bounds;
+    l.fillColor = [UIColor clearColor].CGColor;
+    l.strokeColor = col;
+    l.lineWidth = w;
+    l.actions = @{@"path": [NSNull null]};
+    [self.espCanvas.layer addSublayer:l];
+    return l;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.backgroundColor = [UIColor clearColor];
         self.userInteractionEnabled = YES;
 
-        _espBoxLayer = [self makeShapeLayer:[UIColor colorWithRed:0.0f green:0.95f blue:0.55f alpha:0.95f].CGColor width:1.3f];
-        _espLineLayer = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:1.0f blue:1.0f alpha:0.55f].CGColor width:0.9f];
+        // Secure screen-capture shield host + normal host
+        _hideRecContainer = [[UITextField alloc] initWithFrame:self.bounds];
+        _hideRecContainer.userInteractionEnabled = NO;
+        _hideRecContainer.backgroundColor = [UIColor clearColor];
+        _hideRecContainer.secureTextEntry = Config::Get().hideRecording;
+        [self addSubview:_hideRecContainer];
+
+        UIView *secureCanvas = _hideRecContainer.subviews.firstObject ?: self;
+        _espCanvas = [[UIView alloc] initWithFrame:self.bounds];
+        _espCanvas.userInteractionEnabled = NO;
+        _espCanvas.backgroundColor = [UIColor clearColor];
+        [secureCanvas addSubview:_espCanvas];
+
+        _espBoxLayer    = [self makeShapeLayer:[UIColor colorWithRed:0.10f green:0.95f blue:0.55f alpha:0.95f].CGColor width:1.3f];
+        _espLineLayer   = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:1.0f blue:1.0f alpha:0.55f].CGColor width:0.9f];
+        _espBoneLayer   = [self makeShapeLayer:[UIColor colorWithRed:0.98f green:0.92f blue:0.30f alpha:0.95f].CGColor width:1.15f];
         _espHealthLayer = [self makeShapeLayer:[UIColor colorWithRed:0.15f green:0.95f blue:0.35f alpha:0.95f].CGColor width:2.5f];
-        _aimFovLayer = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:0.35f blue:0.35f alpha:0.75f].CGColor width:1.0f];
+        _espAlertLayer  = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:0.25f blue:0.22f alpha:0.95f].CGColor width:1.5f];
+        _aimFovLayer    = [self makeShapeLayer:[UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:0.85f].CGColor width:1.1f];
 
         _textPool = [NSMutableArray array];
-        for (int i = 0; i < 48; ++i) {
+        for (int i = 0; i < 96; ++i) {
             UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectZero];
-            lbl.font = [UIFont boldSystemFontOfSize:10.0f];
+            lbl.font = [UIFont boldSystemFontOfSize:9.5f];
             lbl.textColor = [UIColor whiteColor];
             lbl.textAlignment = NSTextAlignmentCenter;
-            lbl.shadowColor = [UIColor blackColor];
-            lbl.shadowOffset = CGSizeMake(1, 1);
+            lbl.layer.shadowColor = [UIColor blackColor].CGColor;
+            lbl.layer.shadowOpacity = 0.9f;
+            lbl.layer.shadowRadius = 1.0f;
+            lbl.layer.shadowOffset = CGSizeMake(0.8f, 0.8f);
             lbl.hidden = YES;
-            [self addSubview:lbl];
+            [_espCanvas addSubview:lbl];
             [_textPool addObject:lbl];
         }
 
-        _enemyCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width * 0.5f - 100.0f, 22.0f, 200.0f, 24.0f)];
+        _enemyCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width * 0.5f - 105.0f, 16.0f, 210.0f, 22.0f)];
         _enemyCountLabel.textAlignment = NSTextAlignmentCenter;
-        _enemyCountLabel.font = [UIFont boldSystemFontOfSize:12.5f];
+        _enemyCountLabel.font = [UIFont boldSystemFontOfSize:11.5f];
         _enemyCountLabel.textColor = [UIColor whiteColor];
-        _enemyCountLabel.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.60f];
+        _enemyCountLabel.backgroundColor = [UIColor colorWithRed:15/255.f green:16/255.f blue:24/255.f alpha:0.75f];
         _enemyCountLabel.layer.cornerRadius = 6.0f;
+        _enemyCountLabel.layer.borderWidth = 1.0f;
+        _enemyCountLabel.layer.borderColor = ColBorder().CGColor;
         _enemyCountLabel.clipsToBounds = YES;
-        [self addSubview:_enemyCountLabel];
+        [_espCanvas addSubview:_enemyCountLabel];
 
-        [self buildEnglishTabbedMenu];
+        [self buildZoloMenu:frame];
 
-        UIButton *toggleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        toggleBtn.frame = CGRectMake(18.0f, 68.0f, 46.0f, 46.0f);
-        toggleBtn.backgroundColor = [UIColor colorWithRed:0.07f green:0.09f blue:0.13f alpha:0.90f];
-        toggleBtn.layer.cornerRadius = 23.0f;
-        toggleBtn.layer.borderWidth = 1.6f;
-        toggleBtn.layer.borderColor = [UIColor colorWithRed:0.20f green:0.85f blue:0.55f alpha:1.0f].CGColor;
-        [toggleBtn setTitle:@"MENU" forState:UIControlStateNormal];
-        [toggleBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        toggleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.0f];
-        [toggleBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:toggleBtn];
+        _bubbleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        _bubbleBtn.frame = CGRectMake(24.0f, 70.0f, 44.0f, 44.0f);
+        _bubbleBtn.backgroundColor = ColBgWin();
+        _bubbleBtn.layer.cornerRadius = 22.0f;
+        _bubbleBtn.layer.borderWidth = 1.8f;
+        _bubbleBtn.layer.borderColor = ColAccent().CGColor;
+        [_bubbleBtn setTitle:@"Z" forState:UIControlStateNormal];
+        [_bubbleBtn setTitleColor:ColAccent() forState:UIControlStateNormal];
+        _bubbleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:17.0f];
+        [_bubbleBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragBubble:)];
+        pan.cancelsTouchesInView = YES;
+        [_bubbleBtn addGestureRecognizer:pan];
+        [self addSubview:_bubbleBtn];
 
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
         _displayLink.preferredFramesPerSecond = 60;
@@ -123,20 +226,13 @@ static void InstallTouchAimSwizzle() {
     return self;
 }
 
-- (CAShapeLayer *)makeShapeLayer:(CGColorRef)stroke width:(CGFloat)w {
-    CAShapeLayer *l = [CAShapeLayer layer];
-    l.frame = self.bounds;
-    l.fillColor = [UIColor clearColor].CGColor;
-    l.strokeColor = stroke;
-    l.lineWidth = w;
-    [self.layer addSublayer:l];
-    return l;
-}
-
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *hit = [super hitTest:point withEvent:event];
-    if (hit == self) return nil;
-    return hit;
+- (void)onDragBubble:(UIPanGestureRecognizer *)pan {
+    CGPoint tr = [pan translationInView:self];
+    UIView *v = pan.view;
+    CGFloat nx = fmax(26.0f, fmin(self.bounds.size.width - 26.0f, v.center.x + tr.x));
+    CGFloat ny = fmax(26.0f, fmin(self.bounds.size.height - 26.0f, v.center.y + tr.y));
+    v.center = CGPointMake(nx, ny);
+    [pan setTranslation:CGPointZero inView:self];
 }
 
 - (void)toggleMenu {
@@ -144,305 +240,670 @@ static void InstallTouchAimSwizzle() {
     _menuPanel.hidden = !_panelVisible;
 }
 
-- (void)buildEnglishTabbedMenu {
-    _panelVisible = NO;
-    _tabPages = [NSMutableArray array];
-    _tabButtons = [NSMutableArray array];
-
-    _menuPanel = [[UIView alloc] initWithFrame:CGRectMake(76.0f, 68.0f, 360.0f, 360.0f)];
-    _menuPanel.backgroundColor = [UIColor colorWithRed:0.06f green:0.07f blue:0.10f alpha:0.95f];
-    _menuPanel.layer.cornerRadius = 12.0f;
-    _menuPanel.layer.borderWidth = 1.0f;
-    _menuPanel.layer.borderColor = [UIColor colorWithRed:0.20f green:0.85f blue:0.55f alpha:0.85f].CGColor;
-    _menuPanel.hidden = YES;
-
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 10.0f, 330.0f, 22.0f)];
-    title.text = @"PUBGM 4.7.0 | Custom Build (English)";
-    title.textColor = [UIColor colorWithRed:0.20f green:0.90f blue:0.58f alpha:1.0f];
-    title.font = [UIFont boldSystemFontOfSize:14.0f];
-    [_menuPanel addSubview:title];
-
-    NSArray<NSString *> *tabs = @[@"ESP", @"AIMBOT", @"MEMORY", @"SKIN/SEC"];
-    CGFloat tabW = 80.0f;
-    for (NSInteger t = 0; t < 4; ++t) {
-        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        btn.frame = CGRectMake(14.0f + t * (tabW + 4.0f), 38.0f, tabW, 28.0f);
-        btn.tag = t;
-        btn.layer.cornerRadius = 6.0f;
-        btn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0f];
-        [btn setTitle:tabs[t] forState:UIControlStateNormal];
-        [btn addTarget:self action:@selector(onSelectTab:) forControlEvents:UIControlEventTouchUpInside];
-        [_menuPanel addSubview:btn];
-        [_tabButtons addObject:btn];
-
-        UIView *page = [[UIView alloc] initWithFrame:CGRectMake(14.0f, 74.0f, 332.0f, 272.0f)];
-        page.hidden = (t != 0);
-        [_menuPanel addSubview:page];
-        [_tabPages addObject:page];
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (_panelVisible && CGRectContainsPoint(_menuPanel.frame, point)) {
+        return [super hitTest:point withEvent:event];
     }
-
-    // Tab 0: ESP
-    [self addSwitchToPage:0 row:0 tag:100 title:@"Enable Player ESP" on:YES];
-    [self addSwitchToPage:0 row:1 tag:101 title:@"2D Box" on:YES];
-    [self addSwitchToPage:0 row:2 tag:102 title:@"Skeleton" on:YES];
-    [self addSwitchToPage:0 row:3 tag:103 title:@"Snapline" on:NO];
-    [self addSwitchToPage:0 row:4 tag:104 title:@"Health Bar" on:YES];
-    [self addSwitchToPage:0 row:5 tag:105 title:@"Name & Distance" on:YES];
-    [self addSwitchToPage:0 row:6 tag:106 title:@"Hide Bots" on:NO];
-
-    // Tab 1: Aimbot (Input-Level)
-    [self addSwitchToPage:1 row:0 tag:200 title:@"Input-Level Aimbot (Safe)" on:NO];
-    [self addSwitchToPage:1 row:1 tag:201 title:@"Draw FOV Circle" on:YES];
-    [self addSwitchToPage:1 row:2 tag:202 title:@"Aim Snapline" on:NO];
-    [self addSwitchToPage:1 row:3 tag:203 title:@"Ignore Bots" on:NO];
-    [self addSwitchToPage:1 row:4 tag:204 title:@"Ignore Knocked" on:YES];
-    [self addSliderToPage:1 row:5 tag:205 title:@"FOV Radius" min:30.0f max:220.0f val:90.0f];
-    [self addSliderToPage:1 row:6 tag:206 title:@"Human Smooth" min:2.0f max:16.0f val:6.0f];
-
-    // Tab 2: Memory (Zolo + Dracula)
-    [self addSwitchToPage:2 row:0 tag:300 title:@"Overlay Crosshair (0-Write Safe)" on:YES];
-    [self addSwitchToPage:2 row:1 tag:301 title:@"iPad View (Camera FOV)" on:NO];
-    [self addSliderToPage:2 row:2 tag:302 title:@"iPad FOV" min:80.0f max:130.0f val:105.0f];
-    [self addSwitchToPage:2 row:3 tag:303 title:@"Small Crosshair (Weapon Mem)" on:NO];
-    [self addSwitchToPage:2 row:4 tag:304 title:@"No Recoil (Weapon Mem)" on:NO];
-    [self addSwitchToPage:2 row:5 tag:305 title:@"No Spread (Weapon Mem)" on:NO];
-    [self addSwitchToPage:2 row:6 tag:306 title:@"Speed Boost (Movement Mem)" on:NO];
-
-    // Tab 3: Skin Mod + Guest Reset + Security
-    [self addSwitchToPage:3 row:0 tag:400 title:@"Enable Skin Mod (Outfit/Weapon)" on:NO];
-
-    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    resetBtn.frame = CGRectMake(4.0f, 44.0f, 320.0f, 32.0f);
-    resetBtn.backgroundColor = [UIColor colorWithRed:0.75f green:0.18f blue:0.22f alpha:1.0f];
-    resetBtn.layer.cornerRadius = 6.0f;
-    [resetBtn setTitle:@"Reset Guest Account (Clear Keychain & Cache)" forState:UIControlStateNormal];
-    [resetBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    resetBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
-    [resetBtn addTarget:self action:@selector(onGuestReset:) forControlEvents:UIControlEventTouchUpInside];
-    [_tabPages[3] addSubview:resetBtn];
-
-    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(4.0f, 84.0f, 320.0f, 180.0f)];
-    _statusLabel.numberOfLines = 0;
-    _statusLabel.font = [UIFont systemFontOfSize:11.5f];
-    _statusLabel.textColor = [UIColor colorWithWhite:0.9f alpha:1.0f];
-    _statusLabel.text =
-        @"Antiban Status: 14 Safe anogs Scanners Neutralized\n"
-        @"- Queue / Handshake / Report Pipe: INTACT\n"
-        @"- Jailbreak / Debugger / dyld Enum: BLOCKED\n"
-        @"- ObjVM / Crack / Black-Module Scans: BLOCKED\n\n"
-        @"Safe Mode: ESP + Overlay Crosshair + Input-Level\n"
-        @"Aimbot (FOV <= 90, Smooth >= 6). Restart after Guest Reset.";
-    [_tabPages[3] addSubview:_statusLabel];
-
-    [self selectTab:0];
-    [self addSubview:_menuPanel];
+    if (CGRectContainsPoint(_bubbleBtn.frame, point)) {
+        return _bubbleBtn;
+    }
+    return nil;
 }
 
-- (void)addSwitchToPage:(NSInteger)pageIdx row:(NSInteger)row tag:(NSInteger)tag title:(NSString *)title on:(BOOL)on {
-    CGFloat y = row * 37.0f;
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(4.0f, y, 250.0f, 28.0f)];
-    lbl.text = title;
-    lbl.textColor = [UIColor whiteColor];
-    lbl.font = [UIFont systemFontOfSize:12.5f];
-    [_tabPages[pageIdx] addSubview:lbl];
+typedef void (^SwitchBlock)(BOOL on);
+typedef void (^SliderBlock)(float val);
+typedef void (^CycleBlock)(int idx);
 
-    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(272.0f, y - 2.0f, 51.0f, 31.0f)];
-    sw.tag = tag;
+- (CGFloat)addToggleRow:(UIView *)p y:(CGFloat)y title:(NSString *)t sub:(NSString *)s on:(BOOL)on cb:(SwitchBlock)cb {
+    CGFloat w = p.bounds.size.width - 16.0f;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(8.0f, y, w, 34.0f)];
+    card.backgroundColor = ColBgSide();
+    card.layer.cornerRadius = 6.0f;
+    card.layer.borderWidth = 0.8f;
+    card.layer.borderColor = ColBorder().CGColor;
+
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, s ? 3.0f : 7.0f, w - 66.0f, 16.0f)];
+    lbl.text = t;
+    lbl.font = [UIFont boldSystemFontOfSize:11.0f];
+    lbl.textColor = ColTextMain();
+    [card addSubview:lbl];
+
+    if (s) {
+        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 18.0f, w - 66.0f, 12.0f)];
+        sub.text = s;
+        sub.font = [UIFont systemFontOfSize:8.5f];
+        sub.textColor = ColTextSub();
+        [card addSubview:sub];
+    }
+
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
     sw.on = on;
-    sw.onTintColor = [UIColor colorWithRed:0.20f green:0.85f blue:0.55f alpha:1.0f];
-    [sw addTarget:self action:@selector(onSwitch:) forControlEvents:UIControlEventValueChanged];
-    [_tabPages[pageIdx] addSubview:sw];
+    sw.onTintColor = ColAccent();
+    sw.transform = CGAffineTransformMakeScale(0.72f, 0.72f);
+    sw.center = CGPointMake(w - 28.0f, 17.0f);
+    objc_setAssociatedObject(sw, "cb", cb, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [sw addTarget:self action:@selector(onSwChanged:) forControlEvents:UIControlEventValueChanged];
+    [card addSubview:sw];
+    [p addSubview:card];
+    return y + 38.0f;
 }
 
-- (void)addSliderToPage:(NSInteger)pageIdx row:(NSInteger)row tag:(NSInteger)tag title:(NSString *)title min:(float)mn max:(float)mx val:(float)val {
-    CGFloat y = row * 37.0f;
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(4.0f, y, 130.0f, 28.0f)];
-    lbl.text = title;
-    lbl.textColor = [UIColor whiteColor];
-    lbl.font = [UIFont systemFontOfSize:12.0f];
-    [_tabPages[pageIdx] addSubview:lbl];
-
-    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(140.0f, y, 185.0f, 28.0f)];
-    sl.tag = tag;
-    sl.minimumValue = mn;
-    sl.maximumValue = mx;
-    sl.value = val;
-    sl.minimumTrackTintColor = [UIColor colorWithRed:0.20f green:0.85f blue:0.55f alpha:1.0f];
-    [sl addTarget:self action:@selector(onSlider:) forControlEvents:UIControlEventValueChanged];
-    [_tabPages[pageIdx] addSubview:sl];
+- (void)onSwChanged:(UISwitch *)sw {
+    SwitchBlock cb = objc_getAssociatedObject(sw, "cb");
+    if (cb) cb(sw.isOn);
 }
 
-- (void)onSelectTab:(UIButton *)btn { [self selectTab:btn.tag]; }
+- (CGFloat)addSliderRow:(UIView *)p y:(CGFloat)y title:(NSString *)t min:(float)mn max:(float)mx val:(float)v fmt:(NSString *)fmt cb:(SliderBlock)cb {
+    CGFloat w = p.bounds.size.width - 16.0f;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(8.0f, y, w, 40.0f)];
+    card.backgroundColor = ColBgSide();
+    card.layer.cornerRadius = 6.0f;
+    card.layer.borderWidth = 0.8f;
+    card.layer.borderColor = ColBorder().CGColor;
 
-- (void)selectTab:(NSInteger)idx {
-    for (NSInteger i = 0; i < (NSInteger)_tabPages.count; ++i) {
-        _tabPages[i].hidden = (i != idx);
-        UIButton *b = _tabButtons[i];
-        b.backgroundColor = (i == idx)
-            ? [UIColor colorWithRed:0.20f green:0.85f blue:0.55f alpha:1.0f]
-            : [UIColor colorWithRed:0.14f green:0.16f blue:0.22f alpha:1.0f];
-        [b setTitleColor:(i == idx ? [UIColor blackColor] : [UIColor whiteColor]) forState:UIControlStateNormal];
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 3.0f, w - 20.0f, 14.0f)];
+    lbl.text = [NSString stringWithFormat:@"%@: %@", t, [NSString stringWithFormat:fmt, v]];
+    lbl.font = [UIFont boldSystemFontOfSize:10.5f];
+    lbl.textColor = ColTextMain();
+    [card addSubview:lbl];
+
+    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(10.0f, 17.0f, w - 20.0f, 20.0f)];
+    sl.minimumValue = mn; sl.maximumValue = max; sl.value = v;
+    sl.minimumTrackTintColor = ColAccent();
+    sl.maximumTrackTintColor = [UIColor colorWithWhite:0.28f alpha:1.0f];
+    objc_setAssociatedObject(sl, "cb", cb, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(sl, "lbl", lbl, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(sl, "title", t, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(sl, "fmt", fmt, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [sl addTarget:self action:@selector(onSlChanged:) forControlEvents:UIControlEventValueChanged];
+    [card addSubview:sl];
+    [p addSubview:card];
+    return y + 44.0f;
+}
+
+- (void)onSlChanged:(UISlider *)sl {
+    SliderBlock cb = objc_getAssociatedObject(sl, "cb");
+    UILabel *lbl = objc_getAssociatedObject(sl, "lbl");
+    NSString *t = objc_getAssociatedObject(sl, "title");
+    NSString *fmt = objc_getAssociatedObject(sl, "fmt");
+    if (lbl) lbl.text = [NSString stringWithFormat:@"%@: %@", t, [NSString stringWithFormat:fmt, sl.value]];
+    if (cb) cb(sl.value);
+}
+
+- (CGFloat)addComboRow:(UIView *)p y:(CGFloat)y title:(NSString *)t opts:(NSArray<NSString *> *)opts idx:(int)idx cb:(CycleBlock)cb {
+    CGFloat w = p.bounds.size.width - 16.0f;
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.frame = CGRectMake(8.0f, y, w, 30.0f);
+    btn.backgroundColor = ColBgSide();
+    btn.layer.cornerRadius = 6.0f;
+    btn.layer.borderWidth = 0.8f;
+    btn.layer.borderColor = ColBorder().CGColor;
+    btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    btn.titleEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5f];
+    [btn setTitleColor:ColTextMain() forState:UIControlStateNormal];
+    int safeIdx = (idx >= 0 && idx < (int)opts.count) ? idx : 0;
+    [btn setTitle:[NSString stringWithFormat:@"%@:  %@", t, opts[safeIdx]] forState:UIControlStateNormal];
+    objc_setAssociatedObject(btn, "cb", cb, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(btn, "opts", opts, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(btn, "title", t, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(btn, "idx", @(safeIdx), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [btn addTarget:self action:@selector(onComboTap:) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:btn];
+    return y + 34.0f;
+}
+
+- (void)onComboTap:(UIButton *)btn {
+    CycleBlock cb = objc_getAssociatedObject(btn, "cb");
+    NSArray<NSString *> *opts = objc_getAssociatedObject(btn, "opts");
+    NSString *t = objc_getAssociatedObject(btn, "title");
+    NSNumber *cur = objc_getAssociatedObject(btn, "idx");
+    int nxt = (cur.intValue + 1) % (int)opts.count;
+    objc_setAssociatedObject(btn, "idx", @(nxt), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [btn setTitle:[NSString stringWithFormat:@"%@:  %@", t, opts[nxt]] forState:UIControlStateNormal];
+    if (cb) cb(nxt);
+}
+
+- (void)buildZoloMenu:(CGRect)bounds {
+    CGFloat W = fmin(580.0f, bounds.size.width - 28.0f);
+    CGFloat H = fmin(362.0f, bounds.size.height - 28.0f);
+    _panelVisible = NO;
+    _menuPanel = [[UIView alloc] initWithFrame:CGRectMake((bounds.size.width - W) * 0.5f, (bounds.size.height - H) * 0.5f, W, H)];
+    _menuPanel.backgroundColor = ColBgWin();
+    _menuPanel.layer.cornerRadius = 10.0f;
+    _menuPanel.layer.borderWidth = 1.2f;
+    _menuPanel.layer.borderColor = ColBorder().CGColor;
+    _menuPanel.clipsToBounds = YES;
+    _menuPanel.hidden = YES;
+    [self addSubview:_menuPanel];
+
+    // Header (44pt) with draggable pan handle + close [X]
+    UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 44.0f)];
+    hdr.backgroundColor = ColBgSide();
+    UIPanGestureRecognizer *menuPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragMenu:)];
+    [hdr addGestureRecognizer:menuPan];
+    [_menuPanel addSubview:hdr];
+
+    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 5.0f, W - 64.0f, 18.0f)];
+    titleLbl.text = @"ZOLO PUB";
+    titleLbl.font = [UIFont boldSystemFontOfSize:14.0f];
+    titleLbl.textColor = ColAccent();
+    [hdr addSubview:titleLbl];
+
+    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 24.0f, W - 64.0f, 13.0f)];
+    subLbl.text = @"Update ngày 6 / 12 / 2026 / Ver 4.7.0";
+    subLbl.font = [UIFont systemFontOfSize:9.5f];
+    subLbl.textColor = ColTextSub();
+    [hdr addSubview:subLbl];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.frame = CGRectMake(W - 36.0f, 8.0f, 28.0f, 28.0f);
+    closeBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.08f];
+    closeBtn.layer.cornerRadius = 6.0f;
+    [closeBtn setTitle:@"X" forState:UIControlStateNormal];
+    [closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0f];
+    [closeBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
+    [hdr addSubview:closeBtn];
+
+    // Left Sidebar (142pt)
+    CGFloat sideW = 142.0f;
+    UIView *side = [[UIView alloc] initWithFrame:CGRectMake(0, 44.0f, sideW, H - 44.0f)];
+    side.backgroundColor = ColBgSide();
+    side.layer.borderWidth = 0.8f;
+    side.layer.borderColor = ColBorder().CGColor;
+    [_menuPanel addSubview:side];
+
+    // Top of sidebar: Hide screen recording switch
+    UILabel *hrLbl = [[UILabel alloc] initWithFrame:CGRectMake(8.0f, 6.0f, sideW - 54.0f, 26.0f)];
+    hrLbl.text = @"Hide\nRecording";
+    hrLbl.numberOfLines = 2;
+    hrLbl.font = [UIFont boldSystemFontOfSize:9.5f];
+    hrLbl.textColor = ColTextMain();
+    [side addSubview:hrLbl];
+
+    UISwitch *hrSw = [[UISwitch alloc] initWithFrame:CGRectZero];
+    hrSw.on = Config::Get().hideRecording;
+    hrSw.onTintColor = ColAccent();
+    hrSw.transform = CGAffineTransformMakeScale(0.62f, 0.62f);
+    hrSw.center = CGPointMake(sideW - 24.0f, 19.0f);
+    __weak OverlayMenuView *weakSelf = self;
+    SwitchBlock hrCb = ^(BOOL on) {
+        Config::Get().hideRecording = on;
+        weakSelf.hideRecContainer.secureTextEntry = on;
+        UIView *targetHost = on ? (weakSelf.hideRecContainer.subviews.firstObject ?: weakSelf) : weakSelf;
+        if (weakSelf.espCanvas.superview != targetHost) {
+            [targetHost addSubview:weakSelf.espCanvas];
+        }
+    };
+    objc_setAssociatedObject(hrSw, "cb", hrCb, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [hrSw addTarget:self action:@selector(onSwChanged:) forControlEvents:UIControlEventValueChanged];
+    [side addSubview:hrSw];
+
+    NSArray *tabs = @[ @"PLAYER", @"iTEM", @"AIMBOT", @"MEMORY", @"SKIN", @"CUSTOM" ];
+    _tabButtons = [NSMutableArray array];
+    _tabPages   = [NSMutableArray array];
+    CGFloat ty = 42.0f;
+    CGFloat pageW = W - sideW;
+    CGFloat pageH = H - 44.0f;
+
+    for (int i = 0; i < (int)tabs.count; ++i) {
+        UIButton *tb = [UIButton buttonWithType:UIButtonTypeSystem];
+        tb.frame = CGRectMake(8.0f, ty, sideW - 16.0f, 34.0f);
+        tb.layer.cornerRadius = 6.0f;
+        tb.tag = i;
+        tb.titleLabel.font = [UIFont boldSystemFontOfSize:11.0f];
+        [tb setTitle:tabs[i] forState:UIControlStateNormal];
+        [tb addTarget:self action:@selector(onTabTap:) forControlEvents:UIControlEventTouchUpInside];
+        [side addSubview:tb];
+        [_tabButtons addObject:tb];
+        ty += 39.0f;
+
+        UIScrollView *pg = [[UIScrollView alloc] initWithFrame:CGRectMake(sideW, 44.0f, pageW, pageH)];
+        pg.hidden = (i != 0);
+        pg.showsVerticalScrollIndicator = YES;
+        [_menuPanel addSubview:pg];
+        [_tabPages addObject:pg];
+    }
+
+    [self populatePlayerTab:_tabPages[0]];
+    [self populateItemTab:_tabPages[1]];
+    [self populateAimbotTab:_tabPages[2]];
+    [self populateMemoryTab:_tabPages[3]];
+    [self populateSkinTab:_tabPages[4]];
+    [self populateCustomTab:_tabPages[5]];
+    [self selectTab:0];
+}
+
+- (void)onDragMenu:(UIPanGestureRecognizer *)pan {
+    CGPoint tr = [pan translationInView:self];
+    CGFloat hw = _menuPanel.bounds.size.width * 0.5f;
+    CGFloat hh = _menuPanel.bounds.size.height * 0.5f;
+    CGFloat nx = fmax(hw, fmin(self.bounds.size.width - hw, _menuPanel.center.x + tr.x));
+    CGFloat ny = fmax(hh, fmin(self.bounds.size.height - hh, _menuPanel.center.y + tr.y));
+    _menuPanel.center = CGPointMake(nx, ny);
+    [pan setTranslation:CGPointZero inView:self];
+}
+
+- (void)onTabTap:(UIButton *)sender {
+    [self selectTab:(int)sender.tag];
+}
+
+- (void)selectTab:(int)idx {
+    Config::Get().activeTab = idx;
+    for (int i = 0; i < (int)_tabPages.count; ++i) {
+        BOOL sel = (i == idx);
+        _tabPages[i].hidden = !sel;
+        _tabButtons[i].backgroundColor = sel ? ColAccent() : [UIColor colorWithWhite:1.0f alpha:0.04f];
+        [_tabButtons[i] setTitleColor:(sel ? [UIColor whiteColor] : ColTextSub()) forState:UIControlStateNormal];
     }
 }
 
-- (void)onSwitch:(UISwitch *)sw {
-    auto &cfg = Config::Get();
-    switch (sw.tag) {
-        case 100: cfg.esp.enabled = sw.isOn; break;
-        case 101: cfg.esp.box = sw.isOn; break;
-        case 102: cfg.esp.skeleton = sw.isOn; break;
-        case 103: cfg.esp.line = sw.isOn; break;
-        case 104: cfg.esp.health = sw.isOn; break;
-        case 105: cfg.esp.name = sw.isOn; cfg.esp.distance = sw.isOn; break;
-        case 106: cfg.esp.hideBot = sw.isOn; break;
-
-        case 200: cfg.aim.enabled = sw.isOn; break;
-        case 201: cfg.aim.drawFov = sw.isOn; break;
-        case 202: cfg.aim.drawLine = sw.isOn; break;
-        case 203: cfg.aim.ignoreBot = sw.isOn; break;
-        case 204: cfg.aim.ignoreKnock = sw.isOn; break;
-
-        case 300: cfg.mem.overlayCrosshair = sw.isOn; break;
-        case 301: cfg.mem.ipadView = sw.isOn; break;
-        case 303: cfg.mem.smallCrosshair = sw.isOn; break;
-        case 304: cfg.mem.noRecoil = sw.isOn; break;
-        case 305: cfg.mem.noSpread = sw.isOn; break;
-        case 306: cfg.mem.speedBoost = sw.isOn; break;
-
-        case 400: cfg.skin.modSkin = sw.isOn; break;
-        default: break;
-    }
+- (void)populatePlayerTab:(UIScrollView *)p {
+    auto& pl = Config::Get().player;
+    CGFloat y = 8.0f;
+    y = [self addToggleRow:p y:y title:@"ESP Players" sub:@"Start draw esp players" on:pl.enabled cb:^(BOOL v){ Config::Get().player.enabled = v; }];
+    y = [self addToggleRow:p y:y title:@"Player Line" sub:@"Draw player line" on:pl.line cb:^(BOOL v){ Config::Get().player.line = v; }];
+    y = [self addToggleRow:p y:y title:@"Player Box" sub:@"Draw player box" on:pl.box cb:^(BOOL v){ Config::Get().player.box = v; }];
+    y = [self addToggleRow:p y:y title:@"Player Bone" sub:@"Draw player skeleton" on:pl.bone cb:^(BOOL v){ Config::Get().player.bone = v; }];
+    y = [self addToggleRow:p y:y title:@"Player Health" sub:@"Draw player health bar" on:pl.health cb:^(BOOL v){ Config::Get().player.health = v; }];
+    y = [self addToggleRow:p y:y title:@"Player Name" sub:@"Show player name" on:pl.name cb:^(BOOL v){ Config::Get().player.name = v; }];
+    y = [self addToggleRow:p y:y title:@"Player Distance" sub:@"Show distance (m)" on:pl.distance cb:^(BOOL v){ Config::Get().player.distance = v; }];
+    y = [self addToggleRow:p y:y title:@"Player Weapon" sub:@"Show held weapon" on:pl.weapon cb:^(BOOL v){ Config::Get().player.weapon = v; }];
+    y = [self addToggleRow:p y:y title:@"Skip Bots" sub:@"Hide AI bots" on:pl.skipBot cb:^(BOOL v){ Config::Get().player.skipBot = v; }];
+    y = [self addToggleRow:p y:y title:@"Enemy Count" sub:@"Player / bot counter" on:pl.enemyCount cb:^(BOOL v){ Config::Get().player.enemyCount = v; }];
+    y = [self addToggleRow:p y:y title:@"Arrow 360" sub:@"Offscreen warning arrow" on:pl.arrow360 cb:^(BOOL v){ Config::Get().player.arrow360 = v; }];
+    y = [self addToggleRow:p y:y title:@"Grenade Warning" sub:@"Draw grenade and blast range" on:pl.grenadeWarning cb:^(BOOL v){ Config::Get().player.grenadeWarning = v; }];
+    y = [self addSliderRow:p y:y title:@"Arrow Radius" min:80 max:320 val:pl.arrowRadius fmt:@"%.0fpx" cb:^(float v){ Config::Get().player.arrowRadius = v; }];
+    y = [self addSliderRow:p y:y title:@"ESP Distance" min:150 max:300 val:pl.espDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().player.espDistance = v; }];
+    p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
 }
 
-- (void)onGuestReset:(UIButton *)btn {
+- (void)populateItemTab:(UIScrollView *)p {
+    auto& it = Config::Get().item;
+    CGFloat y = 8.0f;
+    y = [self addToggleRow:p y:y title:@"Draw Items" sub:@"Show ground loot" on:it.drawItem cb:^(BOOL v){ Config::Get().item.drawItem = v; }];
+    y = [self addSliderRow:p y:y title:@"Item Distance" min:50 max:200 val:it.itemDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.itemDistance = v; }];
+    y = [self addToggleRow:p y:y title:@"Assault Rifles" sub:@"AR" on:it.ar cb:^(BOOL v){ Config::Get().item.ar = v; }];
+    y = [self addToggleRow:p y:y title:@"SR / DMR" sub:@"Sniper & DMR" on:it.srDmr cb:^(BOOL v){ Config::Get().item.srDmr = v; }];
+    y = [self addToggleRow:p y:y title:@"SMG" sub:@"Submachine gun" on:it.smg cb:^(BOOL v){ Config::Get().item.smg = v; }];
+    y = [self addToggleRow:p y:y title:@"Shotgun" sub:nil on:it.shotgun cb:^(BOOL v){ Config::Get().item.shotgun = v; }];
+    y = [self addToggleRow:p y:y title:@"LMG" sub:@"M249 / DP-28 / MG3" on:it.lmg cb:^(BOOL v){ Config::Get().item.lmg = v; }];
+    y = [self addToggleRow:p y:y title:@"Pistol" sub:nil on:it.pistol cb:^(BOOL v){ Config::Get().item.pistol = v; }];
+    y = [self addToggleRow:p y:y title:@"Melee" sub:nil on:it.melee cb:^(BOOL v){ Config::Get().item.melee = v; }];
+    y = [self addToggleRow:p y:y title:@"Ammo 9mm" sub:nil on:it.ammo9mm cb:^(BOOL v){ Config::Get().item.ammo9mm = v; }];
+    y = [self addToggleRow:p y:y title:@"Ammo 7.62" sub:nil on:it.ammo762 cb:^(BOOL v){ Config::Get().item.ammo762 = v; }];
+    y = [self addToggleRow:p y:y title:@"Ammo 5.56" sub:nil on:it.ammo556 cb:^(BOOL v){ Config::Get().item.ammo556 = v; }];
+    y = [self addToggleRow:p y:y title:@"Ammo 12 Gauge" sub:nil on:it.ammo12g cb:^(BOOL v){ Config::Get().item.ammo12g = v; }];
+    y = [self addToggleRow:p y:y title:@"Ammo .45 ACP" sub:nil on:it.ammo45 cb:^(BOOL v){ Config::Get().item.ammo45 = v; }];
+    y = [self addToggleRow:p y:y title:@"Ammo 300 Magnum" sub:nil on:it.ammo300 cb:^(BOOL v){ Config::Get().item.ammo300 = v; }];
+    y = [self addToggleRow:p y:y title:@"Crossbow Bolt" sub:nil on:it.ammoBolt cb:^(BOOL v){ Config::Get().item.ammoBolt = v; }];
+    y = [self addToggleRow:p y:y title:@"Red Dot" sub:nil on:it.scopeRedDot cb:^(BOOL v){ Config::Get().item.scopeRedDot = v; }];
+    y = [self addToggleRow:p y:y title:@"Holographic" sub:nil on:it.scopeHolo cb:^(BOOL v){ Config::Get().item.scopeHolo = v; }];
+    y = [self addToggleRow:p y:y title:@"Scope 2x" sub:nil on:it.scope2x cb:^(BOOL v){ Config::Get().item.scope2x = v; }];
+    y = [self addToggleRow:p y:y title:@"Scope 3x" sub:nil on:it.scope3x cb:^(BOOL v){ Config::Get().item.scope3x = v; }];
+    y = [self addToggleRow:p y:y title:@"Scope 4x" sub:nil on:it.scope4x cb:^(BOOL v){ Config::Get().item.scope4x = v; }];
+    y = [self addToggleRow:p y:y title:@"Scope 6x" sub:nil on:it.scope6x cb:^(BOOL v){ Config::Get().item.scope6x = v; }];
+    y = [self addToggleRow:p y:y title:@"Scope 8x" sub:nil on:it.scope8x cb:^(BOOL v){ Config::Get().item.scope8x = v; }];
+    y = [self addToggleRow:p y:y title:@"Heal & Boost" sub:nil on:it.heal cb:^(BOOL v){ Config::Get().item.heal = v; }];
+    y = [self addToggleRow:p y:y title:@"Frag Grenade" sub:nil on:it.grenade cb:^(BOOL v){ Config::Get().item.grenade = v; }];
+    y = [self addToggleRow:p y:y title:@"Smoke Grenade" sub:nil on:it.smoke cb:^(BOOL v){ Config::Get().item.smoke = v; }];
+    y = [self addToggleRow:p y:y title:@"Stun Grenade" sub:nil on:it.stun cb:^(BOOL v){ Config::Get().item.stun = v; }];
+    y = [self addToggleRow:p y:y title:@"Molotov" sub:nil on:it.molotov cb:^(BOOL v){ Config::Get().item.molotov = v; }];
+    y = [self addToggleRow:p y:y title:@"Backpack Lv3" sub:nil on:it.bagLv3 cb:^(BOOL v){ Config::Get().item.bagLv3 = v; }];
+    y = [self addToggleRow:p y:y title:@"Helmet Lv3" sub:nil on:it.helmetLv3 cb:^(BOOL v){ Config::Get().item.helmetLv3 = v; }];
+    y = [self addToggleRow:p y:y title:@"Vest Lv3" sub:nil on:it.vestLv3 cb:^(BOOL v){ Config::Get().item.vestLv3 = v; }];
+    y = [self addToggleRow:p y:y title:@"Loot Box & Airdrop" sub:nil on:it.lootBox cb:^(BOOL v){ Config::Get().item.lootBox = v; }];
+
+    y = [self addToggleRow:p y:y title:@"Draw Vehicles" sub:@"Show vehicles" on:it.drawVehicles cb:^(BOOL v){ Config::Get().item.drawVehicles = v; }];
+    y = [self addSliderRow:p y:y title:@"Vehicle Distance" min:50 max:300 val:it.vehicleDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.vehicleDistance = v; }];
+    static const char* kVehNames[27] = {
+        "Motorbike","Dacia","UAZ","Buggy","Pickup","Mini Bus","Mirado","PG117","Aquarail",
+        "Rony","Scooter","Snow Mobile","Tuk Tuk","Snow Bike","Surf Board","Snow Board",
+        "Amphibious","Lada Niva","UAV","Mega Drop","Lamborghini","Gold Mirado","Big Foot",
+        "UH60","CoupeRB","UTV","Helicopter"
+    };
+    for (int i = 0; i < 27; ++i) {
+        y = [self addToggleRow:p y:y title:[NSString stringWithUTF8String:kVehNames[i]] sub:nil on:it.veh[i] cb:^(BOOL v){ Config::Get().item.veh[i] = v; }];
+    }
+    p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
+}
+
+- (void)populateAimbotTab:(UIScrollView *)p {
+    auto& a = Config::Get().aim;
+    CGFloat y = 8.0f;
+    y = [self addToggleRow:p y:y title:@"Enable Aimbot" sub:@"Aim assist" on:a.enabled cb:^(BOOL v){ Config::Get().aim.enabled = v; }];
+    y = [self addToggleRow:p y:y title:@"Skip Bots" sub:@"Skip AI players" on:a.skipBot cb:^(BOOL v){ Config::Get().aim.skipBot = v; }];
+    y = [self addToggleRow:p y:y title:@"Skip Knocked" sub:@"Skip knocked players" on:a.skipKnock cb:^(BOOL v){ Config::Get().aim.skipKnock = v; }];
+    y = [self addToggleRow:p y:y title:@"Check Visible" sub:@"Do not aim behind cover" on:a.checkVisible cb:^(BOOL v){ Config::Get().aim.checkVisible = v; }];
+    y = [self addToggleRow:p y:y title:@"Shotgun Aim" sub:@"Shotgun trigger assist" on:a.shotgunAim cb:^(BOOL v){ Config::Get().aim.shotgunAim = v; }];
+    y = [self addToggleRow:p y:y title:@"Draw Target Line" sub:@"Line to locked player" on:a.drawTargetLine cb:^(BOOL v){ Config::Get().aim.drawTargetLine = v; }];
+    y = [self addToggleRow:p y:y title:@"Draw Aim FOV" sub:@"Draw aim radius" on:a.drawFov cb:^(BOOL v){ Config::Get().aim.drawFov = v; }];
+    y = [self addComboRow:p y:y title:@"Target Bone" opts:@[@"Head", @"Chest", @"Pelvis", @"Auto"] idx:a.targetBone cb:^(int i){ Config::Get().aim.targetBone = i; }];
+    y = [self addComboRow:p y:y title:@"Trigger Mode" opts:@[@"Fire", @"ADS", @"Fire or ADS", @"Always"] idx:a.triggerMode cb:^(int i){ Config::Get().aim.triggerMode = i; }];
+    y = [self addSliderRow:p y:y title:@"Aim Distance" min:20 max:300 val:a.aimDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().aim.aimDistance = v; }];
+    y = [self addSliderRow:p y:y title:@"FOV" min:10 max:180 val:a.fov fmt:@"%.0f" cb:^(float v){ Config::Get().aim.fov = v; }];
+    y = [self addSliderRow:p y:y title:@"Aim Speed" min:1 max:12 val:a.aimSpeed fmt:@"%.1f" cb:^(float v){ Config::Get().aim.aimSpeed = v; }];
+    y = [self addToggleRow:p y:y title:@"Distance Recoil Comp" sub:@"Compensate recoil by range" on:a.distRecoilComp cb:^(BOOL v){ Config::Get().aim.distRecoilComp = v; }];
+    y = [self addSliderRow:p y:y title:@"Recoil Value" min:1 max:3 val:a.recoilValue fmt:@"%.2f" cb:^(float v){ Config::Get().aim.recoilValue = v; }];
+    y = [self addToggleRow:p y:y title:@"Macro Pull Down" sub:@"Pull down while firing" on:a.macroRecoil cb:^(BOOL v){ Config::Get().aim.macroRecoil = v; }];
+    y = [self addSliderRow:p y:y title:@"Macro Value" min:1 max:5 val:a.macroValue fmt:@"%.2f" cb:^(float v){ Config::Get().aim.macroValue = v; }];
+    p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
+}
+
+- (void)populateMemoryTab:(UIScrollView *)p {
+    auto& m = Config::Get().mem;
+    CGFloat y = 8.0f;
+    y = [self addToggleRow:p y:y title:@"iPad View" sub:@"Custom camera FOV" on:m.ipadView cb:^(BOOL v){ Config::Get().mem.ipadView = v; }];
+    y = [self addSliderRow:p y:y title:@"Camera Value" min:80 max:140 val:m.cameraValue fmt:@"%.0f" cb:^(float v){ Config::Get().mem.cameraValue = v; }];
+    y = [self addToggleRow:p y:y title:@"Hit X" sub:@"High velocity bullet" on:m.hitX cb:^(BOOL v){ Config::Get().mem.hitX = v; }];
+    y = [self addToggleRow:p y:y title:@"Small Crosshair" sub:@"Weapon spread reduction" on:m.smallCrosshair cb:^(BOOL v){ Config::Get().mem.smallCrosshair = v; }];
+    y = [self addToggleRow:p y:y title:@"No Weapon Shake" sub:@"Zero recoil & camera shake" on:m.noWeaponShake cb:^(BOOL v){ Config::Get().mem.noWeaponShake = v; }];
+    y = [self addToggleRow:p y:y title:@"Fast Parachute" sub:@"Increase descent & run speed" on:m.fastChute cb:^(BOOL v){ Config::Get().mem.fastChute = v; }];
+
+    UIButton *rst = [UIButton buttonWithType:UIButtonTypeSystem];
+    rst.frame = CGRectMake(8.0f, y + 6.0f, p.bounds.size.width - 16.0f, 34.0f);
+    rst.backgroundColor = [UIColor colorWithRed:0.80f green:0.20f blue:0.22f alpha:0.90f];
+    rst.layer.cornerRadius = 6.0f;
+    [rst setTitle:@"Clean all data app" forState:UIControlStateNormal];
+    [rst setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    rst.titleLabel.font = [UIFont boldSystemFontOfSize:11.5f];
+    [rst addTarget:self action:@selector(onCleanAppData:) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:rst];
+    y += 48.0f;
+    p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
+}
+
+- (void)onCleanAppData:(UIButton *)sender {
     Features::ResetGuestAccount();
-    [btn setTitle:@"Guest Cleared — Restart App Now" forState:UIControlStateNormal];
+    [sender setTitle:@"Cleaned! Restart game" forState:UIControlStateNormal];
 }
 
-- (void)onSlider:(UISlider *)sl {
-    auto &cfg = Config::Get();
-    switch (sl.tag) {
-        case 205: cfg.aim.fovRadius = sl.value; break;
-        case 206: cfg.aim.smooth = sl.value; break;
-        case 302: cfg.mem.ipadFov = sl.value; break;
-        default: break;
+- (void)populateSkinTab:(UIScrollView *)p {
+    auto& s = Config::Get().skin;
+    CGFloat y = 8.0f;
+    y = [self addToggleRow:p y:y title:@"Enable Mod Skin" sub:@"Master skin override" on:s.enableModSkin cb:^(BOOL v){ Config::Get().skin.enableModSkin = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Outfit" sub:@"Apply selected X-Suit" on:s.modOutfit cb:^(BOOL v){ Config::Get().skin.modOutfit = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Weapon" sub:@"Apply selected weapon skins" on:s.modWeapon cb:^(BOOL v){ Config::Get().skin.modWeapon = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Vehicle" sub:@"Vehicle skin & switch effect" on:s.modVehicle cb:^(BOOL v){ Config::Get().skin.modVehicle = v; }];
+    y = [self addToggleRow:p y:y title:@"Gun In Backpack" sub:@"Weapon avatar in backpack" on:s.gunInBag cb:^(BOOL v){ Config::Get().skin.gunInBag = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Backpack" sub:@"Apply backpack skin" on:s.modBackpack cb:^(BOOL v){ Config::Get().skin.modBackpack = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Helmet" sub:@"Apply helmet skin" on:s.modHelmet cb:^(BOOL v){ Config::Get().skin.modHelmet = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Parachute" sub:@"Apply parachute skin" on:s.modParachute cb:^(BOOL v){ Config::Get().skin.modParachute = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Glider" sub:@"Apply glider / hoverboard skin" on:s.modGlider cb:^(BOOL v){ Config::Get().skin.modGlider = v; }];
+    y = [self addToggleRow:p y:y title:@"Skin In Lobby" sub:@"Outfit and vehicle in lobby" on:s.lobbySkin cb:^(BOOL v){ Config::Get().skin.lobbySkin = v; }];
+    y = [self addToggleRow:p y:y title:@"Kill Feed Skin" sub:@"Weapon skin in kill feed" on:s.killFeed cb:^(BOOL v){ Config::Get().skin.killFeed = v; }];
+    y = [self addToggleRow:p y:y title:@"Death Box Skin" sub:@"Weapon skin to death box" on:s.deathBox cb:^(BOOL v){ Config::Get().skin.deathBox = v; }];
+
+    UIButton *rnd = [UIButton buttonWithType:UIButtonTypeSystem];
+    rnd.frame = CGRectMake(8.0f, y + 4.0f, p.bounds.size.width - 16.0f, 32.0f);
+    rnd.backgroundColor = ColAccent();
+    rnd.layer.cornerRadius = 6.0f;
+    [rnd setTitle:@"Random valid ids" forState:UIControlStateNormal];
+    [rnd setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    rnd.titleLabel.font = [UIFont boldSystemFontOfSize:11.0f];
+    [rnd addTarget:self action:@selector(onRandomSkins) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:rnd];
+    y += 42.0f;
+
+    _skinPickBtns = [NSMutableArray array];
+    for (int i = 0; i < 62; ++i) {
+        const auto& cat = kSkinCategories[i];
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.frame = CGRectMake(8.0f, y, p.bounds.size.width - 16.0f, 30.0f);
+        btn.backgroundColor = ColBgSide();
+        btn.layer.cornerRadius = 6.0f;
+        btn.layer.borderWidth = 0.8f;
+        btn.layer.borderColor = ColBorder().CGColor;
+        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        btn.titleEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
+        btn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5f];
+        [btn setTitleColor:ColTextMain() forState:UIControlStateNormal];
+        btn.tag = i;
+        [self refreshSkinBtnTitle:btn];
+        [btn addTarget:self action:@selector(onSkinPickTap:) forControlEvents:UIControlEventTouchUpInside];
+        [p addSubview:btn];
+        [_skinPickBtns addObject:btn];
+        y += 34.0f;
+    }
+    p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
+}
+
+- (void)refreshSkinBtnTitle:(UIButton *)btn {
+    int i = (int)btn.tag;
+    const auto& cat = kSkinCategories[i];
+    int sel = Config::Get().skin.selected[i];
+    if (sel <= 0 || sel >= cat.count) {
+        [btn setTitle:[NSString stringWithFormat:@"%s: Default (%d opts)", cat.name, cat.count] forState:UIControlStateNormal];
+    } else {
+        [btn setTitle:[NSString stringWithFormat:@"%s: #%d [0x%X]", cat.name, sel, cat.ids[sel]] forState:UIControlStateNormal];
+    }
+}
+
+- (void)onRandomSkins {
+    Features::RandomizeSkins();
+    for (UIButton *b in _skinPickBtns) [self refreshSkinBtnTitle:b];
+}
+
+- (void)onSkinPickTap:(UIButton *)btn {
+    int i = (int)btn.tag;
+    int& sel = Config::Get().skin.selected[i];
+    sel = (sel + 1) % kSkinCategories[i].count;
+    [self refreshSkinBtnTitle:btn];
+}
+
+- (void)populateCustomTab:(UIScrollView *)p {
+    auto& c = Config::Get().custom;
+    CGFloat y = 8.0f;
+    y = [self addToggleRow:p y:y title:@"Enable Touch Aimbot" sub:@"Zero-memory camera touch aim" on:c.enabled cb:^(BOOL v){ Config::Get().custom.enabled = v; }];
+    y = [self addToggleRow:p y:y title:@"Draw Aim FOV" sub:@"Show FOV circle" on:c.drawFov cb:^(BOOL v){ Config::Get().custom.drawFov = v; }];
+    y = [self addToggleRow:p y:y title:@"Draw Target Line" sub:@"Line to active lock" on:c.drawTargetLine cb:^(BOOL v){ Config::Get().custom.drawTargetLine = v; }];
+    y = [self addToggleRow:p y:y title:@"Ignore Bots" sub:@"Skip AI bots" on:c.ignoreBots cb:^(BOOL v){ Config::Get().custom.ignoreBots = v; }];
+    y = [self addToggleRow:p y:y title:@"Ignore Knocked" sub:@"Skip knocked enemies" on:c.ignoreKnock cb:^(BOOL v){ Config::Get().custom.ignoreKnock = v; }];
+    y = [self addToggleRow:p y:y title:@"Check Visible" sub:@"Require line of sight" on:c.checkVisible cb:^(BOOL v){ Config::Get().custom.checkVisible = v; }];
+    y = [self addComboRow:p y:y title:@"Target Bone" opts:@[@"Head", @"Neck", @"Chest", @"Auto"] idx:c.targetBone cb:^(int i){ Config::Get().custom.targetBone = i; }];
+    y = [self addComboRow:p y:y title:@"Trigger Mode" opts:@[@"Fire Only", @"Camera Touch", @"Fire or Touch", @"Always (Touch)"] idx:c.triggerMode cb:^(int i){ Config::Get().custom.triggerMode = i; }];
+    y = [self addComboRow:p y:y title:@"Touch Zone" opts:@[@"Right Half (Camera)", @"Full Screen"] idx:c.touchZone cb:^(int i){ Config::Get().custom.touchZone = i; }];
+    y = [self addSliderRow:p y:y title:@"FOV Radius" min:20 max:250 val:c.fovRadius fmt:@"%.0fpx" cb:^(float v){ Config::Get().custom.fovRadius = v; }];
+    y = [self addSliderRow:p y:y title:@"Max Distance" min:20 max:300 val:c.maxDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().custom.maxDistance = v; }];
+    y = [self addSliderRow:p y:y title:@"X Speed" min:0.2f max:3.0f val:c.xSpeed fmt:@"%.2f" cb:^(float v){ Config::Get().custom.xSpeed = v; }];
+    y = [self addSliderRow:p y:y title:@"Y Speed" min:0.2f max:3.0f val:c.ySpeed fmt:@"%.2f" cb:^(float v){ Config::Get().custom.ySpeed = v; }];
+    y = [self addSliderRow:p y:y title:@"Smoothness" min:1.5f max:15.0f val:c.smooth fmt:@"%.1f" cb:^(float v){ Config::Get().custom.smooth = v; }];
+    y = [self addSliderRow:p y:y title:@"Max Step / Frame" min:2 max:35 val:c.maxStepPx fmt:@"%.1fpx" cb:^(float v){ Config::Get().custom.maxStepPx = v; }];
+    y = [self addSliderRow:p y:y title:@"Recoil Pull-Down" min:0 max:8 val:c.recoilPull fmt:@"%.1fpx" cb:^(float v){ Config::Get().custom.recoilPull = v; }];
+    y = [self addSliderRow:p y:y title:@"Prediction Scale" min:0 max:1.5f val:c.predScale fmt:@"%.2f" cb:^(float v){ Config::Get().custom.predScale = v; }];
+    y = [self addSliderRow:p y:y title:@"Deadzone" min:0 max:10 val:c.deadzone fmt:@"%.1fpx" cb:^(float v){ Config::Get().custom.deadzone = v; }];
+    p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
+}
+
+static void AddLineSeg(CGMutablePathRef path, float x1, float y1, float x2, float y2) {
+    CGPathMoveToPoint(path, nullptr, x1, y1);
+    CGPathAddLineToPoint(path, nullptr, x2, y2);
+}
+
+static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, int a, int b) {
+    if (p.bonesScreenOk[a] && p.bonesScreenOk[b]) {
+        AddLineSeg(path, p.screenBones[a].X, p.screenBones[a].Y, p.screenBones[b].X, p.screenBones[b].Y);
     }
 }
 
 - (void)onFrame {
-    const auto &cfg = Config::Get();
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
+    const auto& cfg = Config::Get();
+    _frameTick++;
+    float W = self.bounds.size.width;
+    float H = self.bounds.size.height;
 
     uintptr_t world = UE4::GetGWorld();
     uintptr_t pc = world ? UE4::GetLocalPlayerController(world) : 0;
     uintptr_t localPawn = world ? UE4::GetLocalPawn(world) : 0;
+
     if (localPawn) {
         Antiban::ZeroUE4AntiCheat(localPawn);
-        Features::ApplyMemoryFeatures(localPawn);
+        Features::ApplyMemoryFeatures(world, pc, localPawn);
     }
-    if (pc || localPawn) Features::ApplySkinMod(pc, localPawn);
-
-    std::vector<UE4::PlayerSnapshot> players;
-    int enemyCount = 0;
-    if (cfg.esp.enabled || cfg.aim.enabled) {
-        UE4::CollectPlayers((float)w, (float)h, players, enemyCount);
+    if ((_frameTick & 15u) == 0u) {
+        Features::ApplySkinMod(world, pc, localPawn);
     }
 
-    g_aimDelta = Features::UpdateInputAimbot(players, (float)w, (float)h, g_touchActive);
+    static std::vector<UE4::PlayerSnapshot> players;
+    static std::vector<UE4::WorldObjectSnapshot> objs;
+    FMinimalViewInfo pov{};
+    int pCnt = 0, bCnt = 0;
+    bool hasWorld = UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov);
 
-    _enemyCountLabel.hidden = !cfg.esp.enemyCount;
-    _enemyCountLabel.text = (enemyCount == 0)
-        ? @"[ Clear ]"
-        : [NSString stringWithFormat:@"[ Enemies: %d ]", enemyCount];
+    bool hasCamTouch = (g_camTouch != nil);
+    Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, players, W, H);
+    Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, hasCamTouch);
+    g_touchAim = cAim;
 
-    UIBezierPath *boxPath = [UIBezierPath bezierPath];
-    UIBezierPath *linePath = [UIBezierPath bezierPath];
-    UIBezierPath *hpPath = [UIBezierPath bezierPath];
-    UIBezierPath *aimPath = [UIBezierPath bezierPath];
+    CGMutablePathRef boxPath    = CGPathCreateMutable();
+    CGMutablePathRef linePath   = CGPathCreateMutable();
+    CGMutablePathRef bonePath   = CGPathCreateMutable();
+    CGMutablePathRef healthPath = CGPathCreateMutable();
+    CGMutablePathRef alertPath  = CGPathCreateMutable();
+    CGMutablePathRef aimPath    = CGPathCreateMutable();
 
-    if (cfg.mem.overlayCrosshair) {
-        CGFloat cx = w * 0.5f, cy = h * 0.5f;
-        [boxPath moveToPoint:CGPointMake(cx - 5.0f, cy)];
-        [boxPath addLineToPoint:CGPointMake(cx + 5.0f, cy)];
-        [boxPath moveToPoint:CGPointMake(cx, cy - 5.0f)];
-        [boxPath addLineToPoint:CGPointMake(cx, cy + 5.0f)];
-    }
+    int lblIdx = 0;
+    auto pushLabel = [&](float x, float y, float lw, float lh, NSString *text, UIColor *col) {
+        if (lblIdx >= (int)_textPool.count) return;
+        UILabel *l = _textPool[lblIdx++];
+        l.frame = CGRectMake(x - lw * 0.5f, y, lw, lh);
+        l.text = text;
+        l.textColor = col;
+        l.hidden = NO;
+    };
 
-    if (cfg.aim.enabled && cfg.aim.drawFov) {
-        CGFloat r = cfg.aim.fovRadius;
-        [aimPath appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w * 0.5f - r, h * 0.5f - r, r * 2.0f, r * 2.0f)]];
-    }
-    if (cfg.aim.enabled && cfg.aim.drawLine && g_aimDelta.active) {
-        [aimPath moveToPoint:CGPointMake(w * 0.5f, h * 0.5f)];
-        [aimPath addLineToPoint:CGPointMake(g_aimDelta.targetScreen.X, g_aimDelta.targetScreen.Y)];
-    }
-
-    for (UILabel *lbl in _textPool) lbl.hidden = YES;
-    NSInteger labelIdx = 0;
-
-    if (cfg.esp.enabled) {
-        for (const auto &p : players) {
-            if (!p.onScreen || p.distanceMeters > cfg.esp.maxDistance) continue;
-            if (cfg.esp.hideBot && p.isBot) continue;
-
-            CGFloat boxH = fabs(p.screenFeet.Y - p.screenHead.Y);
-            if (boxH < 6.0f) boxH = 6.0f;
-            CGFloat boxW = boxH * 0.55f;
-            CGRect rect = CGRectMake(p.screenHead.X - boxW * 0.5f, p.screenHead.Y, boxW, boxH);
-
-            if (cfg.esp.box) {
-                [boxPath appendPath:[UIBezierPath bezierPathWithRect:rect]];
+    if (hasWorld && cfg.player.enabled) {
+        for (const auto& p : players) {
+            if (p.offscreenArrow && cfg.player.arrow360) {
+                CGPathAddEllipseInRect(alertPath, nullptr, CGRectMake(p.arrowPos.X - 5, p.arrowPos.Y - 5, 10, 10));
             }
-            if (cfg.esp.skeleton && p.bonesValid) {
-                [boxPath moveToPoint:CGPointMake(p.screenHead.X, p.screenHead.Y)];
-                [boxPath addLineToPoint:CGPointMake(p.screenNeck.X, p.screenNeck.Y)];
-                [boxPath addLineToPoint:CGPointMake(p.screenPelvis.X, p.screenPelvis.Y)];
-                [boxPath addLineToPoint:CGPointMake(p.screenFeet.X, p.screenFeet.Y)];
+            if (!p.onScreen) continue;
+
+            float topY = p.screenHead.Y;
+            float botY = p.screenFeet.Y;
+            if (botY <= topY + 4.0f) continue;
+            float boxH = botY - topY;
+            float boxW = boxH * 0.52f;
+            float leftX = p.screenHead.X - boxW * 0.5f;
+
+            if (cfg.player.box) {
+                CGPathAddRect(boxPath, nullptr, CGRectMake(leftX, topY, boxW, boxH));
             }
-            if (cfg.esp.line) {
-                [linePath moveToPoint:CGPointMake(w * 0.5f, 48.0f)];
-                [linePath addLineToPoint:CGPointMake(p.screenHead.X, p.screenHead.Y)];
+            if (cfg.player.line) {
+                AddLineSeg(linePath, W * 0.5f, 40.0f, p.screenHead.X, topY);
             }
-            if (cfg.esp.health) {
-                CGFloat ratio = (p.healthMax > 0.0f) ? (p.health / p.healthMax) : 0.0f;
-                if (ratio < 0.0f) ratio = 0.0f;
-                if (ratio > 1.0f) ratio = 1.0f;
-                CGFloat bx = rect.origin.x - 4.0f;
-                [hpPath moveToPoint:CGPointMake(bx, rect.origin.y + rect.size.height)];
-                [hpPath addLineToPoint:CGPointMake(bx, rect.origin.y + rect.size.height * (1.0f - ratio))];
+            if (cfg.player.bone && p.bonesValid) {
+                DrawBoneLink(bonePath, p, UE4::B_HEAD, UE4::B_NECK);
+                DrawBoneLink(bonePath, p, UE4::B_NECK, UE4::B_PELVIS);
+                DrawBoneLink(bonePath, p, UE4::B_NECK, UE4::B_R_UPPERARM);
+                DrawBoneLink(bonePath, p, UE4::B_R_UPPERARM, UE4::B_R_FOREARM);
+                DrawBoneLink(bonePath, p, UE4::B_R_FOREARM, UE4::B_R_HAND);
+                DrawBoneLink(bonePath, p, UE4::B_NECK, UE4::B_L_UPPERARM);
+                DrawBoneLink(bonePath, p, UE4::B_L_UPPERARM, UE4::B_L_FOREARM);
+                DrawBoneLink(bonePath, p, UE4::B_L_FOREARM, UE4::B_L_HAND);
+                DrawBoneLink(bonePath, p, UE4::B_PELVIS, UE4::B_R_THIGH);
+                DrawBoneLink(bonePath, p, UE4::B_R_THIGH, UE4::B_R_CALF);
+                DrawBoneLink(bonePath, p, UE4::B_R_CALF, UE4::B_R_FOOT);
+                DrawBoneLink(bonePath, p, UE4::B_PELVIS, UE4::B_L_THIGH);
+                DrawBoneLink(bonePath, p, UE4::B_L_THIGH, UE4::B_L_CALF);
+                DrawBoneLink(bonePath, p, UE4::B_L_CALF, UE4::B_L_FOOT);
             }
-            if ((cfg.esp.name || cfg.esp.distance) && labelIdx < (NSInteger)_textPool.count) {
-                UILabel *lbl = _textPool[labelIdx++];
-                lbl.text = [NSString stringWithFormat:@"%s [%.0fm]", p.name, p.distanceMeters];
-                lbl.frame = CGRectMake(p.screenHead.X - 65.0f, p.screenHead.Y - 15.0f, 130.0f, 14.0f);
-                lbl.hidden = NO;
+            if (cfg.player.health) {
+                float pct = fmax(0.0f, fmin(1.0f, p.health / (p.healthMax > 1.0f ? p.healthMax : 100.0f)));
+                AddLineSeg(healthPath, leftX - 4.0f, botY, leftX - 4.0f, botY - boxH * pct);
+            }
+            if (cfg.player.name || cfg.player.distance) {
+                NSMutableString *s = [NSMutableString string];
+                if (cfg.player.name) [s appendFormat:@"%s", p.name];
+                if (cfg.player.distance) [s appendFormat:@" [%.0fm]", p.distanceMeters];
+                UIColor *c = p.isBot ? [UIColor cyanColor] : (p.isVisible ? [UIColor whiteColor] : [UIColor colorWithRed:1.0f green:0.85f blue:0.35f alpha:1.0f]);
+                pushLabel(p.screenHead.X, topY - 15.0f, 130.0f, 13.0f, s, c);
+            }
+            if (cfg.player.weapon && p.weaponName[0]) {
+                pushLabel(p.screenHead.X, botY + 2.0f, 100.0f, 12.0f, [NSString stringWithUTF8String:p.weaponName], [UIColor colorWithRed:1.0f green:0.82f blue:0.35f alpha:1.0f]);
             }
         }
     }
 
-    _espBoxLayer.path = boxPath.CGPath;
-    _espLineLayer.path = linePath.CGPath;
-    _espHealthLayer.path = hpPath.CGPath;
-    _aimFovLayer.path = aimPath.CGPath;
+    if (hasWorld) {
+        for (const auto& o : objs) {
+            if (o.kind == UE4::OBJ_GRENADE) {
+                CGPathAddEllipseInRect(alertPath, nullptr, CGRectMake(o.screenPos.X - 10, o.screenPos.Y - 10, 20, 20));
+                pushLabel(o.screenPos.X, o.screenPos.Y - 22.0f, 110.0f, 13.0f,
+                          [NSString stringWithFormat:@"%s (%.0fm)", o.label, o.distanceMeters], [UIColor redColor]);
+            } else {
+                UIColor *oc = [UIColor colorWithRed:((o.colorHex >> 16) & 0xFF) / 255.f
+                                              green:((o.colorHex >> 8) & 0xFF) / 255.f
+                                               blue:(o.colorHex & 0xFF) / 255.f alpha:1.0f];
+                pushLabel(o.screenPos.X, o.screenPos.Y - 6.0f, 120.0f, 12.0f,
+                          [NSString stringWithFormat:@"%s [%.0fm]", o.label, o.distanceMeters], oc);
+            }
+        }
+    }
+
+    if (cfg.custom.enabled) {
+        if (cfg.custom.drawFov) {
+            float r = cfg.custom.fovRadius;
+            CGPathAddEllipseInRect(aimPath, nullptr, CGRectMake(W * 0.5f - r, H * 0.5f - r, r * 2.0f, r * 2.0f));
+        }
+        if (cfg.custom.drawTargetLine && cAim.hasTarget) {
+            AddLineSeg(aimPath, W * 0.5f, H * 0.5f, cAim.targetScreen.X, cAim.targetScreen.Y);
+        }
+    }
+    if (cfg.aim.enabled) {
+        if (cfg.aim.drawFov) {
+            float r = cfg.aim.fov;
+            CGPathAddEllipseInRect(aimPath, nullptr, CGRectMake(W * 0.5f - r, H * 0.5f - r, r * 2.0f, r * 2.0f));
+        }
+        if (cfg.aim.drawTargetLine && zAim.hasTarget) {
+            AddLineSeg(aimPath, W * 0.5f, H * 0.5f, zAim.targetScreen.X, zAim.targetScreen.Y);
+        }
+    }
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (int i = lblIdx; i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
+    _espBoxLayer.path    = boxPath;
+    _espLineLayer.path   = linePath;
+    _espBoneLayer.path   = bonePath;
+    _espHealthLayer.path = healthPath;
+    _espAlertLayer.path  = alertPath;
+    _aimFovLayer.path    = aimPath;
+
+    _enemyCountLabel.hidden = !(cfg.player.enabled && cfg.player.enemyCount);
+    if (!_enemyCountLabel.hidden) {
+        _enemyCountLabel.text = hasWorld
+            ? [NSString stringWithFormat:@"Players: %d   Bots: %d", pCnt, bCnt]
+            : @"In Lobby / Waiting Match";
+    }
+    [CATransaction commit];
+
+    CGPathRelease(boxPath);
+    CGPathRelease(linePath);
+    CGPathRelease(bonePath);
+    CGPathRelease(healthPath);
+    CGPathRelease(alertPath);
+    CGPathRelease(aimPath);
 }
 
 @end
 
+static void AttachOverlayWhenReady() {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *win = FindActiveKeyWindow();
+        if (!win) { AttachOverlayWhenReady(); return; }
+        OverlayMenuView *ov = [[OverlayMenuView alloc] initWithFrame:win.bounds];
+        ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [win addSubview:ov];
+    });
+}
+
 __attribute__((constructor))
 static void InitCheatDylib() {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        Antiban::ApplySafeAnogsPatches();
-        InstallTouchAimSwizzle();
-        UIWindow *keyWin = nil;
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (w.isKeyWindow) { keyWin = w; break; }
-        }
-        if (!keyWin) keyWin = [UIApplication sharedApplication].windows.firstObject;
-        if (keyWin) {
-            OverlayMenuView *overlay = [[OverlayMenuView alloc] initWithFrame:keyWin.bounds];
-            overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            [keyWin addSubview:overlay];
-        }
-    });
+    // Immediately apply anogs hooks, C/sysctl/uname/dyld hooks, ObjC spoofers,
+    // and touch swizzles at dyld load before Krafton logo / SDK init completes.
+    Antiban::InitOnLoad();
+    InstallTouchAimSwizzle();
+    AttachOverlayWhenReady();
 }

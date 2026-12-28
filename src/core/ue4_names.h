@@ -22,4 +22,13 @@ uintptr_t FindObject(const char* fullName);
 // Calls UObject::ProcessEvent (vtable[76] / +0x260)
 void ProcessEvent(uintptr_t obj, uintptr_t func, void* params);
 
+// Cached UE4 helpers (fast / O(1) after single-pass warmup)
+void WarmupNameAndObjectCaches();
+bool IsActorA(uintptr_t obj, const char* classNameSubstr);
+uintptr_t GetCachedFunction(const char* fullName);
+bool GetBoneWorldPos(uintptr_t character, const char* boneName, float outVec3[3]);
+bool GetActorWorldPos(uintptr_t actor, float outVec3[3]);
+int32_t GetWeaponID(uintptr_t weapon);
+bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor);
+
 } // namespace UE4Names

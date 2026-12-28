@@ -3,67 +3,145 @@
 
 namespace Config {
 
-struct EspConfig {
+struct PlayerEspConfig {
     bool enabled = true;
-    bool box = true;
     bool line = false;
-    bool skeleton = true;
+    bool box = true;
+    bool bone = true;
     bool health = true;
     bool name = true;
     bool distance = true;
     bool weapon = true;
-    bool hideBot = false;
+    bool skipBot = false;
     bool enemyCount = true;
     bool arrow360 = true;
-    float maxDistance = 300.0f;
-    float arrowRadius = 110.0f;
-
-    bool itemsEnabled = false;
-    bool vehiclesEnabled = false;
-    float itemMaxDistance = 80.0f;
-    float vehicleMaxDistance = 300.0f;
+    bool grenadeWarning = true;
+    float arrowRadius = 120.0f;
+    float espDistance = 300.0f;
 };
 
-struct AimConfig {
-    bool enabled = false;        // Input-level aimbot (no memory ControlRotation writes)
-    bool ignoreBot = false;
+struct ItemEspConfig {
+    bool drawItem = false;
+    bool drawVehicles = false;
+
+    // 30 Item categories (matches Zolo 1:1)
+    bool ar = true;
+    bool srDmr = true;
+    bool smg = true;
+    bool shotgun = true;
+    bool lmg = true;
+    bool pistol = true;
+    bool melee = true;
+    bool ammo9mm = true;
+    bool ammo762 = true;
+    bool ammo556 = true;
+    bool ammo12g = true;
+    bool ammo45 = true;
+    bool ammo300 = true;
+    bool ammoBolt = true;
+    bool scopeRedDot = true;
+    bool scopeHolo = true;
+    bool scope2x = true;
+    bool scope3x = true;
+    bool scope4x = true;
+    bool scope6x = true;
+    bool scope8x = true;
+    bool heal = true;
+    bool grenade = true;
+    bool smoke = true;
+    bool stun = true;
+    bool molotov = true;
+    bool bagLv3 = true;
+    bool helmetLv3 = true;
+    bool vestLv3 = true;
+    bool lootBox = true;
+
+    // 27 Vehicle toggles (matches Zolo 1:1)
+    bool veh[27] = {
+        true, true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true, true
+    };
+
+    float itemDistance = 150.0f;
+    float vehicleDistance = 150.0f;
+};
+
+struct ZoloAimConfig {
+    bool enabled = false;
+    bool skipBot = false;
+    bool skipKnock = true;
+    bool checkVisible = true;
+    bool shotgunAim = false;
+    bool drawTargetLine = false;
+    bool drawFov = false;
+    int targetBone = 0;       // 0=Head, 1=Chest, 2=Pelvis, 3=Auto
+    int triggerMode = 0;      // 0=Fire, 1=ADS, 2=Fire or ADS, 3=Always
+    float aimDistance = 150.0f;
+    float fov = 75.0f;
+    float aimSpeed = 4.0f;
+    bool distRecoilComp = false;
+    float recoilValue = 1.0f;
+    bool macroRecoil = false;
+    float macroValue = 1.0f;
+};
+
+struct ZoloMemoryConfig {
+    bool ipadView = false;
+    float cameraValue = 90.0f;
+    bool hitX = false;
+    bool smallCrosshair = false; // "Tâm Cộng" (memory weapon crosshair tighten)
+    bool noWeaponShake = false;
+    bool fastChute = false;
+};
+
+struct SkinModConfig {
+    bool enableModSkin = false;
+    bool modOutfit = true;
+    bool modWeapon = true;
+    bool modVehicle = true;
+    bool gunInBag = true;
+    bool modBackpack = true;
+    bool modHelmet = true;
+    bool modParachute = true;
+    bool modGlider = true;
+    bool lobbySkin = true;
+    bool killFeed = true;
+    bool deathBox = true;
+    int selected[62] = {};    // index into each kSkinCategories[i]
+};
+
+struct CustomTouchAimConfig {
+    bool enabled = false;
+    bool drawFov = true;
+    bool drawTargetLine = true;
+    bool ignoreBots = false;
     bool ignoreKnock = true;
     bool checkVisible = true;
-    bool drawFov = true;
-    bool drawLine = false;
-    float fovRadius = 90.0f;     // screen pixels
-    float smooth = 6.0f;         // higher = slower/more human
-    float maxStepPx = 18.0f;     // max per-frame touch delta
+    int targetBone = 0;       // 0=Head, 1=Neck, 2=Chest, 3=Auto
+    int triggerMode = 0;      // 0=Fire Only, 1=Camera Touch, 2=Fire or Touch, 3=Always
+    int touchZone = 0;        // 0=Right Half, 1=Full Screen
+    float fovRadius = 95.0f;  // px
     float maxDistance = 200.0f;
-    int targetBone = 0;          // 0 = Head, 1 = Neck, 2 = Chest
-    int triggerMode = 0;         // 0 = On Fire/Touch, 1 = Always in FOV
-};
-
-struct MemoryConfig {
-    bool ipadView = false;
-    float ipadFov = 105.0f;
-    bool smallCrosshair = false;
-    bool overlayCrosshair = true; // Safe 0-memory-write crosshair dot
-    bool noRecoil = false;
-    bool noSpread = false;
-    bool speedBoost = false;
-};
-
-struct SkinConfig {
-    bool modSkin = false;
-    int32_t outfitId = 1405628;    // X-Suit / Mythic outfit ID
-    int32_t helmetId = 1501003001; // Lv3 Helmet skin ID
-    int32_t bagId = 1502003001;    // Lv3 Bag skin ID
-    int32_t weaponSkinId = 1101004046; // M416 Glacier / Mythic weapon skin
+    float xSpeed = 1.0f;
+    float ySpeed = 1.0f;
+    float smooth = 5.5f;      // 1.5..15.0
+    float maxStepPx = 18.0f;  // 2..35 px/frame
+    float recoilPull = 0.0f;  // 0..8 px/frame while firing
+    float predScale = 0.35f;  // 0..1.5 velocity prediction
+    float deadzone = 2.0f;    // 0..10 px
 };
 
 struct CheatConfig {
-    bool menuOpen = true;
-    int activeTab = 0;           // 0 = ESP, 1 = Aim, 2 = Memory, 3 = Skin/Misc
-    EspConfig esp;
-    AimConfig aim;
-    MemoryConfig mem;
-    SkinConfig skin;
+    bool menuOpen = false;
+    bool hideRecording = false;
+    int activeTab = 0;        // 0=PLAYER, 1=iTEM, 2=AIMBOT, 3=MEMORY, 4=SKIN, 5=CUSTOM
+    PlayerEspConfig player;
+    ItemEspConfig item;
+    ZoloAimConfig aim;
+    ZoloMemoryConfig mem;
+    SkinModConfig skin;
+    CustomTouchAimConfig custom;
 };
 
 inline CheatConfig& Get() {

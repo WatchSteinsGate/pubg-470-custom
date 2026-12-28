@@ -2,10 +2,20 @@
 #include "zolo_hooks.h"
 #include "../../offsets.h"
 #include "../core/safe_mem.h"
+#include "../core/ue4_names.h"
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <unistd.h>
 #include <cstring>
-#include <vector>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 #include <string>
 
 namespace Antiban {
@@ -95,13 +105,15 @@ static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t 
         }
     }
     if (cmd == 0x12 && outBuf && outLen) {
-        ScrubStr(outBuf, outLen, "CustomCheat");
-        ScrubStr(outBuf, outLen, "substrate");
-        ScrubStr(outBuf, outLen, "CydiaSubstrate");
-        ScrubStr(outBuf, outLen, "libhooker");
-        ScrubStr(outBuf, outLen, "ellekit");
-        ScrubStr(outBuf, outLen, "substitute");
-        ScrubStr(outBuf, outLen, "frida");
+        static const char* kScrub[] = {
+            "PxExtObjc", "CustomCheat", "substrate", "CydiaSubstrate",
+            "MobileSubstrate", "libhooker", "ellekit", "substitute",
+            "frida", "Dobby", "AnogsHooks", "Service15we", "Support7ha",
+            "Utility8z53", "Utilityyrq"
+        };
+        for (const char* s : kScrub) {
+            ScrubStr(outBuf, outLen, s);
+        }
     }
     return ret;
 }
@@ -184,13 +196,137 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
 bool ApplySafeAnogsPatches() {
     uintptr_t anogs = Mem::GetImageBase("anogs");
     if (!anogs) return false;
-
-    // Note: the 14 static anogs.__TEXT patches are already applied on-disk in
-    // build_custom_ipa.py before signing. Writing __TEXT at runtime on non-JB iOS
-    // invalidates code-signed pages (CODESIGNING: Invalid Page / SIGKILL).
     bool ok = ActivateZoloHookData(anogs);
     InstallZoloCHooks(anogs);
     return ok;
+}
+
+// ============================================================================
+// ObjC Spoofers (UIDevice / ASIdentifierManager / NSProcessInfo) & Cleaner
+// ============================================================================
+struct OSVerStruct { long major; long minor; long patch; };
+
+static id g_spoofedVendorUUID = nil;
+
+static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
+    if (!g_spoofedVendorUUID) {
+        Class cls = objc_getClass("NSUUID");
+        id u = reinterpret_cast<id(*)(id, SEL)>(objc_msgSend)(cls, sel_registerName("UUID"));
+        if (u) CFRetain(reinterpret_cast<CFTypeRef>(u));
+        g_spoofedVendorUUID = u;
+    }
+    return g_spoofedVendorUUID;
+}
+
+static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {
+    return nil;
+}
+
+static OSVerStruct HookOperatingSystemVersion(id /*self*/, SEL /*_cmd*/) {
+    const auto& os = GetSpoofedOSVersion();
+    return { os.major, os.minor, os.patch };
+}
+
+static id HookOperatingSystemVersionString(id /*self*/, SEL /*_cmd*/) {
+    const auto& os = GetSpoofedOSVersion();
+    char buf[96];
+    snprintf(buf, sizeof(buf), "Version %s (Build %s)", os.versionStr, os.buildStr);
+    Class strCls = objc_getClass("NSString");
+    return reinterpret_cast<id(*)(id, SEL, const char*)>(objc_msgSend)(
+        strCls, sel_registerName("stringWithUTF8String:"), buf);
+}
+
+static id HookSystemVersion(id /*self*/, SEL /*_cmd*/) {
+    const auto& os = GetSpoofedOSVersion();
+    Class strCls = objc_getClass("NSString");
+    return reinterpret_cast<id(*)(id, SEL, const char*)>(objc_msgSend)(
+        strCls, sel_registerName("stringWithUTF8String:"), os.versionStr);
+}
+
+static void InstallObjCSpoofers() {
+    if (Class devCls = objc_getClass("UIDevice")) {
+        if (Method m = class_getInstanceMethod(devCls, sel_registerName("identifierForVendor"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookIdentifierForVendor));
+        }
+        if (Method m = class_getInstanceMethod(devCls, sel_registerName("systemVersion"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookSystemVersion));
+        }
+    }
+    if (Class idMgr = objc_getClass("ASIdentifierManager")) {
+        if (Method m = class_getInstanceMethod(idMgr, sel_registerName("advertisingIdentifier"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
+        }
+    }
+    if (Class procCls = objc_getClass("NSProcessInfo")) {
+        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersion"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookOperatingSystemVersion));
+        }
+        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersionString"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookOperatingSystemVersionString));
+        }
+    }
+}
+
+static void StartDocumentsCleaner() {
+    static dispatch_source_t timer = nullptr;
+    if (timer) return;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
+    if (!timer) return;
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                              1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        const char* home = getenv("HOME");
+        if (!home) return;
+        const char* targets[] = {
+            "/Documents/unzipmrpcs.data",
+            "/Documents/iedsafe",
+            "/Documents/ios.crashsight"
+        };
+        char path[512];
+        for (const char* t : targets) {
+            snprintf(path, sizeof(path), "%s%s", home, t);
+            unlink(path);
+        }
+    });
+    dispatch_resume(timer);
+}
+
+static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
+    Dl_info info{};
+    if (dladdr(mh, &info) && info.dli_fname) {
+        if (strstr(info.dli_fname, "anogs")) {
+            ActivateZoloHookData(reinterpret_cast<uintptr_t>(mh));
+        }
+        if (strstr(info.dli_fname, "anogs") || strstr(info.dli_fname, "ShadowTrackerExtra")) {
+            RebindHooksInImage(mh, slide);
+        }
+    }
+}
+
+void InitOnLoad() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        ApplySafeAnogsPatches();
+        _dyld_register_func_for_add_image(&OnDyldImageAdd);
+        InstallObjCSpoofers();
+        StartDocumentsCleaner();
+    });
+}
+
+static bool IsComponentClassMatch(uintptr_t comp, const char* expectedSubstr) {
+    if (!Mem::IsValidPtr(comp)) return false;
+    uintptr_t cls = Mem::Read<uintptr_t>(comp + Offsets::UObject_ClassPrivate);
+    if (!Mem::IsValidPtr(cls)) return false;
+
+    static std::unordered_map<uintptr_t, std::string> s_clsCache;
+    auto it = s_clsCache.find(cls);
+    if (it == s_clsCache.end()) {
+        std::string name = UE4Names::GetObjectName(cls);
+        if (s_clsCache.size() > 2048) s_clsCache.clear();
+        it = s_clsCache.emplace(cls, std::move(name)).first;
+    }
+    return it->second.find(expectedSubstr) != std::string::npos;
 }
 
 void ZeroUE4AntiCheat(uintptr_t localPawn) {
@@ -198,14 +334,14 @@ void ZeroUE4AntiCheat(uintptr_t localPawn) {
 
     // MoveAntiCheatComponent (+0x1870): clear bit 0 at +0x178
     uintptr_t moveAc = Mem::Read<uintptr_t>(localPawn + 0x1870);
-    if (Mem::IsValidPtr(moveAc)) {
+    if (IsComponentClassMatch(moveAc, "AntiCheat")) {
         uint8_t fl = Mem::Read<uint8_t>(moveAc + 0x178);
         if (fl & 1) Mem::Write<uint8_t>(moveAc + 0x178, static_cast<uint8_t>(fl & ~1u));
     }
 
     // Secondary Move/AntiCheat component (+0x1878): clear flags/timers
     uintptr_t secAc = Mem::Read<uintptr_t>(localPawn + 0x1878);
-    if (Mem::IsValidPtr(secAc)) {
+    if (IsComponentClassMatch(secAc, "AntiCheat")) {
         Mem::Write<uint16_t>(secAc + 0x178, 0);
         Mem::Write<uint8_t>(secAc + 0x17A, 0);
         Mem::Write<uint64_t>(secAc + 0x184, 0);
@@ -221,14 +357,14 @@ void ZeroUE4AntiCheat(uintptr_t localPawn) {
 
     // BulletHitInfoUploadComponent (+0xFA0)
     uintptr_t hitUpload = Mem::Read<uintptr_t>(currWpn + 0xFA0);
-    if (Mem::IsValidPtr(hitUpload)) {
+    if (IsComponentClassMatch(hitUpload, "Upload")) {
         Mem::Write<uint32_t>(hitUpload + 0x1E4, 0x01000000u);
         Mem::Write<uint8_t>(hitUpload + 0x1E8, 1);
     }
 
     // WeaponAntiCheatComp (+0xCC0)
     uintptr_t wpnAc = Mem::Read<uintptr_t>(currWpn + 0xCC0);
-    if (Mem::IsValidPtr(wpnAc)) {
+    if (IsComponentClassMatch(wpnAc, "AntiCheat")) {
         Mem::Write<uint8_t>(wpnAc + 0x284, 0);
         Mem::Write<uint8_t>(wpnAc + 0x294, 0);
     }
