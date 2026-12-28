@@ -7,17 +7,25 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install clang, lld, and iOS SDK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld curl xz-utils file
+          curl -sL https://github.com/theos/sdks/archive/refs/heads/master.tar.gz | tar xz
+          mv sdks-master/iPhoneOS16.5.sdk /tmp/iPhoneOS.sdk
+
       - name: Compile CustomCheat.dylib (arm64 iOS)
         run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=14.0 \
-            -dynamiclib -fobjc-arc -std=c++17 -O2 \
+          clang++ -target arm64-apple-ios14.0 -isysroot /tmp/iPhoneOS.sdk \
+            -fuse-ld=lld -dynamiclib -fobjc-arc -std=c++17 -O2 \
+            -Wno-unused-command-line-argument \
+            -Wl,-platform_version,ios,14.0,16.5 \
+            -Wl,-install_name,@executable_path/Frameworks/CustomCheat.dylib \
             -framework UIKit -framework Foundation -framework CoreFoundation -framework QuartzCore -framework CoreGraphics -framework Security \
-            -install_name "@executable_path/Frameworks/CustomCheat.dylib" \
             src/core/ue4_world.cpp \
             src/core/ue4_names.cpp \
             src/antiban/antiban.mm \
@@ -25,7 +33,6 @@ jobs:
             src/features/features.mm \
             src/ui/overlay.mm \
             -o CustomCheat.dylib
-          ldid -S CustomCheat.dylib || codesign -f -s - CustomCheat.dylib
           file CustomCheat.dylib
 
       - name: Upload dylib artifact
@@ -33,8 +40,3 @@ jobs:
         with:
           name: CustomCheat-arm64
           path: CustomCheat.dylib
-
-  build-linux-probe:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "ubuntu runner works"
