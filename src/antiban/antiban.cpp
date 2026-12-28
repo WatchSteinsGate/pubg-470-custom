@@ -150,7 +150,7 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
         uintptr_t slot = table + i * kSlotSize;
         uint64_t rva = *reinterpret_cast<uint64_t*>(slot + 0x00);
         uint64_t origTrampRva = *reinterpret_cast<uint64_t*>(slot + 0x28);
-        uint64_t stubTargetRva = *reinterpret_cast<uint64_t*>(slot + 0x30);
+        uint64_t stubTargetRva = *reinterpret_cast<uint64_t*>(slot + 0x20);
 
         uint64_t handler = 0;
         if (rva == 0x291A4) {
