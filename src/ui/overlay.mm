@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <unistd.h>
 #include "../core/config.h"
 #include "../core/ue4_world.h"
 #include "../core/ue4_names.h"
@@ -617,8 +618,9 @@ typedef void (^CycleBlock)(int idx);
 - (void)onCleanAppData:(UIButton *)sender {
     Features::ResetGuestAccount();
     [sender setTitle:@"Cleaned! Restarting..." forState:UIControlStateNormal];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        exit(0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        Features::ResetGuestAccount();
+        _exit(0);
     });
 }
 

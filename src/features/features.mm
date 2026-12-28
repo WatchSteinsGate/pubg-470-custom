@@ -281,17 +281,47 @@ void ResetGuestAccount() {
         (__bridge id)kSecClassIdentity
     ];
     for (id secClass in secClasses) {
+        // Enumerate all matching keychain items (including access-group & sync items) and delete individually
+        for (id syncVal in @[ (__bridge id)kCFBooleanFalse, (__bridge id)kCFBooleanTrue, (__bridge id)kSecAttrSynchronizableAny ]) {
+            CFTypeRef res = nullptr;
+            NSDictionary *q = @{
+                (__bridge id)kSecClass : secClass,
+                (__bridge id)kSecAttrSynchronizable : syncVal,
+                (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitAll,
+                (__bridge id)kSecReturnAttributes : @YES
+            };
+            if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &res) == errSecSuccess && res) {
+                NSArray *items = CFBridgingRelease(res);
+                if ([items isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *attrs in items) {
+                        NSMutableDictionary *delQ = [NSMutableDictionary dictionary];
+                        delQ[(__bridge id)kSecClass] = secClass;
+                        if (attrs[(__bridge id)kSecAttrAccount]) delQ[(__bridge id)kSecAttrAccount] = attrs[(__bridge id)kSecAttrAccount];
+                        if (attrs[(__bridge id)kSecAttrService]) delQ[(__bridge id)kSecAttrService] = attrs[(__bridge id)kSecAttrService];
+                        if (attrs[(__bridge id)kSecAttrAccessGroup]) delQ[(__bridge id)kSecAttrAccessGroup] = attrs[(__bridge id)kSecAttrAccessGroup];
+                        if (attrs[(__bridge id)kSecAttrServer]) delQ[(__bridge id)kSecAttrServer] = attrs[(__bridge id)kSecAttrServer];
+                        if (attrs[(__bridge id)kSecAttrGeneric]) delQ[(__bridge id)kSecAttrGeneric] = attrs[(__bridge id)kSecAttrGeneric];
+                        SecItemDelete((__bridge CFDictionaryRef)delQ);
+                    }
+                }
+            }
+        }
         SecItemDelete((__bridge CFDictionaryRef)@{ (__bridge id)kSecClass : secClass });
         SecItemDelete((__bridge CFDictionaryRef)@{
             (__bridge id)kSecClass : secClass,
             (__bridge id)kSecAttrSynchronizable : (__bridge id)kSecAttrSynchronizableAny
         });
     }
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    for (NSString *key in [[ud dictionaryRepresentation] allKeys]) {
+        [ud removeObjectForKey:key];
+    }
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
     if (bundleId) {
-        [[NSUserDefaults standardUserDefaults] removePersistentDomainForName:bundleId];
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        [ud removePersistentDomainForName:bundleId];
     }
+    [ud synchronize];
     [NSUserDefaults resetStandardUserDefaults];
 
     NSHTTPCookieStorage *cs = [NSHTTPCookieStorage sharedHTTPCookieStorage];
@@ -321,39 +351,25 @@ void ResetGuestAccount() {
 
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
                      ?: [home stringByAppendingPathComponent:@"Documents"];
-    NSArray<NSString *> *docTargets = @[
-        @"ano_tmp", @"tss_tmp", @"mmkv", @"MSDK", @"iTop", @"GCloud",
-        @"Beacon", @"Bugly", @"CrashSight", @"unzipmrpcs.data", @"iedsafe", @"ios.crashsight",
-        @"ShadowTrackerExtra/Saved/SaveGames",
-        @"ShadowTrackerExtra/Saved/RoleInfo",
-        @"ShadowTrackerExtra/Saved/Config",
-        @"ShadowTrackerExtra/Saved/Logs"
-    ];
-    for (NSString *sub in docTargets) {
-        [fm removeItemAtPath:[docs stringByAppendingPathComponent:sub] error:nil];
-    }
-
-    NSMutableArray<NSString *> *toRemove = [NSMutableArray array];
-    NSDirectoryEnumerator *en = [fm enumeratorAtPath:docs];
-    for (NSString *rel in en) {
-        NSString *low = rel.lowercaseString;
-        if ([low containsString:@"/paks"] || [low hasPrefix:@"paks"] ||
-            [low containsString:@"downloadedpaks"] || [low containsString:@"/content/"]) {
+    // Top-level Documents cleanup: keep ShadowTrackerExtra (handled selectively) and paks/content, wipe everything else (INTL, MSDK, iTop, GCloud, VNG, mmkv, etc.)
+    NSArray<NSString *> *docTop = [fm contentsOfDirectoryAtPath:docs error:nil];
+    for (NSString *item in docTop) {
+        NSString *low = item.lowercaseString;
+        if ([low isEqualToString:@"shadowtrackerextra"] || [low containsString:@"pak"] || [low isEqualToString:@"content"]) {
             continue;
         }
-        if ([low hasSuffix:@".sqlite"] || [low hasSuffix:@".sqlite3"] || [low hasSuffix:@".db"] ||
-            [low hasSuffix:@".sqlite-wal"] || [low hasSuffix:@".sqlite-shm"] ||
-            [low hasSuffix:@"-wal"] || [low hasSuffix:@"-shm"] || [low hasSuffix:@".realm"] ||
-            [low hasSuffix:@".coredata"] || [low hasSuffix:@".plist"] || [low hasSuffix:@".mmkv"] ||
-            [low hasSuffix:@".crc"] || [low containsString:@"guest"] || [low containsString:@"msdk"] ||
-            [low containsString:@"itop"] || [low containsString:@"gcloud"] || [low containsString:@"openid"] ||
-            [low containsString:@"token"] || [low containsString:@"account"] ||
-            [low containsString:@"ano"] || [low containsString:@"tss"]) {
-            [toRemove addObject:[docs stringByAppendingPathComponent:rel]];
-        }
+        [fm removeItemAtPath:[docs stringByAppendingPathComponent:item] error:nil];
     }
-    for (NSString *path in toRemove) {
-        [fm removeItemAtPath:path error:nil];
+
+    // Inside Documents/ShadowTrackerExtra/Saved: wipe all account/save/SDK/config folders while keeping Paks/Content/Movies
+    NSString *savedDir = [docs stringByAppendingPathComponent:@"ShadowTrackerExtra/Saved"];
+    NSArray<NSString *> *savedTop = [fm contentsOfDirectoryAtPath:savedDir error:nil];
+    for (NSString *item in savedTop) {
+        NSString *low = item.lowercaseString;
+        if ([low containsString:@"pak"] || [low isEqualToString:@"movies"] || [low isEqualToString:@"content"]) {
+            continue;
+        }
+        [fm removeItemAtPath:[savedDir stringByAppendingPathComponent:item] error:nil];
     }
 }
 
