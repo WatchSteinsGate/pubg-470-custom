@@ -175,9 +175,10 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
             uint32_t indOff = sects[j].reserved1;
             size_t cnt = sects[j].size / sizeof(void*);
             void** table = reinterpret_cast<void**>(static_cast<uintptr_t>(slide) + sects[j].addr);
-            vm_protect(mach_task_self(), reinterpret_cast<vm_address_t>(table) & ~0xFFFULL,
-                       ((sects[j].size + 0xFFFULL) & ~0xFFFULL) + 0x1000, FALSE,
-                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+            vm_address_t pageStart = reinterpret_cast<vm_address_t>(table) & ~(vm_page_size - 1);
+            vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
+            vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                       VM_PROT_READ | VM_PROT_WRITE);
             for (size_t k = 0; k < cnt; ++k) {
                 uint32_t symIdx = indSyms[indOff + k];
                 if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||

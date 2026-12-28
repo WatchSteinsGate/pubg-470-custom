@@ -143,8 +143,8 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     uintptr_t table = anogs + kHookDataRva;
     if (!Mem::IsValidPtr(table)) return false;
 
-    vm_protect(mach_task_self(), table & ~0xFFFULL, 0x4000, FALSE,
-               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    vm_protect(mach_task_self(), table & ~(vm_page_size - 1), 0x4000, FALSE,
+               VM_PROT_READ | VM_PROT_WRITE);
 
     for (size_t i = 0; i < kSlotCount; ++i) {
         uintptr_t slot = table + i * kSlotSize;
@@ -185,34 +185,12 @@ bool ApplySafeAnogsPatches() {
     uintptr_t anogs = Mem::GetImageBase("anogs");
     if (!anogs) return false;
 
-    const uintptr_t targets[] = {
-        Offsets::Anogs::black_module_macho,
-        Offsets::Anogs::bmc,
-        Offsets::Anogs::scan_engine_objvm,
-        Offsets::Anogs::crack_scaner_objvm,
-        Offsets::Anogs::jailbroken_check,
-        Offsets::Anogs::sysctl_P_TRACED,
-        Offsets::Anogs::debugger_report,
-        Offsets::Anogs::shell_report,
-        Offsets::Anogs::DoRiskFileTCJTask,
-        Offsets::Anogs::sc_protect,
-        Offsets::Anogs::ts2_mod,
-        Offsets::Anogs::ts2_iih,
-        Offsets::Anogs::enable_ios_aac,
-        Offsets::Anogs::dyld_enum_180f54,
-    };
-
-    bool allOk = true;
-    for (uintptr_t rva : targets) {
-        if (!PatchRetZero(anogs + rva)) {
-            allOk = false;
-        }
-    }
-    if (!ActivateZoloHookData(anogs)) {
-        allOk = false;
-    }
+    // Note: the 14 static anogs.__TEXT patches are already applied on-disk in
+    // build_custom_ipa.py before signing. Writing __TEXT at runtime on non-JB iOS
+    // invalidates code-signed pages (CODESIGNING: Invalid Page / SIGKILL).
+    bool ok = ActivateZoloHookData(anogs);
     InstallZoloCHooks(anogs);
-    return allOk;
+    return ok;
 }
 
 void ZeroUE4AntiCheat(uintptr_t localPawn) {
