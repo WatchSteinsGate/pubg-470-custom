@@ -165,7 +165,9 @@ void WarmupNameAndObjectCaches() {
         "Function Gameplay.BackpackComponent.OnRep_ItemListNet",
         "Function Gameplay.BackpackComponent.NotifyItemUpdated",
         "Function Engine.Actor.K2_GetActorLocation",
-        "Function Engine.Controller.K2_GetPawn"
+        "Function Engine.Controller.K2_GetPawn",
+        "Function Engine.KismetSystemLibrary.LineTraceSingle",
+        "KismetSystemLibrary /Script/Engine.Default__KismetSystemLibrary"
     };
     static const char* kWantedLeafs[] = {
         "GetBonePos", "GetWeaponID", "LineOfSightTo",
@@ -174,7 +176,8 @@ void WarmupNameAndObjectCaches() {
         "GetCurrentAvatarID", "ChangeItemAvatar",
         "OnRep_CurrentWeaponReplicated", "DelayHandleAvatarMeshChanged",
         "OnRep_ItemListNet", "NotifyItemUpdated",
-        "K2_GetActorLocation", "K2_GetPawn"
+        "K2_GetActorLocation", "K2_GetPawn",
+        "LineTraceSingle", "Default__KismetSystemLibrary"
     };
 
     int32_t remObjs = static_cast<int32_t>(sizeof(kWantedObjs) / sizeof(kWantedObjs[0]));
@@ -326,6 +329,129 @@ bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor) {
     params.bAlternateChecks = true; // multi-point capsule/head/shoulder visibility
     ProcessEvent(pc, s_fn, &params);
     return params.ReturnVal;
+}
+
+namespace {
+struct LineTraceLayout {
+    bool initialized = false;
+    bool valid = false;
+    uintptr_t fn = 0;
+    uintptr_t cdo = 0;
+    int32_t offWorldCtx = 0;
+    int32_t offStart = 8;
+    int32_t offEnd = 20;
+    int32_t offTraceChannel = -1;
+    int32_t offTraceComplex = -1;
+    int32_t offActorsToIgnore = -1;
+    int32_t offDrawDebugType = -1;
+    int32_t offOutHit = -1;
+    int32_t offIgnoreSelf = -1;
+    int32_t offReturnVal = -1;
+};
+
+static LineTraceLayout g_ltLayout;
+
+static void InitLineTraceLayout() {
+    if (g_ltLayout.initialized) return;
+    g_ltLayout.initialized = true;
+
+    uintptr_t fn = GetCachedFunction("Function Engine.KismetSystemLibrary.LineTraceSingle");
+    if (!Mem::IsValidPtr(fn)) return;
+
+    uintptr_t cdo = GetCachedFunction("KismetSystemLibrary /Script/Engine.Default__KismetSystemLibrary");
+    if (!Mem::IsValidPtr(cdo)) {
+        // Fallback: scan GObjects once for leaf "Default__KismetSystemLibrary"
+        uintptr_t arr = GetGObjectsArray();
+        uintptr_t objects = Mem::IsValidPtr(arr) ? Mem::Read<uintptr_t>(arr + 0x10) : 0;
+        int32_t count = Mem::IsValidPtr(arr) ? Mem::Read<int32_t>(arr + 0x1C) : 0;
+        if (Mem::IsValidPtr(objects) && count > 100 && count <= 2000000) {
+            for (int32_t i = 0; i < count; ++i) {
+                uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
+                if (Mem::IsValidPtr(obj) && GetObjectName(obj) == "Default__KismetSystemLibrary") {
+                    cdo = obj;
+                    break;
+                }
+            }
+        }
+    }
+    if (!Mem::IsValidPtr(cdo)) return;
+
+    // Walk UStruct::Children (+0x38) and calibrate UProperty::Offset_Internal using Start==8 && End==20
+    uintptr_t children = Mem::Read<uintptr_t>(fn + 0x38);
+    if (!Mem::IsValidPtr(children)) return;
+
+    uintptr_t propStart = 0, propEnd = 0;
+    for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
+        std::string nm = GetObjectName(p);
+        if (nm == "Start") propStart = p;
+        else if (nm == "End") propEnd = p;
+    }
+    if (!propStart || !propEnd) return;
+
+    int32_t offsetField = -1;
+    for (int32_t cand : { 0x44, 0x48, 0x40, 0x4C, 0x50 }) {
+        if (Mem::Read<int32_t>(propStart + cand) == 8 && Mem::Read<int32_t>(propEnd + cand) == 20) {
+            offsetField = cand;
+            break;
+        }
+    }
+    if (offsetField < 0) return;
+
+    g_ltLayout.fn = fn;
+    g_ltLayout.cdo = cdo;
+    for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
+        std::string nm = GetObjectName(p);
+        int32_t off = Mem::Read<int32_t>(p + offsetField);
+        if (off < 0 || off >= 400) continue;
+        if (nm == "WorldContextObject") g_ltLayout.offWorldCtx = off;
+        else if (nm == "Start") g_ltLayout.offStart = off;
+        else if (nm == "End") g_ltLayout.offEnd = off;
+        else if (nm == "TraceChannel") g_ltLayout.offTraceChannel = off;
+        else if (nm == "bTraceComplex") g_ltLayout.offTraceComplex = off;
+        else if (nm == "ActorsToIgnore") g_ltLayout.offActorsToIgnore = off;
+        else if (nm == "DrawDebugType") g_ltLayout.offDrawDebugType = off;
+        else if (nm == "OutHit") g_ltLayout.offOutHit = off;
+        else if (nm == "bIgnoreSelf") g_ltLayout.offIgnoreSelf = off;
+        else if (nm == "ReturnValue") g_ltLayout.offReturnVal = off;
+    }
+    g_ltLayout.valid = (g_ltLayout.offOutHit > 0 && g_ltLayout.offReturnVal > 0 && g_ltLayout.offActorsToIgnore > 0);
+}
+} // namespace
+
+bool IsPointVisible(uintptr_t worldCtx, uintptr_t localPawn, uintptr_t targetActor,
+                    const float start[3], const float end[3])
+{
+    if (!Mem::IsValidPtr(worldCtx) || !start || !end) return false;
+    InitLineTraceLayout();
+    if (!g_ltLayout.valid) return false;
+
+    uint8_t buf[512]{};
+    std::memcpy(buf + g_ltLayout.offWorldCtx, &worldCtx, sizeof(uintptr_t));
+    std::memcpy(buf + g_ltLayout.offStart, start, 12);
+    std::memcpy(buf + g_ltLayout.offEnd, end, 12);
+    if (g_ltLayout.offTraceChannel >= 0) buf[g_ltLayout.offTraceChannel] = 0; // TraceTypeQuery1 (Visibility)
+    if (g_ltLayout.offTraceComplex >= 0) buf[g_ltLayout.offTraceComplex] = 0;
+    if (g_ltLayout.offDrawDebugType >= 0) buf[g_ltLayout.offDrawDebugType] = 0;
+    if (g_ltLayout.offIgnoreSelf >= 0) buf[g_ltLayout.offIgnoreSelf] = 1;
+
+    uintptr_t ignoreArr[2] = { localPawn, targetActor };
+    int32_t ignoreCnt = 0;
+    if (Mem::IsValidPtr(localPawn)) ignoreArr[ignoreCnt++] = localPawn;
+    if (Mem::IsValidPtr(targetActor) && targetActor != localPawn) ignoreArr[ignoreCnt++] = targetActor;
+    struct { uintptr_t data; int32_t count; int32_t max; } tarr{
+        ignoreCnt > 0 ? reinterpret_cast<uintptr_t>(ignoreArr) : 0, ignoreCnt, ignoreCnt
+    };
+    std::memcpy(buf + g_ltLayout.offActorsToIgnore, &tarr, sizeof(tarr));
+
+    ProcessEvent(g_ltLayout.cdo, g_ltLayout.fn, buf);
+
+    bool hit = (buf[g_ltLayout.offReturnVal] != 0);
+    if (!hit && g_ltLayout.offOutHit >= 0) {
+        uint32_t flags = 0;
+        std::memcpy(&flags, buf + g_ltLayout.offOutHit, sizeof(uint32_t));
+        hit = (flags & 1u) != 0;
+    }
+    return !hit;
 }
 
 } // namespace UE4Names

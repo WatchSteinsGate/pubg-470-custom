@@ -191,7 +191,17 @@ bool ApplySafeAnogsPatches() {
 // ObjC Spoofers (UIDevice / ASIdentifierManager / NSProcessInfo) & Cleaner
 // ============================================================================
 static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
-    return nil;
+    static NSUUID *cached = nil;
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lk(mtx);
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/.z_idfv"];
+    if (!cached || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        NSString *saved = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        NSUUID *parsed = saved.length >= 32 ? [[NSUUID alloc] initWithUUIDString:[saved stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]] : nil;
+        cached = parsed ?: [NSUUID UUID];
+        [cached.UUIDString writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    return cached;
 }
 
 static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {

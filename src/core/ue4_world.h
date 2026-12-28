@@ -40,6 +40,7 @@ struct PlayerSnapshot {
     FVector bones[B_COUNT];
     FVector2D screenBones[B_COUNT];
     bool bonesScreenOk[B_COUNT] = {};
+    bool boneVisible[B_COUNT] = {};
     FVector2D screenFeet;
     FVector2D screenHead;
     float arrowYaw = 0.0f;

@@ -538,7 +538,24 @@ bool CollectWorld(
             }
 
             if (needVis && snap.onScreen && snap.distanceMeters <= 250.0f) {
-                snap.isVisible = UE4Names::LineOfSightTo(pc, actor);
+                float start[3] = { pov.Location.X, pov.Location.Y, pov.Location.Z };
+                bool anyBoneVis = false;
+                bool usedTrace = false;
+                int boneLimit = snap.bonesValid ? B_COUNT : 3;
+                for (int b = 0; b < boneLimit; ++b) {
+                    if (!snap.bonesScreenOk[b]) continue;
+                    float end[3] = { snap.bones[b].X, snap.bones[b].Y, snap.bones[b].Z };
+                    bool bv = UE4Names::IsPointVisible(world, localPawn, actor, start, end);
+                    snap.boneVisible[b] = bv;
+                    if (bv) anyBoneVis = true;
+                    usedTrace = true;
+                }
+                if (usedTrace) {
+                    snap.isVisible = anyBoneVis;
+                } else {
+                    snap.isVisible = UE4Names::LineOfSightTo(pc, actor);
+                    for (int b = 0; b < B_COUNT; ++b) snap.boneVisible[b] = snap.isVisible;
+                }
             }
 
             if (cfg.player.arrow360 && !snap.onScreen && !snap.isTeammate) {

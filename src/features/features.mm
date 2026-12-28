@@ -79,12 +79,12 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     uintptr_t attr = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_AttrComp);
     if (!Mem::IsValidPtr(shootEnt)) return;
 
-    if (mem.smallCrosshair) {
+    if (mem.hitX) {
         struct { float a; float b; } dev = { 100.0f, 1.0f };
         Mem::Write(shootEnt + Offsets::ShootEntity_Crosshair, dev);
     }
 
-    if (mem.noWeaponShake && Mem::IsValidPtr(attr)) {
+    if (mem.smallCrosshair) {
         static const uint8_t zeros[16] = {};
         for (uintptr_t off = 0xB90; off <= 0xC70; off += 0x10) {
             uint8_t probe[16]{};
@@ -94,22 +94,13 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
         }
         Mem::Write<uint64_t>(shootEnt + 0xC74, 0);
         Mem::Write<uint32_t>(shootEnt + 0xC7C, 0);
+    }
+
+    if (mem.noWeaponShake && Mem::IsValidPtr(attr)) {
         Mem::Write<float>(attr + 0x2E8, 0.0f);
         Mem::Write<float>(attr + 0x2EC, 0.0f);
         Mem::Write<float>(attr + 0x2F0, 0.0f);
         Mem::Write<double>(shootEnt + 0xD20, 0.0);
-    }
-
-    if (mem.hitX) {
-        uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
-        uintptr_t bulletEnt = Mem::IsValidPtr(wpn0) ? Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt) : 0;
-        if (Mem::IsValidPtr(bulletEnt)) {
-            Mem::Write<float>(bulletEnt + Offsets::Bullet_FireSpeed, 300000.0f);
-        }
-        uintptr_t bulletAlt = Mem::Read<uintptr_t>(shootEnt + Offsets::ShootEntity_BulletEnt);
-        if (Mem::IsValidPtr(bulletAlt)) {
-            Mem::Write<float>(bulletAlt + Offsets::Bullet_FireSpeed, 300000.0f);
-        }
     }
 }
 
@@ -327,6 +318,7 @@ void ResetGuestAccount() {
     NSHTTPCookieStorage *cs = [NSHTTPCookieStorage sharedHTTPCookieStorage];
     for (NSHTTPCookie *ck in [cs.cookies copy]) [cs deleteCookie:ck];
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
+    [UIPasteboard generalPasteboard].items = @[];
 
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *home = NSHomeDirectory();
@@ -361,8 +353,19 @@ void ResetGuestAccount() {
         [fm removeItemAtPath:[docs stringByAppendingPathComponent:item] error:nil];
     }
 
+    // Inside Documents/ShadowTrackerExtra: wipe sibling folders/files except Saved, Content, Paks
+    NSString *stDir = [docs stringByAppendingPathComponent:@"ShadowTrackerExtra"];
+    NSArray<NSString *> *stTop = [fm contentsOfDirectoryAtPath:stDir error:nil];
+    for (NSString *item in stTop) {
+        NSString *low = item.lowercaseString;
+        if ([low isEqualToString:@"saved"] || [low isEqualToString:@"content"] || [low containsString:@"pak"]) {
+            continue;
+        }
+        [fm removeItemAtPath:[stDir stringByAppendingPathComponent:item] error:nil];
+    }
+
     // Inside Documents/ShadowTrackerExtra/Saved: wipe all account/save/SDK/config folders while keeping Paks/Content/Movies
-    NSString *savedDir = [docs stringByAppendingPathComponent:@"ShadowTrackerExtra/Saved"];
+    NSString *savedDir = [stDir stringByAppendingPathComponent:@"Saved"];
     NSArray<NSString *> *savedTop = [fm contentsOfDirectoryAtPath:savedDir error:nil];
     for (NSString *item in savedTop) {
         NSString *low = item.lowercaseString;
@@ -472,12 +475,24 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     out.fovRadiusPx = ca.fovRadius;
 
     bool isFiring = Mem::IsValidPtr(localPawn) && ((Mem::Read<uint8_t>(localPawn + Offsets::Char_bIsFiring) & 1) != 0);
+    bool isADS = Mem::IsValidPtr(localPawn) &&
+                 (((Mem::Read<uint8_t>(localPawn + 0x5D4) & 1) != 0) ||
+                  (Mem::Read<uint8_t>(localPawn + 0x114C) != 0));
+    if (!isADS && Mem::IsValidPtr(localPawn)) {
+        static uintptr_t fnAds = 0;
+        if (!fnAds) fnAds = UE4Names::GetCachedFunction("Function ShadowTrackerExtra.STExtraPlayerCharacter.GetIsGunADS");
+        if (fnAds) {
+            uint8_t adsRet = 0;
+            UE4Names::ProcessEvent(localPawn, fnAds, &adsRet);
+            isADS = (adsRet & 1) != 0;
+        }
+    }
     out.firing = isFiring;
 
-    bool trigOk = (ca.triggerMode == 3 && hasCameraTouch) ||
+    bool trigOk = (ca.triggerMode == 3 && (hasCameraTouch || isFiring || isADS)) ||
                   (ca.triggerMode == 0 && isFiring) ||
-                  (ca.triggerMode == 1 && hasCameraTouch) ||
-                  (ca.triggerMode == 2 && (isFiring || hasCameraTouch));
+                  (ca.triggerMode == 1 && (hasCameraTouch || isADS)) ||
+                  (ca.triggerMode == 2 && (isFiring || hasCameraTouch || isADS));
 
     static uintptr_t s_lockedActor = 0;
     const UE4::PlayerSnapshot* target = nullptr;
@@ -488,10 +503,11 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         if (ca.targetBone == 1) bIdx = UE4::B_NECK;
         else if (ca.targetBone == 2) bIdx = UE4::B_PELVIS;
         else if (ca.targetBone == 3) {
-            int idxs[3] = { UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS };
+            int idxs[5] = { UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS, UE4::B_R_UPPERARM, UE4::B_L_UPPERARM };
             float bestD = 1e9f;
             for (int idx : idxs) {
                 if (!p.bonesScreenOk[idx]) continue;
+                if (ca.checkVisible && !p.boneVisible[idx]) continue;
                 float d = std::hypotf(p.screenBones[idx].X - cx, p.screenBones[idx].Y - cy);
                 if (d < bestD) { bestD = d; bIdx = idx; }
             }

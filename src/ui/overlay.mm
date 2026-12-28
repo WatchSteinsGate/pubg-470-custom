@@ -44,7 +44,7 @@ static bool IsTouchInAimZone(UITouch *t) {
 
 static CGPoint SwizzledLocationInView(id self, SEL _cmd, UIView *view) {
     CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origLocationInView)(self, _cmd, view);
-    if (self == g_camTouch && g_touchAim.hasTarget && Config::Get().custom.enabled) {
+    if (self == g_camTouch && Config::Get().custom.enabled) {
         pt.x += g_camAccX;
         pt.y += g_camAccY;
     }
@@ -53,7 +53,7 @@ static CGPoint SwizzledLocationInView(id self, SEL _cmd, UIView *view) {
 
 static CGPoint SwizzledPrevLocationInView(id self, SEL _cmd, UIView *view) {
     CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origPrevLocationInView)(self, _cmd, view);
-    if (self == g_camTouch && g_touchAim.hasTarget && Config::Get().custom.enabled) {
+    if (self == g_camTouch && Config::Get().custom.enabled) {
         pt.x += g_prevAccX;
         pt.y += g_prevAccY;
     }
@@ -73,7 +73,7 @@ static void SwizzledSendEvent(id self, SEL _cmd, UIEvent *event) {
         if (!tracked) {
             for (UITouch *t in touches) {
                 if ((t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseMoved || t.phase == UITouchPhaseStationary) &&
-                    (IsTouchInAimZone(t) || (Config::Get().custom.triggerMode == 0 && g_touchAim.firing))) {
+                    IsTouchInAimZone(t)) {
                     g_camTouch = t;
                     g_camAccX = g_camAccY = g_prevAccX = g_prevAccY = 0.0f;
                     break;
@@ -790,9 +790,10 @@ static void AddLineSeg(CGMutablePathRef path, float x1, float y1, float x2, floa
     CGPathAddLineToPoint(path, nullptr, x2, y2);
 }
 
-static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, int a, int b) {
+static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, const UE4::PlayerSnapshot& p, int a, int b) {
     if (p.bonesScreenOk[a] && p.bonesScreenOk[b]) {
-        AddLineSeg(path, p.screenBones[a].X, p.screenBones[a].Y, p.screenBones[b].X, p.screenBones[b].Y);
+        bool segVis = p.boneVisible[a] || p.boneVisible[b];
+        AddLineSeg(segVis ? visPath : occPath, p.screenBones[a].X, p.screenBones[a].Y, p.screenBones[b].X, p.screenBones[b].Y);
     }
 }
 
@@ -825,25 +826,28 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
     Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, hasCamTouch);
     g_touchAim = cAim;
 
-    // Drive Touch Aimbot every frame even when the camera thumb is stationary or only Fire button is held
+    // Drive Touch Aimbot every frame: use camera touch when actively dragging, otherwise controller aim fallback
     if (cfg.custom.enabled && (cAim.dx != 0.0f || cAim.dy != 0.0f)) {
         UITouch *ct = g_camTouch;
-        if (ct && ct.view && ct.phase == UITouchPhaseStationary) {
-            g_prevAccX = g_camAccX;
-            g_prevAccY = g_camAccY;
-            g_camAccX += cAim.dx;
-            g_camAccY += cAim.dy;
-            g_touchAim.dx = 0.0f;
-            g_touchAim.dy = 0.0f;
-            [ct.view touchesMoved:[NSSet setWithObject:ct] withEvent:nil];
-        } else if (!ct && Mem::IsValidPtr(localPawn)) {
-            // No right-side camera touch active (e.g. left Fire button only or Always mode): smooth controller aim fallback
+        if (ct && ct.view && (ct.phase == UITouchPhaseMoved || ct.phase == UITouchPhaseStationary)) {
+            if (ct.phase == UITouchPhaseStationary) {
+                g_prevAccX = g_camAccX;
+                g_prevAccY = g_camAccY;
+                g_camAccX += cAim.dx;
+                g_camAccY += cAim.dy;
+                g_touchAim.dx = 0.0f;
+                g_touchAim.dy = 0.0f;
+                [ct.view touchesMoved:[NSSet setWithObject:ct] withEvent:nil];
+            }
+        }
+        // Also drive controller yaw/pitch when no camera touch is held (e.g. scoping/firing with left thumb or buttons)
+        if (!ct && Mem::IsValidPtr(localPawn)) {
             static uintptr_t fnYaw = 0, fnPitch = 0;
             if (!fnYaw) fnYaw = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerYawInput");
             if (!fnPitch) fnPitch = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerPitchInput");
             if (fnYaw && fnPitch) {
-                float dyaw = (cAim.dx / fmax(1.0f, W * 0.5f)) * 12.0f;
-                float dpitch = -(cAim.dy / fmax(1.0f, H * 0.5f)) * 12.0f;
+                float dyaw = (cAim.dx / fmax(1.0f, W * 0.5f)) * 15.0f;
+                float dpitch = -(cAim.dy / fmax(1.0f, H * 0.5f)) * 15.0f;
                 UE4Names::ProcessEvent(localPawn, fnYaw, &dyaw);
                 UE4Names::ProcessEvent(localPawn, fnPitch, &dpitch);
             }
@@ -917,21 +921,20 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
                 AddLineSeg(linePath, W * 0.5f, 34.0f, p.screenHead.X, lineBot);
             }
             if (cfg.player.bone && p.bonesValid) {
-                CGMutablePathRef skp = p.isVisible ? bonePath : boneOccPath;
-                DrawBoneLink(skp, p, UE4::B_HEAD, UE4::B_NECK);
-                DrawBoneLink(skp, p, UE4::B_NECK, UE4::B_PELVIS);
-                DrawBoneLink(skp, p, UE4::B_NECK, UE4::B_R_UPPERARM);
-                DrawBoneLink(skp, p, UE4::B_R_UPPERARM, UE4::B_R_FOREARM);
-                DrawBoneLink(skp, p, UE4::B_R_FOREARM, UE4::B_R_HAND);
-                DrawBoneLink(skp, p, UE4::B_NECK, UE4::B_L_UPPERARM);
-                DrawBoneLink(skp, p, UE4::B_L_UPPERARM, UE4::B_L_FOREARM);
-                DrawBoneLink(skp, p, UE4::B_L_FOREARM, UE4::B_L_HAND);
-                DrawBoneLink(skp, p, UE4::B_PELVIS, UE4::B_R_THIGH);
-                DrawBoneLink(skp, p, UE4::B_R_THIGH, UE4::B_R_CALF);
-                DrawBoneLink(skp, p, UE4::B_R_CALF, UE4::B_R_FOOT);
-                DrawBoneLink(skp, p, UE4::B_PELVIS, UE4::B_L_THIGH);
-                DrawBoneLink(skp, p, UE4::B_L_THIGH, UE4::B_L_CALF);
-                DrawBoneLink(skp, p, UE4::B_L_CALF, UE4::B_L_FOOT);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_HEAD, UE4::B_NECK);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_NECK, UE4::B_PELVIS);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_NECK, UE4::B_R_UPPERARM);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_R_UPPERARM, UE4::B_R_FOREARM);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_R_FOREARM, UE4::B_R_HAND);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_NECK, UE4::B_L_UPPERARM);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_L_UPPERARM, UE4::B_L_FOREARM);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_L_FOREARM, UE4::B_L_HAND);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_PELVIS, UE4::B_R_THIGH);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_R_THIGH, UE4::B_R_CALF);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_R_CALF, UE4::B_R_FOOT);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_PELVIS, UE4::B_L_THIGH);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_L_THIGH, UE4::B_L_CALF);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_L_CALF, UE4::B_L_FOOT);
             }
             float barW = fmax(68.0f, fmin(140.0f, boxW * 1.12f));
             float barH = fmax(15.0f, fmin(22.0f, boxH * 0.08f));
