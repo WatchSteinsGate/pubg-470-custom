@@ -360,8 +360,9 @@ static void InitLineTraceLayout() {
 
     uintptr_t cdo = GetCachedFunction("KismetSystemLibrary /Script/Engine.Default__KismetSystemLibrary");
     if (!Mem::IsValidPtr(cdo)) {
-        // Fallback: scan GObjects once for leaf "Default__KismetSystemLibrary"
-        uintptr_t arr = GetGObjectsArray();
+        // Fallback: scan GUObjectArray once for leaf "Default__KismetSystemLibrary"
+        uintptr_t base = UE4::GetGameBase();
+        uintptr_t arr = base ? (base + Offsets::GUObjectArray) : 0;
         uintptr_t objects = Mem::IsValidPtr(arr) ? Mem::Read<uintptr_t>(arr + 0x10) : 0;
         int32_t count = Mem::IsValidPtr(arr) ? Mem::Read<int32_t>(arr + 0x1C) : 0;
         if (Mem::IsValidPtr(objects) && count > 100 && count <= 2000000) {

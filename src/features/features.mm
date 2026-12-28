@@ -4,6 +4,7 @@
 #include "../core/ue4_names.h"
 #include "../../offsets.h"
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <Security/Security.h>
 #include <cmath>
 #include <cstdlib>
