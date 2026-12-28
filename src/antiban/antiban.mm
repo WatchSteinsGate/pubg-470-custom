@@ -1,3 +1,4 @@
+#import <Foundation/Foundation.h>
 #include "antiban.h"
 #include "zolo_hooks.h"
 #include "../../offsets.h"
