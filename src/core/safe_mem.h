@@ -36,7 +36,7 @@ inline bool Write(uintptr_t addr, const T& val) {
     // Verify page is readable first (matches PxExtObjc IsReadablePtr) before direct store
     uint8_t probe[sizeof(T)]{};
     if (SafeRead(addr, probe, sizeof(T))) {
-        *reinterpret_cast<volatile T*>(addr) = val;
+        std::memcpy(reinterpret_cast<void*>(addr), &val, sizeof(T));
         return true;
     }
     kern_return_t kr = vm_write(

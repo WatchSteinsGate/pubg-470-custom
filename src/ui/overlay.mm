@@ -6,6 +6,7 @@
 #include <vector>
 #include "../core/config.h"
 #include "../core/ue4_world.h"
+#include "../core/ue4_names.h"
 #include "../features/features.h"
 #include "../features/skin_tables.h"
 #include "../antiban/antiban.h"
