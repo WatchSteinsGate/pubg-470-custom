@@ -5,8 +5,13 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <errno.h>
 #include <Security/Security.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <cstring>
@@ -30,6 +35,11 @@ static bool IsSuspiciousImage(const char* name) {
 static int (*g_orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullptr;
 static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
 static int (*g_orig_access)(const char*, int) = nullptr;
+static int (*g_orig_stat)(const char*, struct stat*) = nullptr;
+static int (*g_orig_lstat)(const char*, struct stat*) = nullptr;
+static FILE* (*g_orig_fopen)(const char*, const char*) = nullptr;
+static int (*g_orig_open)(const char*, int, ...) = nullptr;
+static void* (*g_orig_dlopen)(const char*, int) = nullptr;
 static int (*g_orig_proc_regionfilename)(int, uint64_t, void*, uint32_t) = nullptr;
 static const char* (*g_orig_dyld_get_image_name)(uint32_t) = nullptr;
 static int (*g_orig_dladdr)(const void*, Dl_info*) = nullptr;
@@ -46,15 +56,72 @@ static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, voi
     return ret;
 }
 
+static bool IsBlockedPath(const char* path) {
+    if (!path) return false;
+    return strstr(path, "unzipmrpcs.data") || strstr(path, "iedsafe") ||
+           strstr(path, "ios.crashsight") || IsSuspiciousImage(path);
+}
+
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
-    return g_orig_sysctlbyname ? g_orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
+    int ret = g_orig_sysctlbyname ? g_orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
+    if (ret == 0 && name && oldp && oldlenp && *oldlenp >= sizeof(int)) {
+        if (strcmp(name, "hw.optional.breakpoint") == 0) {
+            *static_cast<int*>(oldp) = 0;
+        }
+    }
+    return ret;
 }
 
 static int HookAccess(const char* path, int mode) {
-    if (path && (strstr(path, "unzipmrpcs.data") || strstr(path, "iedsafe") || strstr(path, "ios.crashsight"))) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
         return -1;
     }
     return g_orig_access ? g_orig_access(path, mode) : -1;
+}
+
+static int HookStat(const char* path, struct stat* st) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_orig_stat ? g_orig_stat(path, st) : -1;
+}
+
+static int HookLstat(const char* path, struct stat* st) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_orig_lstat ? g_orig_lstat(path, st) : -1;
+}
+
+static FILE* HookFopen(const char* path, const char* mode) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return nullptr;
+    }
+    return g_orig_fopen ? g_orig_fopen(path, mode) : nullptr;
+}
+
+static int HookOpen(const char* path, int oflag, ...) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    return g_orig_open ? g_orig_open(path, oflag, mode) : -1;
+}
+
+static void* HookDlopen(const char* path, int mode) {
+    if (IsBlockedPath(path)) return nullptr;
+    return g_orig_dlopen ? g_orig_dlopen(path, mode) : nullptr;
 }
 
 static uid_t HookGetUid() {
@@ -158,6 +225,11 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "sysctl",               reinterpret_cast<void*>(&HookSysctl),              reinterpret_cast<void**>(&g_orig_sysctl) },
         { "sysctlbyname",         reinterpret_cast<void*>(&HookSysctlByName),        reinterpret_cast<void**>(&g_orig_sysctlbyname) },
         { "access",               reinterpret_cast<void*>(&HookAccess),              reinterpret_cast<void**>(&g_orig_access) },
+        { "stat",                 reinterpret_cast<void*>(&HookStat),                reinterpret_cast<void**>(&g_orig_stat) },
+        { "lstat",                reinterpret_cast<void*>(&HookLstat),               reinterpret_cast<void**>(&g_orig_lstat) },
+        { "fopen",                reinterpret_cast<void*>(&HookFopen),               reinterpret_cast<void**>(&g_orig_fopen) },
+        { "open",                 reinterpret_cast<void*>(&HookOpen),                reinterpret_cast<void**>(&g_orig_open) },
+        { "dlopen",               reinterpret_cast<void*>(&HookDlopen),              reinterpret_cast<void**>(&g_orig_dlopen) },
         { "getuid",               reinterpret_cast<void*>(&HookGetUid),              nullptr },
         { "proc_regionfilename",  reinterpret_cast<void*>(&HookProcRegionFilename),  reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
         { "_dyld_get_image_name", reinterpret_cast<void*>(&HookDyldGetImageName),    reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
