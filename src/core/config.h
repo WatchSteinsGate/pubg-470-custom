@@ -13,6 +13,7 @@ struct PlayerEspConfig {
     bool distance = true;
     bool weapon = true;
     bool skipBot = false;
+    bool showTeammates = false;
     bool enemyCount = true;
     bool arrow360 = true;
     bool grenadeWarning = true;

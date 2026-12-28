@@ -505,6 +505,7 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Player Distance" sub:@"Show distance (m)" on:pl.distance cb:^(BOOL v){ Config::Get().player.distance = v; }];
     y = [self addToggleRow:p y:y title:@"Player Weapon" sub:@"Show held weapon" on:pl.weapon cb:^(BOOL v){ Config::Get().player.weapon = v; }];
     y = [self addToggleRow:p y:y title:@"Skip Bots" sub:@"Hide AI bots" on:pl.skipBot cb:^(BOOL v){ Config::Get().player.skipBot = v; }];
+    y = [self addToggleRow:p y:y title:@"Show Teammates" sub:@"Render squadmates on ESP" on:pl.showTeammates cb:^(BOOL v){ Config::Get().player.showTeammates = v; }];
     y = [self addToggleRow:p y:y title:@"Enemy Count" sub:@"Player / bot counter" on:pl.enemyCount cb:^(BOOL v){ Config::Get().player.enemyCount = v; }];
     y = [self addToggleRow:p y:y title:@"Arrow 360" sub:@"Offscreen warning arrow" on:pl.arrow360 cb:^(BOOL v){ Config::Get().player.arrow360 = v; }];
     y = [self addToggleRow:p y:y title:@"Grenade Warning" sub:@"Draw grenade and blast range" on:pl.grenadeWarning cb:^(BOOL v){ Config::Get().player.grenadeWarning = v; }];
@@ -846,7 +847,10 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
                 NSMutableString *s = [NSMutableString string];
                 if (cfg.player.name) [s appendFormat:@"%s", p.name];
                 if (cfg.player.distance) [s appendFormat:@" [%.0fm]", p.distanceMeters];
-                UIColor *c = p.isBot ? [UIColor cyanColor] : (p.isVisible ? [UIColor whiteColor] : [UIColor colorWithRed:1.0f green:0.85f blue:0.35f alpha:1.0f]);
+                UIColor *c = p.isTeammate ? [UIColor colorWithRed:0.35f green:0.95f blue:0.45f alpha:1.0f]
+                             : (p.isBot ? [UIColor cyanColor]
+                             : (p.isVisible ? [UIColor whiteColor]
+                             : [UIColor colorWithRed:1.0f green:0.85f blue:0.35f alpha:1.0f]));
                 pushLabel(p.screenHead.X, barY - 14.0f, 150.0f, 13.0f, s, c);
             }
             if (cfg.player.weapon && p.weaponName[0]) {

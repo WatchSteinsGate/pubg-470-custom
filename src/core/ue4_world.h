@@ -26,6 +26,7 @@ enum BoneIdx {
 struct PlayerSnapshot {
     uintptr_t actor = 0;
     int32_t teamId = 0;
+    bool isTeammate = false;
     bool isBot = false;
     bool isKnocked = false;
     bool isVisible = true;

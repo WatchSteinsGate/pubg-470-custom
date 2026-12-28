@@ -408,7 +408,7 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     FVector2D bestPt{};
 
     for (const auto& p : players) {
-        if (!p.onScreen) continue;
+        if (!p.onScreen || p.isTeammate) continue;
         if (aim.skipBot && p.isBot) continue;
         if (aim.skipKnock && p.isKnocked) continue;
         if (aim.checkVisible && !p.isVisible) continue;
@@ -484,7 +484,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     FVector targetBone3D{};
     if (s_lockedActor) {
         for (const auto& p : players) {
-            if (p.actor != s_lockedActor || !p.onScreen) continue;
+            if (p.actor != s_lockedActor || !p.onScreen || p.isTeammate) continue;
             if (ca.ignoreBots && p.isBot) break;
             if (ca.ignoreKnock && p.isKnocked) break;
             if (ca.checkVisible && !p.isVisible) break;
@@ -503,7 +503,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     if (!target) {
         float bestD = ca.fovRadius;
         for (const auto& p : players) {
-            if (!p.onScreen) continue;
+            if (!p.onScreen || p.isTeammate) continue;
             if (ca.ignoreBots && p.isBot) continue;
             if (ca.ignoreKnock && p.isKnocked) continue;
             if (ca.checkVisible && !p.isVisible) continue;

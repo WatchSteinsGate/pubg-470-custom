@@ -75,9 +75,20 @@ uintptr_t GetLocalPlayerController(uintptr_t world) {
 uintptr_t GetLocalPawn(uintptr_t world) {
     uintptr_t pc = GetLocalPlayerController(world);
     if (!pc) return 0;
-    uintptr_t pawn = Mem::Read<uintptr_t>(pc + 0x518);
-    if (Mem::IsValidPtr(pawn) && Mem::IsValidPtr(Mem::Read<uintptr_t>(pawn + Offsets::Actor_RootComponent))) {
-        return pawn;
+    // Try APlayerController::AcknowledgedPawn / STExtraPlayerController::STExtraBaseCharacter
+    const uintptr_t pawnOffsets[] = { 0x518, 0x4E8, 0x4F0, 0x520, 0x2460 };
+    for (uintptr_t off : pawnOffsets) {
+        uintptr_t pawn = Mem::Read<uintptr_t>(pc + off);
+        if (Mem::IsValidPtr(pawn) &&
+            Mem::IsValidPtr(Mem::Read<uintptr_t>(pawn + Offsets::Actor_RootComponent)) &&
+            UE4Names::IsActorA(pawn, "STExtraBaseCharacter")) {
+            return pawn;
+        }
+    }
+    uintptr_t camMgr = Mem::Read<uintptr_t>(pc + Offsets::PC_PlayerCameraManager);
+    uintptr_t camTarget = Mem::IsValidPtr(camMgr) ? Mem::Read<uintptr_t>(camMgr + 0x4D8) : 0;
+    if (Mem::IsValidPtr(camTarget) && UE4Names::IsActorA(camTarget, "STExtraBaseCharacter")) {
+        return camTarget;
     }
     int32_t pcTeam = Mem::Read<int32_t>(pc + Offsets::PC_TeamOrID);
     if (pcTeam <= 0) return 0;
@@ -374,7 +385,10 @@ bool CollectWorld(
 
     const auto& cfg = Config::Get();
     uintptr_t localPawn = GetLocalPawn(world);
-    int32_t localTeam = localPawn ? Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID) : -1;
+    int32_t localTeam = localPawn ? Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID) : Mem::Read<int32_t>(pc + Offsets::PC_TeamOrID);
+    if (localTeam <= 0 && localPawn) {
+        localTeam = Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID2);
+    }
     uintptr_t level = Mem::Read<uintptr_t>(world + Offsets::UWorld_PersistentLevel);
     if (level != g_lastLevel) {
         g_cachedWorldObjs.clear();
@@ -398,16 +412,29 @@ bool CollectWorld(
         CachedActorType ctype = ClassifyActor(actor);
         if (ctype == CA_PLAYER) {
             if (Mem::Read<uint8_t>(actor + Offsets::Char_bDead) & 1) continue;
+            // Always skip local player even if GetLocalPawn missed (camera is attached / < 1.2m from POV or IsLocallyControlled)
+            float wp[3]{};
+            if (!UE4Names::GetActorWorldPos(actor, wp)) continue;
+            FVector actorPos = { wp[0], wp[1], wp[2] };
+            float distM = pov.Location.DistToMeters(actorPos);
+            // Check ACharacter::Controller == pc or camera-attached local player
+            uintptr_t actorCtrl = Mem::Read<uintptr_t>(actor + 0x4E8);
+            if (actorCtrl == pc) continue;
+            if (distM < 1.0f) continue;
+
             float hp = Mem::Read<float>(actor + Offsets::Char_Health);
             float hpMax = Mem::Read<float>(actor + Offsets::Char_HealthMax);
             if (hpMax <= 1.0f) hpMax = 100.0f;
 
             int32_t team = Mem::Read<int32_t>(actor + Offsets::Char_TeamID);
-            if (localTeam > 0 && team == localTeam) continue;
+            if (team <= 0) team = Mem::Read<int32_t>(actor + Offsets::Char_TeamID2);
+            bool isTeammate = (localTeam > 0 && team == localTeam);
+            if (isTeammate && !cfg.player.showTeammates) continue;
 
             PlayerSnapshot snap;
             snap.actor = actor;
             snap.teamId = team;
+            snap.isTeammate = isTeammate;
             snap.health = hp;
             snap.healthMax = hpMax;
             snap.isKnocked = (hp <= 0.0f);
@@ -416,17 +443,15 @@ bool CollectWorld(
                          (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_2) != 0);
             if (cfg.player.skipBot && snap.isBot) continue;
 
-            float wp[3]{};
-            if (!UE4Names::GetActorWorldPos(actor, wp)) continue;
-            snap.worldPos = { wp[0], wp[1], wp[2] };
-            snap.distanceMeters = pov.Location.DistToMeters(snap.worldPos);
+            snap.worldPos = actorPos;
+            snap.distanceMeters = distM;
             if (snap.distanceMeters > cfg.player.espDistance) continue;
 
-            if (snap.isBot) { outBotCount++; std::snprintf(snap.name, sizeof(snap.name), "Bot"); }
+            if (snap.isBot) { if (!isTeammate) outBotCount++; std::snprintf(snap.name, sizeof(snap.name), "Bot"); }
             else {
-                outPlayerCount++;
+                if (!isTeammate) outPlayerCount++;
                 ReadFString(actor + Offsets::Char_PlayerName, snap.name, sizeof(snap.name));
-                if (snap.name[0] == '\0') std::snprintf(snap.name, sizeof(snap.name), "Player");
+                if (snap.name[0] == '\0') std::snprintf(snap.name, sizeof(snap.name), isTeammate ? "Teammate" : "Player");
             }
 
             if (cfg.player.weapon) {
@@ -478,7 +503,7 @@ bool CollectWorld(
                 snap.isVisible = UE4Names::LineOfSightTo(pc, actor);
             }
 
-            if (cfg.player.arrow360 && !snap.onScreen) {
+            if (cfg.player.arrow360 && !snap.onScreen && !snap.isTeammate) {
                 ComputeOffscreenArrow(snap.worldPos, pov, screenW, screenH, cfg.player.arrowRadius, snap.arrowPos, snap.arrowYaw);
                 if (std::fabsf(snap.arrowYaw) > 40.0f) {
                     snap.offscreenArrow = true;
