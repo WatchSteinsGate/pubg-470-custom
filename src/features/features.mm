@@ -87,7 +87,10 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     if (mem.noWeaponShake && Mem::IsValidPtr(attr)) {
         static const uint8_t zeros[16] = {};
         for (uintptr_t off = 0xB90; off <= 0xC70; off += 0x10) {
-            vm_write(mach_task_self(), shootEnt + off, reinterpret_cast<vm_offset_t>(zeros), 16);
+            uint8_t probe[16]{};
+            if (Mem::SafeRead(shootEnt + off, probe, 16)) {
+                std::memcpy(reinterpret_cast<void*>(shootEnt + off), zeros, 16);
+            }
         }
         Mem::Write<uint64_t>(shootEnt + 0xC74, 0);
         Mem::Write<uint32_t>(shootEnt + 0xC7C, 0);

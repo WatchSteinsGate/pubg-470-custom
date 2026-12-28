@@ -164,7 +164,8 @@ void WarmupNameAndObjectCaches() {
         "Function ShadowTrackerExtra.STExtraWeapon.DelayHandleAvatarMeshChanged",
         "Function Gameplay.BackpackComponent.OnRep_ItemListNet",
         "Function Gameplay.BackpackComponent.NotifyItemUpdated",
-        "Function Engine.Actor.K2_GetActorLocation"
+        "Function Engine.Actor.K2_GetActorLocation",
+        "Function Engine.Controller.K2_GetPawn"
     };
     static const char* kWantedLeafs[] = {
         "GetBonePos", "GetWeaponID", "LineOfSightTo",
@@ -173,7 +174,7 @@ void WarmupNameAndObjectCaches() {
         "GetCurrentAvatarID", "ChangeItemAvatar",
         "OnRep_CurrentWeaponReplicated", "DelayHandleAvatarMeshChanged",
         "OnRep_ItemListNet", "NotifyItemUpdated",
-        "K2_GetActorLocation"
+        "K2_GetActorLocation", "K2_GetPawn"
     };
 
     int32_t remObjs = static_cast<int32_t>(sizeof(kWantedObjs) / sizeof(kWantedObjs[0]));
@@ -322,7 +323,7 @@ bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor) {
         uint8_t pad[6];
     } params{};
     params.Other = targetActor;
-    params.bAlternateChecks = false;
+    params.bAlternateChecks = true; // multi-point capsule/head/shoulder visibility
     ProcessEvent(pc, s_fn, &params);
     return params.ReturnVal;
 }

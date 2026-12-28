@@ -33,6 +33,12 @@ inline T Read(uintptr_t addr) {
 template <typename T>
 inline bool Write(uintptr_t addr, const T& val) {
     if (!IsValidPtr(addr)) return false;
+    // Verify page is readable first (matches PxExtObjc IsReadablePtr) before direct store
+    uint8_t probe[sizeof(T)]{};
+    if (SafeRead(addr, probe, sizeof(T))) {
+        *reinterpret_cast<volatile T*>(addr) = val;
+        return true;
+    }
     kern_return_t kr = vm_write(
         mach_task_self(),
         static_cast<vm_address_t>(addr),

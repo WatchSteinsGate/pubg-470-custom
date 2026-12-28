@@ -75,8 +75,22 @@ uintptr_t GetLocalPlayerController(uintptr_t world) {
 uintptr_t GetLocalPawn(uintptr_t world) {
     uintptr_t pc = GetLocalPlayerController(world);
     if (!pc) return 0;
-    // Try APlayerController::AcknowledgedPawn / STExtraPlayerController::STExtraBaseCharacter
-    const uintptr_t pawnOffsets[] = { 0x518, 0x4E8, 0x4F0, 0x520, 0x2460 };
+
+    // 1) Engine.Controller.K2_GetPawn()
+    static uintptr_t fnGetPawn = 0;
+    if (!fnGetPawn) fnGetPawn = UE4Names::GetCachedFunction("Function Engine.Controller.K2_GetPawn");
+    if (fnGetPawn) {
+        uintptr_t pawnRet = 0;
+        UE4Names::ProcessEvent(pc, fnGetPawn, &pawnRet);
+        if (Mem::IsValidPtr(pawnRet) &&
+            Mem::IsValidPtr(Mem::Read<uintptr_t>(pawnRet + Offsets::Actor_RootComponent)) &&
+            UE4Names::IsActorA(pawnRet, "STExtraBaseCharacter")) {
+            return pawnRet;
+        }
+    }
+
+    // 2) Candidate AcknowledgedPawn / Character pointer slots on PlayerController
+    const uintptr_t pawnOffsets[] = { 0x4F8, 0x500, 0x508, 0x510, 0x518, 0x520, 0x4E8, 0x4F0, 0x2460 };
     for (uintptr_t off : pawnOffsets) {
         uintptr_t pawn = Mem::Read<uintptr_t>(pc + off);
         if (Mem::IsValidPtr(pawn) &&
@@ -85,23 +99,47 @@ uintptr_t GetLocalPawn(uintptr_t world) {
             return pawn;
         }
     }
+
+    // 3) PlayerCameraManager -> ViewTarget.Target
     uintptr_t camMgr = Mem::Read<uintptr_t>(pc + Offsets::PC_PlayerCameraManager);
     uintptr_t camTarget = Mem::IsValidPtr(camMgr) ? Mem::Read<uintptr_t>(camMgr + 0x4D8) : 0;
     if (Mem::IsValidPtr(camTarget) && UE4Names::IsActorA(camTarget, "STExtraBaseCharacter")) {
         return camTarget;
     }
+
+    // 4) Scan actor array: match Controller == pc, or TeamID == PC_TeamOrID closest to POV, or closest < 5m to POV
+    FMinimalViewInfo pov{};
+    bool hasPov = GetCameraPOV(pc, pov);
     int32_t pcTeam = Mem::Read<int32_t>(pc + Offsets::PC_TeamOrID);
-    if (pcTeam <= 0) return 0;
     uintptr_t level = Mem::Read<uintptr_t>(world + Offsets::UWorld_PersistentLevel);
     std::vector<uintptr_t> actors;
     if (!DecryptActorArray(level, actors)) return 0;
+
+    uintptr_t bestTeamMatch = 0;
+    float bestTeamDist = 1e9f;
+    uintptr_t bestNear = 0;
+    float bestNearDist = 5.5f;
+
     for (uintptr_t a : actors) {
         if (!Mem::IsValidPtr(a) || !Mem::IsValidPtr(Mem::Read<uintptr_t>(a + Offsets::Actor_RootComponent))) continue;
-        if (UE4Names::IsActorA(a, "STExtraPlayerCharacter")) {
-            if (Mem::Read<int32_t>(a + Offsets::Char_TeamID) == pcTeam) return a;
+        if (!UE4Names::IsActorA(a, "STExtraPlayerCharacter")) continue;
+        if (Mem::Read<uintptr_t>(a + 0x4E8) == pc) return a;
+        float wp[3]{};
+        float distM = 9999.0f;
+        if (hasPov && UE4Names::GetActorWorldPos(a, wp)) {
+            FVector pos{ wp[0], wp[1], wp[2] };
+            distM = pov.Location.DistToMeters(pos);
+        }
+        if (pcTeam > 0 && Mem::Read<int32_t>(a + Offsets::Char_TeamID) == pcTeam) {
+            if (distM < bestTeamDist) { bestTeamDist = distM; bestTeamMatch = a; }
+        }
+        if (distM < bestNearDist) {
+            bestNearDist = distM;
+            bestNear = a;
         }
     }
-    return 0;
+    if (bestTeamMatch) return bestTeamMatch;
+    return bestNear;
 }
 
 bool GetCameraPOV(uintptr_t pc, FMinimalViewInfo& outPov) {
@@ -403,7 +441,7 @@ bool CollectWorld(
     if (!DecryptActorArray(level, actors)) return false;
 
     const bool needBones = cfg.player.bone || cfg.aim.enabled || cfg.custom.enabled;
-    const bool needVis = (cfg.aim.enabled && cfg.aim.checkVisible) || (cfg.custom.enabled && cfg.custom.checkVisible);
+    const bool needVis = cfg.player.enabled || (cfg.aim.enabled && cfg.aim.checkVisible) || (cfg.custom.enabled && cfg.custom.checkVisible);
 
     for (uintptr_t actor : actors) {
         if (!Mem::IsValidPtr(actor) || actor == localPawn) continue;
@@ -499,7 +537,7 @@ bool CollectWorld(
                 snap.bonesScreenOk[B_PELVIS] = WorldToScreen(snap.bones[B_PELVIS], pov, screenW, screenH, snap.screenBones[B_PELVIS]);
             }
 
-            if (needVis && snap.onScreen && snap.distanceMeters <= 220.0f) {
+            if (needVis && snap.onScreen && snap.distanceMeters <= 250.0f) {
                 snap.isVisible = UE4Names::LineOfSightTo(pc, actor);
             }
 

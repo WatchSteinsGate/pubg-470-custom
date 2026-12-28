@@ -115,8 +115,10 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
 @property (nonatomic, strong) UITextField *hideRecContainer;
 @property (nonatomic, strong) UIView *espCanvas;
 @property (nonatomic, strong) CAShapeLayer *espBoxLayer;
+@property (nonatomic, strong) CAShapeLayer *espBoxOccLayer;
 @property (nonatomic, strong) CAShapeLayer *espLineLayer;
 @property (nonatomic, strong) CAShapeLayer *espBoneLayer;
+@property (nonatomic, strong) CAShapeLayer *espBoneOccLayer;
 @property (nonatomic, strong) CAShapeLayer *espHealthLayer;
 @property (nonatomic, strong) CAShapeLayer *espAlertLayer;
 @property (nonatomic, strong) CAShapeLayer *aimFovLayer;
@@ -162,9 +164,11 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
         _espCanvas.backgroundColor = [UIColor clearColor];
         [secureCanvas addSubview:_espCanvas];
 
-        _espBoxLayer    = [self makeShapeLayer:[UIColor colorWithRed:0.10f green:0.95f blue:0.55f alpha:0.95f].CGColor width:1.3f];
+        _espBoxLayer    = [self makeShapeLayer:[UIColor colorWithRed:0.10f green:0.95f blue:0.42f alpha:0.98f].CGColor width:1.35f];
+        _espBoxOccLayer = [self makeShapeLayer:[UIColor colorWithRed:1.00f green:0.22f blue:0.20f alpha:0.92f].CGColor width:1.35f];
         _espLineLayer   = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:1.0f blue:1.0f alpha:0.55f].CGColor width:0.9f];
-        _espBoneLayer   = [self makeShapeLayer:[UIColor colorWithRed:0.98f green:0.92f blue:0.30f alpha:0.95f].CGColor width:1.15f];
+        _espBoneLayer   = [self makeShapeLayer:[UIColor colorWithRed:0.18f green:1.00f blue:0.50f alpha:0.98f].CGColor width:1.25f];
+        _espBoneOccLayer= [self makeShapeLayer:[UIColor colorWithRed:1.00f green:0.35f blue:0.22f alpha:0.90f].CGColor width:1.15f];
         _espHealthLayer = [self makeShapeLayer:[UIColor colorWithRed:0.15f green:0.95f blue:0.35f alpha:0.95f].CGColor width:2.5f];
         _espAlertLayer  = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:0.25f blue:0.22f alpha:0.95f].CGColor width:1.5f];
         _espAlertLayer.fillColor = [UIColor colorWithRed:1.0f green:0.20f blue:0.20f alpha:0.80f].CGColor;
@@ -754,9 +758,38 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
     Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, hasCamTouch);
     g_touchAim = cAim;
 
+    // Drive Touch Aimbot every frame even when the camera thumb is stationary or only Fire button is held
+    if (cfg.custom.enabled && (cAim.dx != 0.0f || cAim.dy != 0.0f)) {
+        UITouch *ct = g_camTouch;
+        if (ct && ct.view && ct.phase == UITouchPhaseStationary) {
+            g_prevAccX = g_camAccX;
+            g_prevAccY = g_camAccY;
+            g_camAccX += cAim.dx;
+            g_camAccY += cAim.dy;
+            g_touchAim.dx = 0.0f;
+            g_touchAim.dy = 0.0f;
+            [ct.view touchesMoved:[NSSet setWithObject:ct] withEvent:nil];
+        } else if (!ct && Mem::IsValidPtr(localPawn)) {
+            // No right-side camera touch active (e.g. left Fire button only or Always mode): smooth controller aim fallback
+            static uintptr_t fnYaw = 0, fnPitch = 0;
+            if (!fnYaw) fnYaw = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerYawInput");
+            if (!fnPitch) fnPitch = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerPitchInput");
+            if (fnYaw && fnPitch) {
+                float dyaw = (cAim.dx / fmax(1.0f, W * 0.5f)) * 12.0f;
+                float dpitch = -(cAim.dy / fmax(1.0f, H * 0.5f)) * 12.0f;
+                UE4Names::ProcessEvent(localPawn, fnYaw, &dyaw);
+                UE4Names::ProcessEvent(localPawn, fnPitch, &dpitch);
+            }
+            g_touchAim.dx = 0.0f;
+            g_touchAim.dy = 0.0f;
+        }
+    }
+
     CGMutablePathRef boxPath    = CGPathCreateMutable();
+    CGMutablePathRef boxOccPath = CGPathCreateMutable();
     CGMutablePathRef linePath   = CGPathCreateMutable();
     CGMutablePathRef bonePath   = CGPathCreateMutable();
+    CGMutablePathRef boneOccPath= CGPathCreateMutable();
     CGMutablePathRef healthPath = CGPathCreateMutable();
     CGMutablePathRef alertPath  = CGPathCreateMutable();
     CGMutablePathRef aimPath    = CGPathCreateMutable();
@@ -800,36 +833,38 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
             float rightX = leftX + boxW;
 
             if (cfg.player.box) {
+                CGMutablePathRef bp = p.isVisible ? boxPath : boxOccPath;
                 float cw = boxW * 0.25f;
                 float ch = boxH * 0.25f;
-                AddLineSeg(boxPath, leftX, topY, leftX + cw, topY);
-                AddLineSeg(boxPath, leftX, topY, leftX, topY + ch);
-                AddLineSeg(boxPath, rightX - cw, topY, rightX, topY);
-                AddLineSeg(boxPath, rightX, topY, rightX, topY + ch);
-                AddLineSeg(boxPath, leftX, topY + boxH, leftX + cw, topY + boxH);
-                AddLineSeg(boxPath, leftX, topY + boxH - ch, leftX, topY + boxH);
-                AddLineSeg(boxPath, rightX - cw, topY + boxH, rightX, topY + boxH);
-                AddLineSeg(boxPath, rightX, topY + boxH - ch, rightX, topY + boxH);
+                AddLineSeg(bp, leftX, topY, leftX + cw, topY);
+                AddLineSeg(bp, leftX, topY, leftX, topY + ch);
+                AddLineSeg(bp, rightX - cw, topY, rightX, topY);
+                AddLineSeg(bp, rightX, topY, rightX, topY + ch);
+                AddLineSeg(bp, leftX, topY + boxH, leftX + cw, topY + boxH);
+                AddLineSeg(bp, leftX, topY + boxH - ch, leftX, topY + boxH);
+                AddLineSeg(bp, rightX - cw, topY + boxH, rightX, topY + boxH);
+                AddLineSeg(bp, rightX, topY + boxH - ch, rightX, topY + boxH);
             }
             if (cfg.player.line) {
                 float lineBot = (p.screenHead.Y > 1.0f) ? (p.screenHead.Y - 30.0f) : 1.0f;
                 AddLineSeg(linePath, W * 0.5f, 34.0f, p.screenHead.X, lineBot);
             }
             if (cfg.player.bone && p.bonesValid) {
-                DrawBoneLink(bonePath, p, UE4::B_HEAD, UE4::B_NECK);
-                DrawBoneLink(bonePath, p, UE4::B_NECK, UE4::B_PELVIS);
-                DrawBoneLink(bonePath, p, UE4::B_NECK, UE4::B_R_UPPERARM);
-                DrawBoneLink(bonePath, p, UE4::B_R_UPPERARM, UE4::B_R_FOREARM);
-                DrawBoneLink(bonePath, p, UE4::B_R_FOREARM, UE4::B_R_HAND);
-                DrawBoneLink(bonePath, p, UE4::B_NECK, UE4::B_L_UPPERARM);
-                DrawBoneLink(bonePath, p, UE4::B_L_UPPERARM, UE4::B_L_FOREARM);
-                DrawBoneLink(bonePath, p, UE4::B_L_FOREARM, UE4::B_L_HAND);
-                DrawBoneLink(bonePath, p, UE4::B_PELVIS, UE4::B_R_THIGH);
-                DrawBoneLink(bonePath, p, UE4::B_R_THIGH, UE4::B_R_CALF);
-                DrawBoneLink(bonePath, p, UE4::B_R_CALF, UE4::B_R_FOOT);
-                DrawBoneLink(bonePath, p, UE4::B_PELVIS, UE4::B_L_THIGH);
-                DrawBoneLink(bonePath, p, UE4::B_L_THIGH, UE4::B_L_CALF);
-                DrawBoneLink(bonePath, p, UE4::B_L_CALF, UE4::B_L_FOOT);
+                CGMutablePathRef skp = p.isVisible ? bonePath : boneOccPath;
+                DrawBoneLink(skp, p, UE4::B_HEAD, UE4::B_NECK);
+                DrawBoneLink(skp, p, UE4::B_NECK, UE4::B_PELVIS);
+                DrawBoneLink(skp, p, UE4::B_NECK, UE4::B_R_UPPERARM);
+                DrawBoneLink(skp, p, UE4::B_R_UPPERARM, UE4::B_R_FOREARM);
+                DrawBoneLink(skp, p, UE4::B_R_FOREARM, UE4::B_R_HAND);
+                DrawBoneLink(skp, p, UE4::B_NECK, UE4::B_L_UPPERARM);
+                DrawBoneLink(skp, p, UE4::B_L_UPPERARM, UE4::B_L_FOREARM);
+                DrawBoneLink(skp, p, UE4::B_L_FOREARM, UE4::B_L_HAND);
+                DrawBoneLink(skp, p, UE4::B_PELVIS, UE4::B_R_THIGH);
+                DrawBoneLink(skp, p, UE4::B_R_THIGH, UE4::B_R_CALF);
+                DrawBoneLink(skp, p, UE4::B_R_CALF, UE4::B_R_FOOT);
+                DrawBoneLink(skp, p, UE4::B_PELVIS, UE4::B_L_THIGH);
+                DrawBoneLink(skp, p, UE4::B_L_THIGH, UE4::B_L_CALF);
+                DrawBoneLink(skp, p, UE4::B_L_CALF, UE4::B_L_FOOT);
             }
             float barW = fmax(68.0f, fmin(140.0f, boxW * 1.12f));
             float barH = fmax(15.0f, fmin(22.0f, boxH * 0.08f));
@@ -898,8 +933,10 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
     [CATransaction setDisableActions:YES];
     for (int i = lblIdx; i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
     _espBoxLayer.path    = boxPath;
+    _espBoxOccLayer.path = boxOccPath;
     _espLineLayer.path   = linePath;
     _espBoneLayer.path   = bonePath;
+    _espBoneOccLayer.path= boneOccPath;
     _espHealthLayer.path = healthPath;
     _espAlertLayer.path  = alertPath;
     _aimFovLayer.path    = aimPath;
@@ -919,8 +956,10 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
     [CATransaction commit];
 
     CGPathRelease(boxPath);
+    CGPathRelease(boxOccPath);
     CGPathRelease(linePath);
     CGPathRelease(bonePath);
+    CGPathRelease(boneOccPath);
     CGPathRelease(healthPath);
     CGPathRelease(alertPath);
     CGPathRelease(aimPath);
