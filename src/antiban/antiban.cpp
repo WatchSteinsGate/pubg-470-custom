@@ -1,4 +1,5 @@
 #include "antiban.h"
+#include "zolo_hooks.h"
 #include "../../offsets.h"
 #include "../core/safe_mem.h"
 #include <mach/mach.h>
@@ -210,7 +211,49 @@ bool ApplySafeAnogsPatches() {
     if (!ActivateZoloHookData(anogs)) {
         allOk = false;
     }
+    InstallZoloCHooks(anogs);
     return allOk;
+}
+
+void ZeroUE4AntiCheat(uintptr_t localPawn) {
+    if (!Mem::IsValidPtr(localPawn)) return;
+
+    // MoveAntiCheatComponent (+0x1870): clear bit 0 at +0x178
+    uintptr_t moveAc = Mem::Read<uintptr_t>(localPawn + 0x1870);
+    if (Mem::IsValidPtr(moveAc)) {
+        uint8_t fl = Mem::Read<uint8_t>(moveAc + 0x178);
+        if (fl & 1) Mem::Write<uint8_t>(moveAc + 0x178, static_cast<uint8_t>(fl & ~1u));
+    }
+
+    // Secondary Move/AntiCheat component (+0x1878): clear flags/timers
+    uintptr_t secAc = Mem::Read<uintptr_t>(localPawn + 0x1878);
+    if (Mem::IsValidPtr(secAc)) {
+        Mem::Write<uint16_t>(secAc + 0x178, 0);
+        Mem::Write<uint8_t>(secAc + 0x17A, 0);
+        Mem::Write<uint64_t>(secAc + 0x184, 0);
+        Mem::Write<uint64_t>(secAc + 0x18C, 0);
+        Mem::Write<uint8_t>(secAc + 0x194, 0);
+    }
+
+    // WeaponManagerComponent (+0x2768) -> CurrWeapon (+0x5E8)
+    uintptr_t wpnMgr = Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr);
+    if (!Mem::IsValidPtr(wpnMgr)) return;
+    uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
+    if (!Mem::IsValidPtr(currWpn)) return;
+
+    // BulletHitInfoUploadComponent (+0xFA0)
+    uintptr_t hitUpload = Mem::Read<uintptr_t>(currWpn + 0xFA0);
+    if (Mem::IsValidPtr(hitUpload)) {
+        Mem::Write<uint32_t>(hitUpload + 0x1E4, 0x01000000u);
+        Mem::Write<uint8_t>(hitUpload + 0x1E8, 1);
+    }
+
+    // WeaponAntiCheatComp (+0xCC0)
+    uintptr_t wpnAc = Mem::Read<uintptr_t>(currWpn + 0xCC0);
+    if (Mem::IsValidPtr(wpnAc)) {
+        Mem::Write<uint8_t>(wpnAc + 0x284, 0);
+        Mem::Write<uint8_t>(wpnAc + 0x294, 0);
+    }
 }
 
 } // namespace Antiban

@@ -337,7 +337,10 @@ static void InstallTouchAimSwizzle() {
     uintptr_t world = UE4::GetGWorld();
     uintptr_t pc = world ? UE4::GetLocalPlayerController(world) : 0;
     uintptr_t localPawn = world ? UE4::GetLocalPawn(world) : 0;
-    if (localPawn) Features::ApplyMemoryFeatures(localPawn);
+    if (localPawn) {
+        Antiban::ZeroUE4AntiCheat(localPawn);
+        Features::ApplyMemoryFeatures(localPawn);
+    }
     if (pc || localPawn) Features::ApplySkinMod(pc, localPawn);
 
     std::vector<UE4::PlayerSnapshot> players;
