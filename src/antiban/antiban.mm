@@ -225,7 +225,9 @@ bool ApplySafeAnogsPatches() {
     uintptr_t anogs = Mem::GetImageBase("anogs");
     if (!anogs) return false;
     bool ok = ActivateZoloHookData(anogs);
-    PatchAnogsScanners(anogs);
+    // Do NOT call PatchAnogsScanners(anogs): vm_protect+vm_write on signed __TEXT
+    // pages triggers CODESIGNING SIGKILL (KERN_PROTECTION_FAILURE / Invalid Page)
+    // on jailed iOS whenever execution hits that 16KB page (e.g. anogs+0x6f72c).
     InstallZoloCHooks(anogs);
     return ok;
 }
