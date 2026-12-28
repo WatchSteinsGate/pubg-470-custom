@@ -1,6 +1,7 @@
 #include "zolo_hooks.h"
 #include "../core/safe_mem.h"
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
