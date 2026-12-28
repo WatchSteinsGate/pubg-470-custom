@@ -2,13 +2,16 @@
 #include "../../offsets.h"
 #include "../core/safe_mem.h"
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <cstring>
+#include <vector>
+#include <string>
 
 namespace Antiban {
 
 static bool PatchRetZero(uintptr_t addr) {
     if (!Mem::IsValidPtr(addr)) return false;
-    // ARM64: mov w0, #0; ret
-    static const uint32_t insns[2] = { 0x52800000u, 0xD65F03C0u };
+    static const uint32_t insns[2] = { 0x52800000u, 0xD65F03C0u }; // mov w0, #0; ret
     vm_address_t page = addr & ~0xFFFULL;
     kern_return_t kr = vm_protect(
         mach_task_self(), page, 0x1000, FALSE,
@@ -23,6 +26,158 @@ static bool PatchRetZero(uintptr_t addr) {
     );
     vm_protect(mach_task_self(), page, 0x1000, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     return kr == KERN_SUCCESS;
+}
+
+// ============================================================================
+// Zolo 112 anogs.__HOOK_DATA slot handlers
+// ============================================================================
+static uint64_t g_orig_ioctl = 0;
+static uint64_t g_orig_chk_a = 0;
+static uint64_t g_orig_chk_b = 0;
+
+static uint64_t StubRetZero() { return 0; }
+static uint32_t StubRetOne()  { return 1; }
+static void     StubRetVoid() {}
+static const char* StubRetTag() { return "ETLKTHSMRZ"; }
+
+static uintptr_t FindMainImageBase() {
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const char* name = _dyld_get_image_name(i);
+        if (name && strstr(name, "ShadowTrackerExtra")) {
+            return reinterpret_cast<uintptr_t>(_dyld_get_image_header(i));
+        }
+    }
+    return 0;
+}
+
+static uint64_t HookCheckImgA(uintptr_t arg0) {
+    uint64_t origRet = 0;
+    if (g_orig_chk_a) {
+        origRet = reinterpret_cast<uint64_t(*)(uintptr_t)>(g_orig_chk_a)(arg0);
+    }
+    uintptr_t mainBase = FindMainImageBase();
+    if (mainBase && arg0 == mainBase) return 1;
+    return origRet;
+}
+
+static uint64_t HookCheckImgB(uintptr_t arg0) {
+    uint64_t origRet = 0;
+    if (g_orig_chk_b) {
+        origRet = reinterpret_cast<uint64_t(*)(uintptr_t)>(g_orig_chk_b)(arg0);
+    }
+    uintptr_t mainBase = FindMainImageBase();
+    if (mainBase && arg0 == mainBase) return 1;
+    return origRet;
+}
+
+static void ScrubStr(char* buf, size_t len, const char* needle) {
+    if (!buf || !len || !needle) return;
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || nlen > len) return;
+    for (size_t i = 0; i <= len - nlen; ++i) {
+        if (memcmp(buf + i, needle, nlen) == 0) {
+            memset(buf + i, ' ', nlen);
+        }
+    }
+}
+
+static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
+    if (!g_orig_ioctl) return 0;
+    using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
+    uint64_t ret = reinterpret_cast<Fn>(g_orig_ioctl)(cmd, a1, outBuf, outLen, a4);
+
+    if (cmd <= 0x3A) {
+        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
+        if ((kZeroMask >> cmd) & 1ULL) {
+            ret = 0;
+        }
+    }
+    if (cmd == 0x12 && outBuf && outLen) {
+        ScrubStr(outBuf, outLen, "CustomCheat");
+        ScrubStr(outBuf, outLen, "substrate");
+        ScrubStr(outBuf, outLen, "CydiaSubstrate");
+        ScrubStr(outBuf, outLen, "libhooker");
+        ScrubStr(outBuf, outLen, "ellekit");
+        ScrubStr(outBuf, outLen, "substitute");
+        ScrubStr(outBuf, outLen, "frida");
+    }
+    return ret;
+}
+
+static bool InList(uint64_t rva, const uint64_t* arr, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (arr[i] == rva) return true;
+    }
+    return false;
+}
+
+static bool ActivateZoloHookData(uintptr_t anogs) {
+    static const uint64_t kRetStubs[77] = {
+        0xDFB58, 0x8FA00, 0xAEA24, 0x90544, 0x6C8A4, 0x985B8, 0x9800C, 0x6D06C,
+        0x11537C, 0x1130B8, 0x1E5230, 0x19785C, 0x216660, 0xA1AA8, 0x7FACC, 0x212A7C,
+        0x13AECC, 0x1477E0, 0x1180DC, 0x12DE8C, 0x12E7D0, 0x12F7E4, 0x13103C, 0x6CAD0,
+        0x74998, 0x77314, 0x700E0, 0x4B274, 0x5E3E4, 0x3504C, 0x3F344, 0x3F3D8,
+        0x3F43C, 0x3F628, 0x3F65C, 0x3F694, 0x45A48, 0x3A020, 0x38FE0, 0x3B104,
+        0x1A894, 0x884DC, 0x11327C, 0xE078, 0x7080C, 0x70888, 0x70504, 0xA1E14,
+        0xA1E3C, 0xA1E68, 0xA1E94, 0xA1EC0, 0xA1EEC, 0xA1F18, 0xA1F44, 0xA1F70,
+        0xA1F9C, 0xA1FC8, 0xA1FF4, 0xA2020, 0xA204C, 0xA2078, 0xA20A4, 0xA20D0,
+        0xA20FC, 0xA2128, 0xA2154, 0xE9C74, 0xEDB3C, 0x12DA84, 0x13AB50, 0x13AC20,
+        0x13AD70, 0x1585BC, 0x2073C4, 0x2074DC, 0x207524
+    };
+    static const uint64_t kMov0[20] = {
+        0x36C44, 0x39840, 0x39A48, 0x8C9C, 0x12FEC, 0xBED8C, 0x822C8, 0x828F0,
+        0xF3C4, 0x47B04, 0x6CF4C, 0x13BB0, 0x6FFEC, 0x489F4, 0x7BC64, 0xA6D8,
+        0xE5E5C, 0xEFF08, 0xDDB5C, 0xAA080
+    };
+    static const uint64_t kMov1[2] = { 0x36E80, 0x3B1C0 };
+    static const uint64_t kRetVoid[9] = {
+        0xCF24, 0xD530, 0x1F7E0, 0x1F980, 0x33F3C, 0x7A0C8, 0xB1970, 0xB20D0, 0xDDD84
+    };
+
+    constexpr uintptr_t kHookDataRva = 0x2DC000;
+    constexpr size_t    kSlotSize    = 0x58;
+    constexpr size_t    kSlotCount   = 112;
+
+    uintptr_t table = anogs + kHookDataRva;
+    if (!Mem::IsValidPtr(table)) return false;
+
+    vm_protect(mach_task_self(), table & ~0xFFFULL, 0x4000, FALSE,
+               VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+
+    for (size_t i = 0; i < kSlotCount; ++i) {
+        uintptr_t slot = table + i * kSlotSize;
+        uint64_t rva = *reinterpret_cast<uint64_t*>(slot + 0x00);
+        uint64_t origTrampRva = *reinterpret_cast<uint64_t*>(slot + 0x28);
+        uint64_t stubTargetRva = *reinterpret_cast<uint64_t*>(slot + 0x30);
+
+        uint64_t handler = 0;
+        if (rva == 0x291A4) {
+            g_orig_ioctl = anogs + origTrampRva;
+            handler = reinterpret_cast<uint64_t>(&HookAnoSDKIoctl);
+        } else if (rva == 0xE980) {
+            g_orig_chk_a = anogs + origTrampRva;
+            handler = reinterpret_cast<uint64_t>(&HookCheckImgA);
+        } else if (rva == 0x3950C) {
+            g_orig_chk_b = anogs + origTrampRva;
+            handler = reinterpret_cast<uint64_t>(&HookCheckImgB);
+        } else if (rva == 0x6FCD8) {
+            handler = reinterpret_cast<uint64_t>(&StubRetTag);
+        } else if (InList(rva, kMov1, 2)) {
+            handler = reinterpret_cast<uint64_t>(&StubRetOne);
+        } else if (InList(rva, kMov0, 20)) {
+            handler = reinterpret_cast<uint64_t>(&StubRetZero);
+        } else if (InList(rva, kRetVoid, 9)) {
+            handler = reinterpret_cast<uint64_t>(&StubRetVoid);
+        } else if (InList(rva, kRetStubs, 77)) {
+            handler = anogs + stubTargetRva;
+        }
+
+        if (handler) {
+            *reinterpret_cast<uint64_t*>(slot + 0x48) = handler;
+        }
+    }
+    return true;
 }
 
 bool ApplySafeAnogsPatches() {
@@ -51,6 +206,9 @@ bool ApplySafeAnogsPatches() {
         if (!PatchRetZero(anogs + rva)) {
             allOk = false;
         }
+    }
+    if (!ActivateZoloHookData(anogs)) {
+        allOk = false;
     }
     return allOk;
 }
