@@ -154,7 +154,7 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
 static const char* HookDyldGetImageName(uint32_t idx) {
     const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
     if (IsSuspiciousImage(nm)) {
-        return g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(0) : _dyld_get_image_name(0);
+        return "/usr/lib/libobjc.A.dylib";
     }
     return nm;
 }
@@ -286,16 +286,13 @@ void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {
     RebindInImage(mh, slide);
 }
 
-void InstallZoloCHooks(uintptr_t anogsBase) {
+void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
     uint32_t cnt = _dyld_image_count();
     for (uint32_t i = 0; i < cnt; ++i) {
         const struct mach_header* mh = _dyld_get_image_header(i);
         const char* name = _dyld_get_image_name(i);
         if (!name || IsSuspiciousImage(name)) continue;
-        if (reinterpret_cast<uintptr_t>(mh) == anogsBase ||
-            (strstr(name, "ShadowTrackerExtra") && !strstr(name, ".dylib"))) {
-            RebindInImage(mh, _dyld_get_image_vmaddr_slide(i));
-        }
+        RebindInImage(mh, _dyld_get_image_vmaddr_slide(i));
     }
 }
 

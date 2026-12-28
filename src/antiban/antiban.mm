@@ -5,6 +5,7 @@
 #include "../core/ue4_names.h"
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <libkern/OSCacheControl.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -36,6 +37,9 @@ static bool PatchRetZero(uintptr_t addr) {
         sizeof(insns)
     );
     vm_protect(mach_task_self(), page, 0x1000, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr == KERN_SUCCESS) {
+        sys_icache_invalidate(reinterpret_cast<void*>(addr), sizeof(insns));
+    }
     return kr == KERN_SUCCESS;
 }
 
@@ -193,10 +197,34 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     return true;
 }
 
+static void PatchAnogsScanners(uintptr_t anogs) {
+    if (!Mem::IsValidPtr(anogs)) return;
+    static const uintptr_t kScannerRvas[] = {
+        Offsets::Anogs::black_module_macho,
+        Offsets::Anogs::bmc,
+        Offsets::Anogs::scan_engine_objvm,
+        Offsets::Anogs::crack_scaner_objvm,
+        Offsets::Anogs::jailbroken_check,
+        Offsets::Anogs::sysctl_P_TRACED,
+        Offsets::Anogs::debugger_report,
+        Offsets::Anogs::shell_report,
+        Offsets::Anogs::DoRiskFileTCJTask,
+        Offsets::Anogs::sc_protect,
+        Offsets::Anogs::ts2_mod,
+        Offsets::Anogs::ts2_iih,
+        Offsets::Anogs::enable_ios_aac,
+        Offsets::Anogs::dyld_enum_180f54,
+    };
+    for (uintptr_t rva : kScannerRvas) {
+        PatchRetZero(anogs + rva);
+    }
+}
+
 bool ApplySafeAnogsPatches() {
     uintptr_t anogs = Mem::GetImageBase("anogs");
     if (!anogs) return false;
     bool ok = ActivateZoloHookData(anogs);
+    PatchAnogsScanners(anogs);
     InstallZoloCHooks(anogs);
     return ok;
 }
@@ -256,12 +284,14 @@ static void StartDocumentsCleaner() {
 static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
     Dl_info info{};
     if (dladdr(mh, &info) && info.dli_fname) {
+        if (strstr(info.dli_fname, "CustomCheat")) return;
         if (strstr(info.dli_fname, "anogs")) {
-            ActivateZoloHookData(reinterpret_cast<uintptr_t>(mh));
+            uintptr_t base = reinterpret_cast<uintptr_t>(mh);
+            ActivateZoloHookData(base);
+            PatchAnogsScanners(base);
+            InstallZoloCHooks(base);
         }
-        if (strstr(info.dli_fname, "anogs") || strstr(info.dli_fname, "ShadowTrackerExtra")) {
-            RebindHooksInImage(mh, slide);
-        }
+        RebindHooksInImage(mh, slide);
     }
 }
 
@@ -290,45 +320,9 @@ static bool IsComponentClassMatch(uintptr_t comp, const char* expectedSubstr) {
     return it->second.find(expectedSubstr) != std::string::npos;
 }
 
-void ZeroUE4AntiCheat(uintptr_t localPawn) {
-    if (!Mem::IsValidPtr(localPawn)) return;
-
-    // MoveAntiCheatComponent (+0x1870): clear bit 0 at +0x178
-    uintptr_t moveAc = Mem::Read<uintptr_t>(localPawn + 0x1870);
-    if (IsComponentClassMatch(moveAc, "AntiCheat")) {
-        uint8_t fl = Mem::Read<uint8_t>(moveAc + 0x178);
-        if (fl & 1) Mem::Write<uint8_t>(moveAc + 0x178, static_cast<uint8_t>(fl & ~1u));
-    }
-
-    // Secondary Move/AntiCheat component (+0x1878): clear flags/timers
-    uintptr_t secAc = Mem::Read<uintptr_t>(localPawn + 0x1878);
-    if (IsComponentClassMatch(secAc, "AntiCheat")) {
-        Mem::Write<uint16_t>(secAc + 0x178, 0);
-        Mem::Write<uint8_t>(secAc + 0x17A, 0);
-        Mem::Write<uint64_t>(secAc + 0x184, 0);
-        Mem::Write<uint64_t>(secAc + 0x18C, 0);
-        Mem::Write<uint8_t>(secAc + 0x194, 0);
-    }
-
-    // WeaponManagerComponent (+0x2768) -> CurrWeapon (+0x5E8)
-    uintptr_t wpnMgr = Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr);
-    if (!Mem::IsValidPtr(wpnMgr)) return;
-    uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
-    if (!Mem::IsValidPtr(currWpn)) return;
-
-    // BulletHitInfoUploadComponent (+0xFA0)
-    uintptr_t hitUpload = Mem::Read<uintptr_t>(currWpn + 0xFA0);
-    if (IsComponentClassMatch(hitUpload, "Upload")) {
-        Mem::Write<uint32_t>(hitUpload + 0x1E4, 0x01000000u);
-        Mem::Write<uint8_t>(hitUpload + 0x1E8, 1);
-    }
-
-    // WeaponAntiCheatComp (+0xCC0)
-    uintptr_t wpnAc = Mem::Read<uintptr_t>(currWpn + 0xCC0);
-    if (IsComponentClassMatch(wpnAc, "AntiCheat")) {
-        Mem::Write<uint8_t>(wpnAc + 0x284, 0);
-        Mem::Write<uint8_t>(wpnAc + 0x294, 0);
-    }
+void ZeroUE4AntiCheat(uintptr_t /*localPawn*/) {
+    // Do NOT overwrite BulletHitInfoUploadComponent (+0xFA0) or WeaponAntiCheatComp (+0xCC0);
+    // corrupting hit upload structs triggers instant server/client-side error bans on kill.
 }
 
 } // namespace Antiban
