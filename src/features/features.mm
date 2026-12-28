@@ -486,7 +486,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         targetBone3D.Z + target->velocity.Z * leadTime
     };
     FVector2D predScreen = targetPt;
-    UE4::WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
+    WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
     out.targetScreen = predScreen;
 
     float errX = predScreen.X - cx;

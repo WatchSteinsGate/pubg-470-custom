@@ -21,22 +21,15 @@ static IMP g_origSendEvent = nullptr;
 
 static UIWindow* FindActiveKeyWindow() {
     UIApplication *app = [UIApplication sharedApplication];
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in app.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            UIWindowScene *ws = (UIWindowScene *)scene;
-            for (UIWindow *w in ws.windows) {
-                if (w.isKeyWindow) return w;
-            }
-            if (ws.windows.firstObject) return ws.windows.firstObject;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *w in ws.windows) {
+            if (w.isKeyWindow) return w;
         }
+        if (ws.windows.firstObject) return ws.windows.firstObject;
     }
-    UIWindow *kw = app.keyWindow;
-    if (kw) return kw;
-    for (UIWindow *w in app.windows) {
-        if (w.isKeyWindow || w.windowLevel == UIWindowLevelNormal) return w;
-    }
-    return app.windows.firstObject;
+    return nil;
 }
 
 static bool IsTouchInAimZone(UITouch *t) {
@@ -308,7 +301,7 @@ typedef void (^CycleBlock)(int idx);
     [card addSubview:lbl];
 
     UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(10.0f, 17.0f, w - 20.0f, 20.0f)];
-    sl.minimumValue = mn; sl.maximumValue = max; sl.value = v;
+    sl.minimumValue = mn; sl.maximumValue = mx; sl.value = v;
     sl.minimumTrackTintColor = ColAccent();
     sl.maximumTrackTintColor = [UIColor colorWithWhite:0.28f alpha:1.0f];
     objc_setAssociatedObject(sl, "cb", cb, OBJC_ASSOCIATION_COPY_NONATOMIC);
