@@ -33,3 +33,8 @@ jobs:
         with:
           name: CustomCheat-arm64
           path: CustomCheat.dylib
+
+  build-linux-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ubuntu runner works"
