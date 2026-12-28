@@ -175,11 +175,6 @@ void WarmupNameAndObjectCaches() {
         "OnRep_ItemListNet", "NotifyItemUpdated",
         "K2_GetActorLocation"
     };
-    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
-    if (!Mem::IsValidPtr(objArrayPtr)) return;
-    uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
-    int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
-    if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return;
 
     int32_t remObjs = static_cast<int32_t>(sizeof(kWantedObjs) / sizeof(kWantedObjs[0]));
     for (int32_t i = 0; i < count && remObjs > 0; ++i) {
