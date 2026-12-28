@@ -18,7 +18,7 @@ namespace Offsets {
     // =========================================================
     constexpr uintptr_t UObject_ProcessEvent_VIdx = 0x260 / 8; // vtable[76]
     constexpr uintptr_t UFunction_FuncFlags  = 0x70;
-    constexpr uintptr_t UStruct_SuperStruct  = 0x40;
+    constexpr uintptr_t UStruct_SuperStruct  = 0x30;
     constexpr uintptr_t UObject_ClassPrivate = 0x10;
     constexpr uintptr_t UWorldProxy_World    = 0x78;  // UWorld* inside UWorldProxy (found via GUObjectArray +0x810 -> +0x78)
     constexpr uintptr_t UWorld_PersistentLevel = 0x30;

@@ -393,7 +393,7 @@ bool CollectWorld(
             if (Mem::Read<uint8_t>(actor + Offsets::Char_bDead) & 1) continue;
             float hp = Mem::Read<float>(actor + Offsets::Char_Health);
             float hpMax = Mem::Read<float>(actor + Offsets::Char_HealthMax);
-            if (hpMax <= 1.0f || hpMax > 500.0f) continue;
+            if (hpMax <= 1.0f) hpMax = 100.0f;
 
             int32_t team = Mem::Read<int32_t>(actor + Offsets::Char_TeamID);
             if (localTeam > 0 && team == localTeam) continue;
