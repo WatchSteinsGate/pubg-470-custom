@@ -245,6 +245,7 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
         { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),       reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
         { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
+        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   nullptr },
         { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
     };
 

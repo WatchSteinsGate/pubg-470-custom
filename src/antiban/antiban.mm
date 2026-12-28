@@ -240,6 +240,21 @@ static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {
     return nil;
 }
 
+static id HookSystemVersion(id /*self*/, SEL /*_cmd*/) {
+    const auto& os = GetSpoofedOSVersion();
+    return [NSString stringWithUTF8String:os.versionStr];
+}
+
+static id HookOSVersionString(id /*self*/, SEL /*_cmd*/) {
+    const auto& os = GetSpoofedOSVersion();
+    return [NSString stringWithFormat:@"Version %s (Build %s)", os.versionStr, os.buildStr];
+}
+
+static NSOperatingSystemVersion HookOSVersion(id /*self*/, SEL /*_cmd*/) {
+    const auto& os = GetSpoofedOSVersion();
+    return NSOperatingSystemVersion{ os.major, os.minor, os.patch };
+}
+
 static void InstallObjCSpoofers() {
     if (Class devCls = objc_getClass("UIDevice")) {
         if (Method m = class_getInstanceMethod(devCls, sel_registerName("identifierForVendor"))) {
@@ -248,10 +263,21 @@ static void InstallObjCSpoofers() {
         if (Method m = class_getInstanceMethod(devCls, sel_registerName("advertisingIdentifier"))) {
             method_setImplementation(m, reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
         }
+        if (Method m = class_getInstanceMethod(devCls, sel_registerName("systemVersion"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookSystemVersion));
+        }
     }
     if (Class idMgr = objc_getClass("ASIdentifierManager")) {
         if (Method m = class_getInstanceMethod(idMgr, sel_registerName("advertisingIdentifier"))) {
             method_setImplementation(m, reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
+        }
+    }
+    if (Class procCls = objc_getClass("NSProcessInfo")) {
+        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersionString"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookOSVersionString));
+        }
+        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersion"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookOSVersion));
         }
     }
 }
