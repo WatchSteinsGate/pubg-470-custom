@@ -22,28 +22,6 @@
 
 namespace Antiban {
 
-static bool PatchRetZero(uintptr_t addr) {
-    if (!Mem::IsValidPtr(addr)) return false;
-    static const uint32_t insns[2] = { 0x52800000u, 0xD65F03C0u }; // mov w0, #0; ret
-    vm_address_t page = addr & ~0xFFFULL;
-    kern_return_t kr = vm_protect(
-        mach_task_self(), page, 0x1000, FALSE,
-        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY
-    );
-    if (kr != KERN_SUCCESS) return false;
-    kr = vm_write(
-        mach_task_self(),
-        static_cast<vm_address_t>(addr),
-        reinterpret_cast<vm_offset_t>(insns),
-        sizeof(insns)
-    );
-    vm_protect(mach_task_self(), page, 0x1000, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    if (kr == KERN_SUCCESS) {
-        sys_icache_invalidate(reinterpret_cast<void*>(addr), sizeof(insns));
-    }
-    return kr == KERN_SUCCESS;
-}
-
 // ============================================================================
 // Zolo 112 anogs.__HOOK_DATA slot handlers
 // ============================================================================
@@ -198,29 +176,6 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     return true;
 }
 
-static void PatchAnogsScanners(uintptr_t anogs) {
-    if (!Mem::IsValidPtr(anogs)) return;
-    static const uintptr_t kScannerRvas[] = {
-        Offsets::Anogs::black_module_macho,
-        Offsets::Anogs::bmc,
-        Offsets::Anogs::scan_engine_objvm,
-        Offsets::Anogs::crack_scaner_objvm,
-        Offsets::Anogs::jailbroken_check,
-        Offsets::Anogs::sysctl_P_TRACED,
-        Offsets::Anogs::debugger_report,
-        Offsets::Anogs::shell_report,
-        Offsets::Anogs::DoRiskFileTCJTask,
-        Offsets::Anogs::sc_protect,
-        Offsets::Anogs::ts2_mod,
-        Offsets::Anogs::ts2_iih,
-        Offsets::Anogs::enable_ios_aac,
-        Offsets::Anogs::dyld_enum_180f54,
-    };
-    for (uintptr_t rva : kScannerRvas) {
-        PatchRetZero(anogs + rva);
-    }
-}
-
 bool ApplySafeAnogsPatches() {
     uintptr_t anogs = Mem::GetImageBase("anogs");
     if (!anogs) return false;
@@ -317,7 +272,6 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         if (strstr(info.dli_fname, "anogs")) {
             uintptr_t base = reinterpret_cast<uintptr_t>(mh);
             ActivateZoloHookData(base);
-            PatchAnogsScanners(base);
             InstallZoloCHooks(base);
         }
         RebindHooksInImage(mh, slide);
