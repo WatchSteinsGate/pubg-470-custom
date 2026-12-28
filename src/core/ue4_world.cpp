@@ -26,6 +26,7 @@ uintptr_t GetGameBase() {
 
 static uintptr_t ResolveWorldFromProxy(uintptr_t obj) {
     if (!Mem::IsValidPtr(obj)) return 0;
+    if (!UE4Names::IsActorA(obj, "Engine")) return 0;
     uintptr_t proxy = Mem::Read<uintptr_t>(obj + 0x810);
     if (!Mem::IsValidPtr(proxy)) return 0;
     uintptr_t world = Mem::Read<uintptr_t>(proxy + Offsets::UWorldProxy_World);
@@ -39,7 +40,7 @@ uintptr_t GetGWorld() {
     if (!Mem::IsValidPtr(objArrayPtr)) return 0;
     uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
     int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
-    if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return 0;
+    if (!Mem::IsValidPtr(objects) || count <= 100 || count > 2000000) return 0;
 
     if (g_worldProxyIdx >= 0 && g_worldProxyIdx < count) {
         uintptr_t cachedObj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(g_worldProxyIdx) * 0x18);
@@ -102,11 +103,17 @@ bool GetCameraPOV(uintptr_t pc, FMinimalViewInfo& outPov) {
     return outPov.FOV > 1.0f && outPov.FOV < 179.0f;
 }
 
-static uintptr_t DecryptArrayPtr(uintptr_t encObj) {
-    if (!Mem::IsValidPtr(encObj)) return 0;
-    if (Mem::Read<uintptr_t>(encObj) != 0) return encObj;
-    uintptr_t a = Mem::Read<uintptr_t>(encObj + 0x10);
-    uintptr_t b = Mem::Read<uintptr_t>(encObj + 0x18);
+static uintptr_t DecryptArrayPtr(uintptr_t level) {
+    if (!Mem::IsValidPtr(level)) return 0;
+    uintptr_t slotA = level + Offsets::ULevel_ActorArray_A;
+    if (Mem::IsValidPtr(Mem::Read<uintptr_t>(slotA))) return slotA;
+    uintptr_t slotB = level + Offsets::ULevel_ActorArray_B;
+    if (Mem::IsValidPtr(Mem::Read<uintptr_t>(slotB))) return slotB;
+
+    uintptr_t a = Mem::Read<uintptr_t>(slotB + 0x10);
+    uintptr_t b = Mem::Read<uintptr_t>(slotB + 0x18);
+    uintptr_t c = Mem::Read<uintptr_t>(slotB + 0x20);
+    uintptr_t d = Mem::Read<uintptr_t>(slotB + 0x28);
 
     if (Mem::IsValidPtr(a)) {
         uint8_t idx[8]{};
@@ -126,6 +133,14 @@ static uintptr_t DecryptArrayPtr(uintptr_t encObj) {
         }
         return static_cast<uintptr_t>(dec);
     }
+    if (Mem::IsValidPtr(c)) {
+        uint64_t raw = Mem::Read<uint64_t>(c);
+        return static_cast<uintptr_t>((raw >> 0x38) | (raw << 8));
+    }
+    if (Mem::IsValidPtr(d)) {
+        uint64_t raw = Mem::Read<uint64_t>(d);
+        return static_cast<uintptr_t>(raw ^ 0xCD00CDULL);
+    }
     return 0;
 }
 
@@ -133,8 +148,7 @@ bool DecryptActorArray(uintptr_t level, std::vector<uintptr_t>& outActors) {
     outActors.clear();
     if (!Mem::IsValidPtr(level)) return false;
 
-    uintptr_t arrPtr = DecryptArrayPtr(level + Offsets::ULevel_ActorArray_A);
-    if (!Mem::IsValidPtr(arrPtr)) arrPtr = DecryptArrayPtr(level + Offsets::ULevel_ActorArray_B);
+    uintptr_t arrPtr = DecryptArrayPtr(level);
     if (!Mem::IsValidPtr(arrPtr)) return false;
 
     TArrayRaw arr = Mem::Read<TArrayRaw>(arrPtr);

@@ -866,9 +866,15 @@ static void DrawBoneLink(CGMutablePathRef path, const UE4::PlayerSnapshot& p, in
 
     _enemyCountLabel.hidden = !(cfg.player.enabled && cfg.player.enemyCount);
     if (!_enemyCountLabel.hidden) {
-        _enemyCountLabel.text = hasWorld
-            ? [NSString stringWithFormat:@"Players: %d   Bots: %d", pCnt, bCnt]
-            : @"In Lobby / Waiting Match";
+        if (hasWorld) {
+            _enemyCountLabel.text = [NSString stringWithFormat:@"Players: %d   Bots: %d", pCnt, bCnt];
+        } else if (!world) {
+            _enemyCountLabel.text = @"Waiting World (GWorld=0)";
+        } else if (!pc) {
+            _enemyCountLabel.text = @"In Lobby (No PC)";
+        } else {
+            _enemyCountLabel.text = @"Waiting Match (No POV/Actors)";
+        }
     }
     [CATransaction commit];
 
