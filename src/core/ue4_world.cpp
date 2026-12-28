@@ -35,7 +35,7 @@ static uintptr_t ResolveWorldFromProxy(uintptr_t obj) {
 uintptr_t GetGWorld() {
     uintptr_t base = GetGameBase();
     if (!base) return 0;
-    uintptr_t objArrayPtr = Mem::Read<uintptr_t>(base + Offsets::GUObjectArray);
+    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
     if (!Mem::IsValidPtr(objArrayPtr)) return 0;
     uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
     int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
@@ -61,6 +61,8 @@ uintptr_t GetGWorld() {
 
 uintptr_t GetLocalPlayerController(uintptr_t world) {
     if (!Mem::IsValidPtr(world)) return 0;
+    // 1) Try standard UObject::GetFullName cache + Offset 0x30 (APlayerController::PlayerCameraManager? No, PlayerController::AcknowledgedPawn/Character)
+    //Wait: check direct world -> NetDriver -> ServerConnection -> PlayerController
     uintptr_t netDriver = Mem::Read<uintptr_t>(world + Offsets::UWorld_NetDriver);
     if (!Mem::IsValidPtr(netDriver)) return 0;
     uintptr_t conn = Mem::Read<uintptr_t>(netDriver + Offsets::UNetDriver_ServerConnection);
@@ -75,6 +77,17 @@ uintptr_t GetLocalPawn(uintptr_t world) {
     uintptr_t pawn = Mem::Read<uintptr_t>(pc + 0x518);
     if (Mem::IsValidPtr(pawn) && Mem::IsValidPtr(Mem::Read<uintptr_t>(pawn + Offsets::Actor_RootComponent))) {
         return pawn;
+    }
+    int32_t pcTeam = Mem::Read<int32_t>(pc + Offsets::PC_TeamOrID);
+    if (pcTeam <= 0) return 0;
+    uintptr_t level = Mem::Read<uintptr_t>(world + Offsets::UWorld_PersistentLevel);
+    std::vector<uintptr_t> actors;
+    if (!DecryptActorArray(level, actors)) return 0;
+    for (uintptr_t a : actors) {
+        if (!Mem::IsValidPtr(a) || !Mem::IsValidPtr(Mem::Read<uintptr_t>(a + Offsets::Actor_RootComponent))) continue;
+        if (UE4Names::IsActorA(a, "STExtraPlayerCharacter")) {
+            if (Mem::Read<int32_t>(a + Offsets::Char_TeamID) == pcTeam) return a;
+        }
     }
     return 0;
 }
@@ -91,6 +104,7 @@ bool GetCameraPOV(uintptr_t pc, FMinimalViewInfo& outPov) {
 
 static uintptr_t DecryptArrayPtr(uintptr_t encObj) {
     if (!Mem::IsValidPtr(encObj)) return 0;
+    if (Mem::Read<uintptr_t>(encObj) != 0) return encObj;
     uintptr_t a = Mem::Read<uintptr_t>(encObj + 0x10);
     uintptr_t b = Mem::Read<uintptr_t>(encObj + 0x18);
 
@@ -381,9 +395,9 @@ bool CollectWorld(
                          (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_2) != 0);
             if (cfg.player.skipBot && snap.isBot) continue;
 
-            uintptr_t root = Mem::Read<uintptr_t>(actor + Offsets::Actor_RootComponent);
-            if (!Mem::IsValidPtr(root)) continue;
-            snap.worldPos = Mem::Read<FVector>(root + 0x1C0);
+            float wp[3]{};
+            if (!UE4Names::GetActorWorldPos(actor, wp)) continue;
+            snap.worldPos = { wp[0], wp[1], wp[2] };
             snap.distanceMeters = pov.Location.DistToMeters(snap.worldPos);
             if (snap.distanceMeters > cfg.player.espDistance) continue;
 

@@ -49,7 +49,10 @@ std::string GetNameById(int32_t id) {
 std::string GetObjectName(uintptr_t obj) {
     if (!Mem::IsValidPtr(obj)) return "";
     int32_t id = Mem::Read<int32_t>(obj + 0x18);
-    return GetNameById(id);
+    std::string s = GetNameById(id);
+    size_t slash = s.rfind('/');
+    if (slash != std::string::npos) return s.substr(slash + 1);
+    return s;
 }
 
 std::string GetObjectFullName(uintptr_t obj) {
@@ -76,7 +79,7 @@ uintptr_t FindObject(const char* fullName) {
     if (!fullName) return 0;
     uintptr_t base = UE4::GetGameBase();
     if (!base) return 0;
-    uintptr_t objArrayPtr = Mem::Read<uintptr_t>(base + Offsets::GUObjectArray);
+    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
     if (!Mem::IsValidPtr(objArrayPtr)) return 0;
 
     uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
@@ -113,6 +116,10 @@ void WarmupNameAndObjectCaches() {
     uintptr_t gnames = GetGNamesArray();
     uintptr_t base = UE4::GetGameBase();
     if (!Mem::IsValidPtr(gnames) || !base) return;
+    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
+    uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
+    int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
+    if (!Mem::IsValidPtr(objects) || count <= 100 || count > 2000000) return;
     g_warmedUp = true;
 
     static const char* kBones[] = {
@@ -156,7 +163,8 @@ void WarmupNameAndObjectCaches() {
         "Function ShadowTrackerExtra.STExtraWeapon.OnRep_CurrentWeaponReplicated",
         "Function ShadowTrackerExtra.STExtraWeapon.DelayHandleAvatarMeshChanged",
         "Function Gameplay.BackpackComponent.OnRep_ItemListNet",
-        "Function Gameplay.BackpackComponent.NotifyItemUpdated"
+        "Function Gameplay.BackpackComponent.NotifyItemUpdated",
+        "Function Engine.Actor.K2_GetActorLocation"
     };
     static const char* kWantedLeafs[] = {
         "GetBonePos", "GetWeaponID", "LineOfSightTo",
@@ -164,9 +172,10 @@ void WarmupNameAndObjectCaches() {
         "OnRep_BodySlotStateChanged", "PostBuildAvatarSyncData",
         "GetCurrentAvatarID", "ChangeItemAvatar",
         "OnRep_CurrentWeaponReplicated", "DelayHandleAvatarMeshChanged",
-        "OnRep_ItemListNet", "NotifyItemUpdated"
+        "OnRep_ItemListNet", "NotifyItemUpdated",
+        "K2_GetActorLocation"
     };
-    uintptr_t objArrayPtr = Mem::Read<uintptr_t>(base + Offsets::GUObjectArray);
+    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
     if (!Mem::IsValidPtr(objArrayPtr)) return;
     uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
     int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
@@ -275,9 +284,18 @@ bool GetBoneWorldPos(uintptr_t character, const char* boneName, float outVec3[3]
 
 bool GetActorWorldPos(uintptr_t actor, float outVec3[3]) {
     if (!Mem::IsValidPtr(actor) || !outVec3) return false;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Actor.K2_GetActorLocation");
+    if (s_fn) {
+        struct { float x, y, z; } ret{};
+        ProcessEvent(actor, s_fn, &ret);
+        if (ret.x != 0.0f || ret.y != 0.0f || ret.z != 0.0f) {
+            outVec3[0] = ret.x; outVec3[1] = ret.y; outVec3[2] = ret.z;
+            return true;
+        }
+    }
     uintptr_t root = Mem::Read<uintptr_t>(actor + Offsets::Actor_RootComponent);
     if (!Mem::IsValidPtr(root)) return false;
-    // Fast direct USceneComponent::RelativeLocation read; K2_GetActorLocation fallback if 0
     struct Vec3 { float x, y, z; } v = Mem::Read<Vec3>(root + 0x1C0);
     outVec3[0] = v.x; outVec3[1] = v.y; outVec3[2] = v.z;
     return (v.x != 0.0f || v.y != 0.0f || v.z != 0.0f);

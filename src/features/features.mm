@@ -75,8 +75,15 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     if (!Mem::IsValidPtr(currWpn)) return;
     if (!UE4Names::IsActorA(currWpn, "STExtraShootWeapon")) return;
 
-    uintptr_t shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
-    if (!Mem::IsValidPtr(shootEnt)) shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
+    uintptr_t shootEnt = 0;
+    uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
+    if (Mem::IsValidPtr(wpn0)) {
+        uintptr_t sub = Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt);
+        if (Mem::IsValidPtr(sub)) shootEnt = sub;
+    }
+    if (!Mem::IsValidPtr(shootEnt)) {
+        shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
+    }
     uintptr_t attr = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_AttrComp);
     if (!Mem::IsValidPtr(shootEnt)) return;
 
@@ -101,6 +108,7 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     }
 
     if (mem.hitX) {
+        Mem::Write<float>(shootEnt + Offsets::Bullet_FireSpeed, 300000.0f);
         uintptr_t bulletEnt = Mem::Read<uintptr_t>(shootEnt + Offsets::ShootEntity_BulletEnt);
         if (Mem::IsValidPtr(bulletEnt)) {
             Mem::Write<float>(bulletEnt + Offsets::Bullet_FireSpeed, 300000.0f);
@@ -341,7 +349,17 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     out.fovRadiusPx = aim.fov;
 
     bool isFiring = (Mem::Read<uint8_t>(localPawn + Offsets::Char_bIsFiring) & 1) != 0;
-    bool isADS = (Mem::Read<uint8_t>(localPawn + 0x5D4) & 1) != 0;
+    bool isADS = (Mem::Read<uint8_t>(localPawn + 0x5D4) & 1) != 0 ||
+                 (Mem::Read<uint8_t>(localPawn + 0x114C) != 0);
+    if (!isADS) {
+        static uintptr_t fnAds = 0;
+        if (!fnAds) fnAds = UE4Names::GetCachedFunction("Function ShadowTrackerExtra.STExtraPlayerCharacter.GetIsGunADS");
+        if (fnAds) {
+            uint8_t adsRet = 0;
+            UE4Names::ProcessEvent(localPawn, fnAds, &adsRet);
+            isADS = (adsRet & 1) != 0;
+        }
+    }
     bool trigOk = (aim.triggerMode == 3) ||
                   (aim.triggerMode == 0 && isFiring) ||
                   (aim.triggerMode == 1 && isADS) ||
@@ -472,10 +490,14 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     uintptr_t wMgr = Mem::IsValidPtr(localPawn) ? Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr) : 0;
     uintptr_t currWpn = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
     if (Mem::IsValidPtr(currWpn)) {
-        uintptr_t se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
-        if (!Mem::IsValidPtr(se)) se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
-        uintptr_t be = Mem::IsValidPtr(se) ? Mem::Read<uintptr_t>(se + Offsets::ShootEntity_BulletEnt) : 0;
-        float spd = Mem::IsValidPtr(be) ? Mem::Read<float>(be + Offsets::Bullet_FireSpeed) : 0.0f;
+        uintptr_t se = 0;
+        uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
+        if (Mem::IsValidPtr(wpn0)) {
+            uintptr_t sub = Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt);
+            if (Mem::IsValidPtr(sub)) se = sub;
+        }
+        if (!Mem::IsValidPtr(se)) se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
+        float spd = Mem::IsValidPtr(se) ? Mem::Read<float>(se + Offsets::Bullet_FireSpeed) : 0.0f;
         if (spd > 5000.0f) bulletSpeed = spd / 100.0f; // cm/s -> m/s
     }
 
