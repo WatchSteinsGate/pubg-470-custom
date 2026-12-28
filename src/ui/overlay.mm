@@ -650,24 +650,50 @@ typedef void (^CycleBlock)(int idx);
     y += 42.0f;
 
     _skinPickBtns = [NSMutableArray array];
+    CGFloat w = p.bounds.size.width - 16.0f;
     for (int i = 0; i < 62; ++i) {
-        const auto& cat = kSkinCategories[i];
+        UIView *row = [[UIView alloc] initWithFrame:CGRectMake(8.0f, y, w, 32.0f)];
+        row.backgroundColor = ColBgSide();
+        row.layer.cornerRadius = 6.0f;
+        row.layer.borderWidth = 0.8f;
+        row.layer.borderColor = ColBorder().CGColor;
+
+        UIButton *minusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        minusBtn.frame = CGRectMake(4.0f, 3.0f, 28.0f, 26.0f);
+        minusBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.08f];
+        minusBtn.layer.cornerRadius = 4.0f;
+        [minusBtn setTitle:@"-" forState:UIControlStateNormal];
+        [minusBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        minusBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0f];
+        minusBtn.tag = i;
+        [minusBtn addTarget:self action:@selector(onSkinPrevTap:) forControlEvents:UIControlEventTouchUpInside];
+        [row addSubview:minusBtn];
+
+        UIButton *plusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        plusBtn.frame = CGRectMake(w - 32.0f, 3.0f, 28.0f, 26.0f);
+        plusBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.08f];
+        plusBtn.layer.cornerRadius = 4.0f;
+        [plusBtn setTitle:@"+" forState:UIControlStateNormal];
+        [plusBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        plusBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0f];
+        plusBtn.tag = i;
+        [plusBtn addTarget:self action:@selector(onSkinNextTap:) forControlEvents:UIControlEventTouchUpInside];
+        [row addSubview:plusBtn];
+
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        btn.frame = CGRectMake(8.0f, y, p.bounds.size.width - 16.0f, 30.0f);
-        btn.backgroundColor = ColBgSide();
-        btn.layer.cornerRadius = 6.0f;
-        btn.layer.borderWidth = 0.8f;
-        btn.layer.borderColor = ColBorder().CGColor;
-        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        btn.titleEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
+        btn.frame = CGRectMake(36.0f, 0.0f, w - 72.0f, 32.0f);
+        btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
         btn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5f];
+        btn.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [btn setTitleColor:ColTextMain() forState:UIControlStateNormal];
         btn.tag = i;
         [self refreshSkinBtnTitle:btn];
-        [btn addTarget:self action:@selector(onSkinPickTap:) forControlEvents:UIControlEventTouchUpInside];
-        [p addSubview:btn];
+        [btn addTarget:self action:@selector(onSkinPickModal:) forControlEvents:UIControlEventTouchUpInside];
+        [row addSubview:btn];
+
+        [p addSubview:row];
         [_skinPickBtns addObject:btn];
-        y += 34.0f;
+        y += 36.0f;
     }
     p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
 }
@@ -677,9 +703,9 @@ typedef void (^CycleBlock)(int idx);
     const auto& cat = kSkinCategories[i];
     int sel = Config::Get().skin.selected[i];
     if (sel <= 0 || sel >= cat.count) {
-        [btn setTitle:[NSString stringWithFormat:@"%s: Default (%d opts)", cat.name, cat.count] forState:UIControlStateNormal];
+        [btn setTitle:[NSString stringWithFormat:@"%s: Default (0/%d)", cat.name, cat.count - 1] forState:UIControlStateNormal];
     } else {
-        [btn setTitle:[NSString stringWithFormat:@"%s: #%d [0x%X]", cat.name, sel, cat.ids[sel]] forState:UIControlStateNormal];
+        [btn setTitle:[NSString stringWithFormat:@"%s: #%d/%d (ID %u)", cat.name, sel, cat.count - 1, cat.ids[sel]] forState:UIControlStateNormal];
     }
 }
 
@@ -688,11 +714,49 @@ typedef void (^CycleBlock)(int idx);
     for (UIButton *b in _skinPickBtns) [self refreshSkinBtnTitle:b];
 }
 
-- (void)onSkinPickTap:(UIButton *)btn {
-    int i = (int)btn.tag;
+- (void)onSkinPrevTap:(UIButton *)sender {
+    int i = (int)sender.tag;
+    int cnt = kSkinCategories[i].count;
     int& sel = Config::Get().skin.selected[i];
-    sel = (sel + 1) % kSkinCategories[i].count;
-    [self refreshSkinBtnTitle:btn];
+    sel = (sel - 1 + cnt) % cnt;
+    [self refreshSkinBtnTitle:_skinPickBtns[i]];
+}
+
+- (void)onSkinNextTap:(UIButton *)sender {
+    int i = (int)sender.tag;
+    int cnt = kSkinCategories[i].count;
+    int& sel = Config::Get().skin.selected[i];
+    sel = (sel + 1) % cnt;
+    [self refreshSkinBtnTitle:_skinPickBtns[i]];
+}
+
+- (void)onSkinPickModal:(UIButton *)btn {
+    int i = (int)btn.tag;
+    const auto& cat = kSkinCategories[i];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%s (%d options)", cat.name, cat.count]
+                                                                message:@"Enter skin index (0 = Default) or pick below:"
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.text = [NSString stringWithFormat:@"%d", Config::Get().skin.selected[i]];
+        tf.placeholder = [NSString stringWithFormat:@"0 - %d", cat.count - 1];
+    }];
+    __weak OverlayMenuView *weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Apply Index" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        int val = [ac.textFields.firstObject.text intValue];
+        if (val < 0) val = 0;
+        if (val >= cat.count) val = cat.count - 1;
+        Config::Get().skin.selected[i] = val;
+        [weakSelf refreshSkinBtnTitle:btn];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Reset Default (0)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
+        Config::Get().skin.selected[i] = 0;
+        [weakSelf refreshSkinBtnTitle:btn];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UIViewController *vc = FindActiveKeyWindow().rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    [vc presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)populateCustomTab:(UIScrollView *)p {
