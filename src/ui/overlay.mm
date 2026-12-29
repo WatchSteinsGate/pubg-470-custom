@@ -493,9 +493,7 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
             : [UIColor colorWithRed:26/255.f green:22/255.f blue:44/255.f alpha:0.94f];
         _btBtn.layer.borderColor = ColPurple().CGColor;
         [_btBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        NSString *t = holding ? [NSString stringWithFormat:@"BT
-%dp", pkts] : @"BT
-RDY";
+        NSString *t = holding ? [NSString stringWithFormat:@"BT\n%dp", pkts] : @"BT\nRDY";
         if (![[_btBtn titleForState:UIControlStateNormal] isEqualToString:t]) {
             [_btBtn setTitle:t forState:UIControlStateNormal];
         }
@@ -504,8 +502,7 @@ RDY";
         _btBtn.backgroundColor = [UIColor colorWithRed:18/255.f green:20/255.f blue:30/255.f alpha:0.92f];
         _btBtn.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.22f].CGColor;
         [_btBtn setTitleColor:ColTextSub() forState:UIControlStateNormal];
-        [_btBtn setTitle:@"BT
-OFF" forState:UIControlStateNormal];
+        [_btBtn setTitle:@"BT\nOFF" forState:UIControlStateNormal];
         _btVisualOn = NO;
     }
     if (_btMenuStatusLbl) {
