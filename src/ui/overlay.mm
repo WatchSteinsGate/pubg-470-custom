@@ -449,14 +449,16 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
     uintptr_t world = UE4::GetGWorld();
     uintptr_t localPawn = world ? UE4::GetLocalPawn(world) : 0;
     FVector curPos{};
+    float curHp = -1.0f;
     if (localPawn) {
         float p3[3] = {0, 0, 0};
         if (UE4Names::GetActorWorldPos(localPawn, p3)) {
             curPos = { p3[0], p3[1], p3[2] };
         }
+        curHp = Mem::Read<float>(localPawn + Offsets::Char_Health);
     }
     bool nextActive = !Blink::IsActive();
-    Blink::SetActive(nextActive, curPos);
+    Blink::SetActive(nextActive, curPos, curHp);
     [self applyBlinkBubbleStyle:Blink::IsActive() elapsed:Blink::GetElapsedSeconds()];
 }
 
@@ -1332,6 +1334,7 @@ typedef void (^CycleBlock)(int idx);
     by = [self addToggleRow:pBlink y:by title:@"Origin Anchor & Breadcrumb Trail" sub:@"Render frozen server position & path while blinking" on:bl.drawOriginMarker cb:^(BOOL v){ Config::Get().blink.drawOriginMarker = v; }];
 
     by = [self addSectionHeader:pBlink y:by title:@"Anti-Rubberband & Auto-Flush" accent:ColCyan()];
+    by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
     by = [self addToggleRow:pBlink y:by title:@"Paced Packet Flush" sub:@"Drip-feed queued moves smoothly so server won't lag you back" on:bl.pacedFlush cb:^(BOOL v){ Config::Get().blink.pacedFlush = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Flush Pace Rate" min:40.0f max:240.0f val:bl.flushRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.flushRatePps = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Max Hold Duration" min:1.5f max:10.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = v; }];
@@ -1449,6 +1452,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
 
     if (Blink::IsActive()) {
         FVector myPos{};
+        float hp = -1.0f;
         bool isDead = false;
         if (localPawn) {
             float p3[3] = {0, 0, 0};
@@ -1456,10 +1460,10 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                 myPos = { p3[0], p3[1], p3[2] };
             }
             uint8_t deadFlag = Mem::Read<uint8_t>(localPawn + Offsets::Char_bDead);
-            float hp = Mem::Read<float>(localPawn + Offsets::Char_Health);
+            hp = Mem::Read<float>(localPawn + Offsets::Char_Health);
             isDead = ((deadFlag & 1u) != 0) || (hp <= 0.0f);
         }
-        Blink::Tick(world, localPawn, myPos, isDead);
+        Blink::Tick(world, localPawn, myPos, hp, isDead);
     }
     if (!_blinkBtn.hidden || (_panelVisible && Config::Get().activeTab == 5 && _activeCustomSubTab == 1)) {
         [self applyBlinkBubbleStyle:Blink::IsActive() elapsed:Blink::GetElapsedSeconds()];

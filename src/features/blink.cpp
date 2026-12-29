@@ -39,6 +39,7 @@ static FVector g_anchorPos{};
 static std::vector<FVector> g_trail;
 static std::chrono::steady_clock::time_point g_startTime{};
 static std::chrono::steady_clock::time_point g_lastTrailSample{};
+static float g_lastHp = -1.0f;
 
 static constexpr size_t kMaxQueuedPackets = 4096;
 static constexpr size_t kMaxQueuedBytes   = 8 * 1024 * 1024; // 8MB cap
@@ -334,7 +335,7 @@ void InitHooks() {
     }
 }
 
-void SetActive(bool active, const FVector& currentWorldPos) {
+void SetActive(bool active, const FVector& currentWorldPos, float currentHp) {
     if (active) {
         InitHooks();
         {
@@ -350,6 +351,7 @@ void SetActive(bool active, const FVector& currentWorldPos) {
             g_trail.push_back(currentWorldPos);
             g_startTime = std::chrono::steady_clock::now();
             g_lastTrailSample = g_startTime;
+            g_lastHp = currentHp;
         }
         g_active.store(true, std::memory_order_release);
     } else {
@@ -382,16 +384,38 @@ void Cancel() {
     {
         std::lock_guard<std::mutex> lk(g_stateMtx);
         g_trail.clear();
+        g_lastHp = -1.0f;
     }
 }
 
-void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, bool isDead) {
+void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, float currentHp, bool isDead) {
     if (!g_active.load(std::memory_order_relaxed)) return;
 
     // Flush immediately if we left the match or died (matches LiquidBounce WorldChange/Death flush)
     if (!world || !localPawn || isDead) {
         SetActive(false, currentWorldPos);
         return;
+    }
+
+    // Auto-cancel on damage: if local HP dropped since Blink started (e.g., server hit our frozen body),
+    // drop queued packets immediately and stop Blink so we snap back cleanly instead of flushing into fire.
+    if (Config::Get().blink.cancelOnDamage && currentHp >= 0.0f) {
+        bool tookHit = false;
+        {
+            std::lock_guard<std::mutex> lk(g_stateMtx);
+            if (g_lastHp < 0.0f) {
+                g_lastHp = currentHp;
+            } else if (currentHp < g_lastHp - 0.5f) {
+                tookHit = true;
+            } else if (currentHp > g_lastHp) {
+                // Allow healing ticks to raise baseline so subsequent hit still triggers cancel
+                g_lastHp = currentHp;
+            }
+        }
+        if (tookHit) {
+            Cancel();
+            return;
+        }
     }
 
     auto now = std::chrono::steady_clock::now();
