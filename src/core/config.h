@@ -76,7 +76,7 @@ struct ZoloAimConfig {
     bool shotgunAim = false;
     bool drawTargetLine = false;
     bool drawFov = false;
-    int targetBone = 0;       // 0=Head, 1=Chest, 2=Pelvis, 3=Auto
+    int targetBone = 0;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
     int triggerMode = 0;      // 0=Fire, 1=ADS, 2=Fire or ADS, 3=Always
     float aimDistance = 150.0f;
     float fov = 75.0f;
@@ -119,8 +119,8 @@ struct CustomTouchAimConfig {
     bool ignoreBots = false;
     bool ignoreKnock = true;
     bool checkVisible = true;
-    int targetBone = 0;       // 0=Head, 1=Neck, 2=Chest, 3=Auto
-    int triggerMode = 0;      // 0=Fire Only, 1=Camera Touch, 2=Fire or Touch, 3=Always
+    int targetBone = 0;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
+    int triggerMode = 2;      // 0=Fire Only, 1=ADS Only, 2=Fire or ADS, 3=Camera Touch, 4=Always
     int touchZone = 0;        // 0=Right Half, 1=Full Screen
     float fovRadius = 95.0f;  // px
     float maxDistance = 200.0f;
@@ -131,6 +131,9 @@ struct CustomTouchAimConfig {
     float recoilPull = 0.0f;  // 0..8 px/frame while firing
     float predScale = 0.35f;  // 0..1.5 velocity prediction
     float deadzone = 2.0f;    // 0..10 px
+    bool humanize = true;     // ramp + organic curve + bone scatter
+    bool autoCalib = true;    // closed-loop per-scope sensitivity gain
+    float switchDelayMs = 180.0f; // 0..400 ms cooldown after target loss
 };
 
 struct CheatConfig {

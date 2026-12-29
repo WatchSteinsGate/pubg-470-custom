@@ -12,7 +12,7 @@ static uintptr_t g_gameBase = 0;
 static int32_t g_worldProxyIdx = -1;
 
 static const char* kBoneNames[B_COUNT] = {
-    "Head", "neck_01", "pelvis",
+    "Head", "neck_01", "spine_02", "pelvis",
     "upperarm_r", "lowerarm_r", "hand_r",
     "upperarm_l", "lowerarm_l", "hand_l",
     "thigh_r", "calf_r", "foot_r",
@@ -529,9 +529,11 @@ bool CollectWorld(
             if (!snap.bonesValid) {
                 snap.bones[B_HEAD] = headWorld;
                 snap.bones[B_NECK] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 56.0f };
+                snap.bones[B_CHEST] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 38.0f };
                 snap.bones[B_PELVIS] = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 20.0f };
                 snap.bonesScreenOk[B_HEAD] = WorldToScreen(snap.bones[B_HEAD], pov, screenW, screenH, snap.screenBones[B_HEAD]);
                 snap.bonesScreenOk[B_NECK] = WorldToScreen(snap.bones[B_NECK], pov, screenW, screenH, snap.screenBones[B_NECK]);
+                snap.bonesScreenOk[B_CHEST] = WorldToScreen(snap.bones[B_CHEST], pov, screenW, screenH, snap.screenBones[B_CHEST]);
                 snap.bonesScreenOk[B_PELVIS] = WorldToScreen(snap.bones[B_PELVIS], pov, screenW, screenH, snap.screenBones[B_PELVIS]);
             }
 
@@ -539,7 +541,7 @@ bool CollectWorld(
                 float start[3] = { pov.Location.X, pov.Location.Y, pov.Location.Z };
                 bool anyBoneVis = false;
                 bool usedTrace = false;
-                int boneLimit = snap.bonesValid ? B_COUNT : 3;
+                int boneLimit = snap.bonesValid ? B_COUNT : 4;
                 for (int b = 0; b < boneLimit; ++b) {
                     if (!snap.bonesScreenOk[b]) continue;
                     float end[3] = { snap.bones[b].X, snap.bones[b].Y, snap.bones[b].Z };

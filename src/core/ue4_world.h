@@ -13,14 +13,14 @@ struct TArrayRaw {
     int32_t max;
 };
 
-// 15 skeleton joints matching Zolo order
+// 16 skeleton joints (includes spine_02 chest)
 enum BoneIdx {
-    B_HEAD = 0, B_NECK, B_PELVIS,
+    B_HEAD = 0, B_NECK, B_CHEST, B_PELVIS,
     B_R_UPPERARM, B_R_FOREARM, B_R_HAND,
     B_L_UPPERARM, B_L_FOREARM, B_L_HAND,
     B_R_THIGH, B_R_CALF, B_R_FOOT,
     B_L_THIGH, B_L_CALF, B_L_FOOT,
-    B_COUNT = 15
+    B_COUNT = 16
 };
 
 struct PlayerSnapshot {

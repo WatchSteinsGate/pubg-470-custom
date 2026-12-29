@@ -1,7 +1,9 @@
 #import <UIKit/UIKit.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <vector>
 #include <unistd.h>
@@ -12,14 +14,78 @@
 #include "../features/skin_tables.h"
 #include "../antiban/antiban.h"
 
-// Camera-isolated UITouch swizzle state for CUSTOM Touch Aimbot
-static Features::AimTargetInfo g_touchAim{};
-static __weak UITouch *g_camTouch = nil;
-static float g_camAccX = 0.0f, g_camAccY = 0.0f;
-static float g_prevAccX = 0.0f, g_prevAccY = 0.0f;
-static IMP g_origLocationInView = nullptr;
-static IMP g_origPrevLocationInView = nullptr;
-static IMP g_origSendEvent = nullptr;
+// Pure synthetic touch proxy injected directly into UE4's FIOSView
+// (zero UIKit method swizzling, zero ProcessEvent controller calls).
+@interface CADisplayTouchProxy : NSObject
+@property (nonatomic, assign) CGPoint location;
+@property (nonatomic, assign) CGPoint prevLocation;
+@property (nonatomic, assign) UITouchPhase phase;
+@property (nonatomic, assign) NSTimeInterval timestamp;
+@property (nonatomic, assign) CGFloat force;
+@property (nonatomic, weak) UIView *view;
+@end
+
+@implementation CADisplayTouchProxy
+- (CGPoint)locationInView:(UIView *)view {
+    if (!view || view == _view || !_view) return _location;
+    return [_view convertPoint:_location toView:view];
+}
+- (CGPoint)previousLocationInView:(UIView *)view {
+    if (!view || view == _view || !_view) return _prevLocation;
+    return [_view convertPoint:_prevLocation toView:view];
+}
+- (CGFloat)maximumPossibleForce { return 0.0f; }
+- (NSUInteger)tapCount { return 1; }
+- (UITouchType)type { return UITouchTypeDirect; }
+- (UIWindow *)window { return _view.window; }
+@end
+
+static bool g_hasRealCamTouch = false;
+static std::vector<CGPoint> g_activeRealTouches;
+static __weak UIView *g_iosView = nil;
+static CADisplayTouchProxy *g_synthTouch = nil;
+static bool g_synthActive = false;
+static CGPoint g_synthAnchor = {0, 0};
+static int g_synthIdleFrames = 0;
+
+// Passive UIGestureRecognizer: observes real touch positions without swizzling UIApplication
+@interface CADisplayTouchObserver : UIGestureRecognizer <UIGestureRecognizerDelegate>
+@end
+
+@implementation CADisplayTouchObserver
+- (instancetype)init {
+    if ((self = [super initWithTarget:nil action:nil])) {
+        self.cancelsTouchesInView = NO;
+        self.delaysTouchesBegan = NO;
+        self.delaysTouchesEnded = NO;
+        self.delegate = self;
+    }
+    return self;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer *)prevented { return NO; }
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer *)preventing { return NO; }
+- (void)updateFromEvent:(UIEvent *)event {
+    g_activeRealTouches.clear();
+    bool anyCam = false;
+    UIView *v = self.view;
+    float minX = (Config::Get().custom.touchZone == 1 || !v) ? -1.0f : (v.bounds.size.width * 0.45f);
+    for (UITouch *t in [event allTouches]) {
+        if (t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseMoved || t.phase == UITouchPhaseStationary) {
+            CGPoint pt = v ? [t locationInView:v] : CGPointZero;
+            g_activeRealTouches.push_back(pt);
+            if (pt.x >= minX) anyCam = true;
+        }
+    }
+    g_hasRealCamTouch = anyCam;
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self updateFromEvent:event]; }
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self updateFromEvent:event]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self updateFromEvent:event]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self updateFromEvent:event]; }
+@end
 
 static UIWindow* FindActiveKeyWindow() {
     UIApplication *app = [UIApplication sharedApplication];
@@ -34,75 +100,104 @@ static UIWindow* FindActiveKeyWindow() {
     return nil;
 }
 
-static bool IsTouchInAimZone(UITouch *t) {
-    UIWindow *win = t.window ?: FindActiveKeyWindow();
-    if (!win) return false;
-    CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origLocationInView)(t, @selector(locationInView:), win);
-    if (Config::Get().custom.touchZone == 1) return true;
-    return pt.x > (win.bounds.size.width * 0.35f);
-}
-
-static CGPoint SwizzledLocationInView(id self, SEL _cmd, UIView *view) {
-    CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origLocationInView)(self, _cmd, view);
-    if (self == g_camTouch && Config::Get().custom.enabled) {
-        pt.x += g_camAccX;
-        pt.y += g_camAccY;
+static UIView* FindIOSViewRecursive(UIView *v, Class iosViewCls) {
+    if (!v) return nil;
+    if (iosViewCls && [v isKindOfClass:iosViewCls]) return v;
+    for (UIView *sub in v.subviews) {
+        if (UIView *found = FindIOSViewRecursive(sub, iosViewCls)) return found;
     }
-    return pt;
+    return nil;
 }
 
-static CGPoint SwizzledPrevLocationInView(id self, SEL _cmd, UIView *view) {
-    CGPoint pt = ((CGPoint(*)(id, SEL, UIView *))g_origPrevLocationInView)(self, _cmd, view);
-    if (self == g_camTouch && Config::Get().custom.enabled) {
-        pt.x += g_prevAccX;
-        pt.y += g_prevAccY;
+static UIView* FindGameIOSView() {
+    UIView *v = g_iosView;
+    if (v && v.window) return v;
+    Class cls = NSClassFromString(@"FIOSView");
+    UIWindow *win = FindActiveKeyWindow();
+    if (!cls || !win) return nil;
+    v = FindIOSViewRecursive(win, cls);
+    if (v) g_iosView = v;
+    return v;
+}
+
+static void EndSyntheticTouch() {
+    if (!g_synthActive || !g_synthTouch) return;
+    UIView *iosView = FindGameIOSView();
+    g_synthTouch.phase = UITouchPhaseEnded;
+    g_synthTouch.timestamp = [[NSProcessInfo processInfo] systemUptime];
+    if (iosView) {
+        [iosView touchesEnded:[NSSet setWithObject:(UITouch *)g_synthTouch] withEvent:nil];
     }
-    return pt;
+    g_synthActive = false;
+    g_synthIdleFrames = 0;
 }
 
-static void SwizzledSendEvent(id self, SEL _cmd, UIEvent *event) {
-    if (event.type == UIEventTypeTouches) {
-        NSSet<UITouch *> *touches = [event allTouches];
-        UITouch *tracked = g_camTouch;
-        if (tracked && (![touches containsObject:tracked] ||
-            tracked.phase == UITouchPhaseEnded || tracked.phase == UITouchPhaseCancelled)) {
-            tracked = nil;
-            g_camTouch = nil;
-            g_camAccX = g_camAccY = g_prevAccX = g_prevAccY = 0.0f;
+static CGPoint PickClearAnchor(float screenW, float screenH) {
+    static const float kCandidates[4][2] = {
+        { 0.62f, 0.36f },
+        { 0.56f, 0.28f },
+        { 0.72f, 0.34f },
+        { 0.64f, 0.48f }
+    };
+    CGPoint best = CGPointMake(screenW * 0.62f, screenH * 0.36f);
+    float bestMinDist = -1.0f;
+    for (int i = 0; i < 4; ++i) {
+        float cx = screenW * kCandidates[i][0];
+        float cy = screenH * kCandidates[i][1];
+        float minDist = 1e9f;
+        for (const CGPoint& rt : g_activeRealTouches) {
+            float d = std::hypotf(cx - rt.x, cy - rt.y);
+            if (d < minDist) minDist = d;
         }
-        if (!tracked) {
-            for (UITouch *t in touches) {
-                if ((t.phase == UITouchPhaseBegan || t.phase == UITouchPhaseMoved || t.phase == UITouchPhaseStationary) &&
-                    IsTouchInAimZone(t)) {
-                    g_camTouch = t;
-                    g_camAccX = g_camAccY = g_prevAccX = g_prevAccY = 0.0f;
-                    break;
-                }
-            }
+        if (minDist > bestMinDist) {
+            bestMinDist = minDist;
+            best = CGPointMake(cx, cy);
         }
-        if (g_camTouch && Config::Get().custom.enabled && (g_touchAim.dx != 0.0f || g_touchAim.dy != 0.0f)) {
-            g_prevAccX = g_camAccX;
-            g_prevAccY = g_camAccY;
-            g_camAccX += g_touchAim.dx;
-            g_camAccY += g_touchAim.dy;
-            g_touchAim.dx = 0.0f;
-            g_touchAim.dy = 0.0f;
-        }
+        if (minDist >= 65.0f) break;
     }
-    ((void(*)(id, SEL, UIEvent *))g_origSendEvent)(self, _cmd, event);
+    float jx = (float)((int)(arc4random_uniform(17)) - 8);
+    float jy = (float)((int)(arc4random_uniform(17)) - 8);
+    return CGPointMake(best.x + jx, best.y + jy);
 }
 
-static void InstallTouchAimSwizzle() {
-    if (g_origSendEvent) return;
-    if (Method m = class_getInstanceMethod([UITouch class], @selector(locationInView:))) {
-        g_origLocationInView = method_setImplementation(m, (IMP)SwizzledLocationInView);
+static void StepSyntheticTouch(float dx, float dy, float screenW, float screenH) {
+    UIView *iosView = FindGameIOSView();
+    if (!iosView) return;
+    if (!g_synthTouch) g_synthTouch = [[CADisplayTouchProxy alloc] init];
+
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    float minX = screenW * 0.42f, maxX = screenW * 0.84f;
+    float minY = screenH * 0.16f, maxY = screenH * 0.68f;
+
+    auto startAnchor = [&]() {
+        g_synthAnchor = PickClearAnchor(screenW, screenH);
+        g_synthTouch.view = iosView;
+        g_synthTouch.location = g_synthAnchor;
+        g_synthTouch.prevLocation = g_synthAnchor;
+        g_synthTouch.force = 0.0f;
+        g_synthTouch.phase = UITouchPhaseBegan;
+        g_synthTouch.timestamp = now;
+        [iosView touchesBegan:[NSSet setWithObject:(UITouch *)g_synthTouch] withEvent:nil];
+        g_synthActive = true;
+    };
+
+    if (!g_synthActive) {
+        startAnchor();
+    } else {
+        CGPoint nextPt = CGPointMake(g_synthTouch.location.x + dx, g_synthTouch.location.y + dy);
+        float drift = std::hypotf(nextPt.x - g_synthAnchor.x, nextPt.y - g_synthAnchor.y);
+        if (drift > 110.0f || nextPt.x < minX || nextPt.x > maxX || nextPt.y < minY || nextPt.y > maxY) {
+            EndSyntheticTouch();
+            startAnchor();
+        }
     }
-    if (Method m = class_getInstanceMethod([UITouch class], @selector(previousLocationInView:))) {
-        g_origPrevLocationInView = method_setImplementation(m, (IMP)SwizzledPrevLocationInView);
-    }
-    if (Method m = class_getInstanceMethod([UIApplication class], @selector(sendEvent:))) {
-        g_origSendEvent = method_setImplementation(m, (IMP)SwizzledSendEvent);
-    }
+
+    g_synthTouch.prevLocation = g_synthTouch.location;
+    g_synthTouch.location = CGPointMake(g_synthTouch.location.x + dx, g_synthTouch.location.y + dy);
+    g_synthTouch.phase = UITouchPhaseMoved;
+    g_synthTouch.timestamp = now;
+    [iosView touchesMoved:[NSSet setWithObject:(UITouch *)g_synthTouch] withEvent:nil];
+    g_synthIdleFrames = 0;
 }
 
 static UIColor* ColBgWin()   { return [UIColor colorWithRed:15/255.f green:16/255.f blue:24/255.f alpha:0.95f]; }
@@ -112,7 +207,7 @@ static UIColor* ColBorder()  { return [UIColor colorWithRed:97/255.f green:124/2
 static UIColor* ColTextMain(){ return [UIColor colorWithWhite:0.92f alpha:1.0f]; }
 static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f]; }
 
-@interface OverlayMenuView : UIView
+@interface UISceneOverlayHostView : UIView
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) UITextField *hideRecContainer;
 @property (nonatomic, strong) UIView *espCanvas;
@@ -135,7 +230,7 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
 @property (nonatomic, assign) uint32_t frameTick;
 @end
 
-@implementation OverlayMenuView
+@implementation UISceneOverlayHostView
 
 - (CAShapeLayer *)makeShapeLayer:(CGColorRef)col width:(CGFloat)w {
     CAShapeLayer *l = [CAShapeLayer layer];
@@ -427,7 +522,7 @@ typedef void (^CycleBlock)(int idx);
     hrSw.onTintColor = ColAccent();
     hrSw.transform = CGAffineTransformMakeScale(0.62f, 0.62f);
     hrSw.center = CGPointMake(sideW - 24.0f, 19.0f);
-    __weak OverlayMenuView *weakSelf = self;
+    __weak UISceneOverlayHostView *weakSelf = self;
     SwitchBlock hrCb = ^(BOOL on) {
         Config::Get().hideRecording = on;
         weakSelf.hideRecContainer.secureTextEntry = on;
@@ -580,7 +675,7 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Shotgun Aim" sub:@"Shotgun trigger assist" on:a.shotgunAim cb:^(BOOL v){ Config::Get().aim.shotgunAim = v; }];
     y = [self addToggleRow:p y:y title:@"Draw Target Line" sub:@"Line to locked player" on:a.drawTargetLine cb:^(BOOL v){ Config::Get().aim.drawTargetLine = v; }];
     y = [self addToggleRow:p y:y title:@"Draw Aim FOV" sub:@"Draw aim radius" on:a.drawFov cb:^(BOOL v){ Config::Get().aim.drawFov = v; }];
-    y = [self addComboRow:p y:y title:@"Target Bone" opts:@[@"Head", @"Chest", @"Pelvis", @"Auto"] idx:a.targetBone cb:^(int i){ Config::Get().aim.targetBone = i; }];
+    y = [self addComboRow:p y:y title:@"Target Bone" opts:@[@"Head", @"Neck", @"Chest", @"Pelvis", @"Auto"] idx:a.targetBone cb:^(int i){ Config::Get().aim.targetBone = i; }];
     y = [self addComboRow:p y:y title:@"Trigger Mode" opts:@[@"Fire", @"ADS", @"Fire or ADS", @"Always"] idx:a.triggerMode cb:^(int i){ Config::Get().aim.triggerMode = i; }];
     y = [self addSliderRow:p y:y title:@"Aim Distance" min:20 max:300 val:a.aimDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().aim.aimDistance = v; }];
     y = [self addSliderRow:p y:y title:@"FOV" min:10 max:180 val:a.fov fmt:@"%.0f" cb:^(float v){ Config::Get().aim.fov = v; }];
@@ -743,7 +838,7 @@ typedef void (^CycleBlock)(int idx);
         tf.text = [NSString stringWithFormat:@"%d", Config::Get().skin.selected[i]];
         tf.placeholder = [NSString stringWithFormat:@"0 - %d", cat.count - 1];
     }];
-    __weak OverlayMenuView *weakSelf = self;
+    __weak UISceneOverlayHostView *weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:@"Apply Index" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
         int val = [ac.textFields.firstObject.text intValue];
         if (val < 0) val = 0;
@@ -764,14 +859,14 @@ typedef void (^CycleBlock)(int idx);
 - (void)populateCustomTab:(UIScrollView *)p {
     auto& c = Config::Get().custom;
     CGFloat y = 8.0f;
-    y = [self addToggleRow:p y:y title:@"Enable Touch Aimbot" sub:@"Zero-memory camera touch aim" on:c.enabled cb:^(BOOL v){ Config::Get().custom.enabled = v; }];
+    y = [self addToggleRow:p y:y title:@"Enable Touch Aimbot" sub:@"Pure synthetic touch (no ProcessEvent)" on:c.enabled cb:^(BOOL v){ Config::Get().custom.enabled = v; }];
     y = [self addToggleRow:p y:y title:@"Draw Aim FOV" sub:@"Show FOV circle" on:c.drawFov cb:^(BOOL v){ Config::Get().custom.drawFov = v; }];
     y = [self addToggleRow:p y:y title:@"Draw Target Line" sub:@"Line to active lock" on:c.drawTargetLine cb:^(BOOL v){ Config::Get().custom.drawTargetLine = v; }];
     y = [self addToggleRow:p y:y title:@"Ignore Bots" sub:@"Skip AI bots" on:c.ignoreBots cb:^(BOOL v){ Config::Get().custom.ignoreBots = v; }];
     y = [self addToggleRow:p y:y title:@"Ignore Knocked" sub:@"Skip knocked enemies" on:c.ignoreKnock cb:^(BOOL v){ Config::Get().custom.ignoreKnock = v; }];
     y = [self addToggleRow:p y:y title:@"Check Visible" sub:@"Require line of sight" on:c.checkVisible cb:^(BOOL v){ Config::Get().custom.checkVisible = v; }];
-    y = [self addComboRow:p y:y title:@"Target Bone" opts:@[@"Head", @"Neck", @"Chest", @"Auto"] idx:c.targetBone cb:^(int i){ Config::Get().custom.targetBone = i; }];
-    y = [self addComboRow:p y:y title:@"Trigger Mode" opts:@[@"Fire Only", @"Camera Touch", @"Fire or Touch", @"Always (Touch)"] idx:c.triggerMode cb:^(int i){ Config::Get().custom.triggerMode = i; }];
+    y = [self addComboRow:p y:y title:@"Target Bone" opts:@[@"Head", @"Neck", @"Chest", @"Pelvis", @"Auto"] idx:c.targetBone cb:^(int i){ Config::Get().custom.targetBone = i; }];
+    y = [self addComboRow:p y:y title:@"Trigger Mode" opts:@[@"Fire Only", @"ADS Only", @"Fire or ADS", @"Camera Touch", @"Always"] idx:c.triggerMode cb:^(int i){ Config::Get().custom.triggerMode = i; }];
     y = [self addComboRow:p y:y title:@"Touch Zone" opts:@[@"Right Half (Camera)", @"Full Screen"] idx:c.touchZone cb:^(int i){ Config::Get().custom.touchZone = i; }];
     y = [self addSliderRow:p y:y title:@"FOV Radius" min:20 max:250 val:c.fovRadius fmt:@"%.0fpx" cb:^(float v){ Config::Get().custom.fovRadius = v; }];
     y = [self addSliderRow:p y:y title:@"Max Distance" min:20 max:300 val:c.maxDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().custom.maxDistance = v; }];
@@ -782,6 +877,9 @@ typedef void (^CycleBlock)(int idx);
     y = [self addSliderRow:p y:y title:@"Recoil Pull-Down" min:0 max:8 val:c.recoilPull fmt:@"%.1fpx" cb:^(float v){ Config::Get().custom.recoilPull = v; }];
     y = [self addSliderRow:p y:y title:@"Prediction Scale" min:0 max:1.5f val:c.predScale fmt:@"%.2f" cb:^(float v){ Config::Get().custom.predScale = v; }];
     y = [self addSliderRow:p y:y title:@"Deadzone" min:0 max:10 val:c.deadzone fmt:@"%.1fpx" cb:^(float v){ Config::Get().custom.deadzone = v; }];
+    y = [self addToggleRow:p y:y title:@"Humanize Motion" sub:@"Ramp, organic curve & bone scatter" on:c.humanize cb:^(BOOL v){ Config::Get().custom.humanize = v; }];
+    y = [self addToggleRow:p y:y title:@"Auto-Calibrate Scope" sub:@"Adapt sensitivity per zoom" on:c.autoCalib cb:^(BOOL v){ Config::Get().custom.autoCalib = v; }];
+    y = [self addSliderRow:p y:y title:@"Switch Delay" min:0 max:400 val:c.switchDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().custom.switchDelayMs = v; }];
     p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
 }
 
@@ -821,27 +919,15 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     int pCnt = 0, bCnt = 0;
     bool hasWorld = UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov);
 
-    bool hasCamTouch = (g_camTouch != nil);
     Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, pov, players, W, H);
-    Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, hasCamTouch);
-    g_touchAim = cAim;
+    Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, g_hasRealCamTouch);
 
-    // Drive Touch Aimbot every frame: inject touch delta when actively dragging camera,
-    // and drive AddControllerYawInput/PitchInput when stationary, scoped, or firing via buttons.
-    if (cfg.custom.enabled && (cAim.dYaw != 0.0f || cAim.dPitch != 0.0f || cAim.dx != 0.0f || cAim.dy != 0.0f)) {
-        UITouch *ct = g_camTouch;
-        if (ct && ct.phase == UITouchPhaseMoved) {
-            // SwizzledSendEvent will apply g_touchAim.dx/dy cleanly inside the active UIEvent
-        } else if (Mem::IsValidPtr(localPawn)) {
-            static uintptr_t fnYaw = 0, fnPitch = 0;
-            if (!fnYaw) fnYaw = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerYawInput");
-            if (!fnPitch) fnPitch = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerPitchInput");
-            if (fnYaw && fnPitch) {
-                UE4Names::ProcessEvent(localPawn, fnYaw, &cAim.dYaw);
-                UE4Names::ProcessEvent(localPawn, fnPitch, &cAim.dPitch);
-            }
-            g_touchAim.dx = 0.0f;
-            g_touchAim.dy = 0.0f;
+    // Pure synthetic touch injection into FIOSView (zero ProcessEvent / memory controller writes)
+    if (cfg.custom.enabled && !_panelVisible && (std::fabsf(cAim.dx) > 0.01f || std::fabsf(cAim.dy) > 0.01f)) {
+        StepSyntheticTouch(cAim.dx, cAim.dy, W, H);
+    } else if (g_synthActive) {
+        if (!cfg.custom.enabled || _panelVisible || ++g_synthIdleFrames >= 3) {
+            EndSyntheticTouch();
         }
     }
 
@@ -911,7 +997,8 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
             }
             if (cfg.player.bone && p.bonesValid) {
                 DrawBoneLink(bonePath, boneOccPath, p, UE4::B_HEAD, UE4::B_NECK);
-                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_NECK, UE4::B_PELVIS);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_NECK, UE4::B_CHEST);
+                DrawBoneLink(bonePath, boneOccPath, p, UE4::B_CHEST, UE4::B_PELVIS);
                 DrawBoneLink(bonePath, boneOccPath, p, UE4::B_NECK, UE4::B_R_UPPERARM);
                 DrawBoneLink(bonePath, boneOccPath, p, UE4::B_R_UPPERARM, UE4::B_R_FOREARM);
                 DrawBoneLink(bonePath, boneOccPath, p, UE4::B_R_FOREARM, UE4::B_R_HAND);
@@ -1030,7 +1117,9 @@ static void AttachOverlayWhenReady() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIWindow *win = FindActiveKeyWindow();
         if (!win) { AttachOverlayWhenReady(); return; }
-        OverlayMenuView *ov = [[OverlayMenuView alloc] initWithFrame:win.bounds];
+        CADisplayTouchObserver *obs = [[CADisplayTouchObserver alloc] init];
+        [win addGestureRecognizer:obs];
+        UISceneOverlayHostView *ov = [[UISceneOverlayHostView alloc] initWithFrame:win.bounds];
         ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [win addSubview:ov];
     });
@@ -1038,9 +1127,8 @@ static void AttachOverlayWhenReady() {
 
 __attribute__((constructor))
 static void InitCheatDylib() {
-    // Immediately apply anogs hooks, C/sysctl/uname/dyld hooks, ObjC spoofers,
-    // and touch swizzles at dyld load before Krafton logo / SDK init completes.
+    // Apply anogs hooks, C/sysctl/uname/dyld hooks, and ObjC spoofers at dyld load.
+    // No UIApplication/UITouch method swizzles are installed.
     Antiban::InitOnLoad();
-    InstallTouchAimSwizzle();
     AttachOverlayWhenReady();
 }

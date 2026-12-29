@@ -43,6 +43,15 @@ static uint32_t MapVehicleIdToSkinId(int32_t curVehId) {
     return 0;
 }
 
+template <typename T>
+static inline void WriteIfChanged(uintptr_t addr, const T& val) {
+    T cur{};
+    if (Mem::SafeRead(addr, &cur, sizeof(T)) && std::memcmp(&cur, &val, sizeof(T)) == 0) {
+        return;
+    }
+    Mem::Write<T>(addr, val);
+}
+
 void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localPawn) {
     if (!Mem::IsValidPtr(localPawn)) return;
     const auto& mem = Config::Get().mem;
@@ -50,23 +59,23 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     if (mem.ipadView) {
         uintptr_t cam = Mem::Read<uintptr_t>(localPawn + Offsets::Char_ThirdPersonCam);
         if (Mem::IsValidPtr(cam)) {
-            Mem::Write<float>(cam + Offsets::CameraComp_FOV, mem.cameraValue);
+            WriteIfChanged<float>(cam + Offsets::CameraComp_FOV, mem.cameraValue);
         }
     }
 
     if (mem.fastChute) {
         uintptr_t moveComp = Mem::Read<uintptr_t>(localPawn + Offsets::Char_MoveSpeedComp);
         if (Mem::IsValidPtr(moveComp)) {
-            Mem::Write<float>(moveComp + 0x230, 8300.0f);
+            WriteIfChanged<float>(moveComp + 0x230, 8300.0f);
             float h = 25000.0f;
-            Mem::Write<float>(moveComp + 0x258, h);
-            Mem::Write<float>(moveComp + 0x25C, h);
-            Mem::Write<float>(moveComp + 0x264, h);
-            Mem::Write<float>(moveComp + 0x270, h);
+            WriteIfChanged<float>(moveComp + 0x258, h);
+            WriteIfChanged<float>(moveComp + 0x25C, h);
+            WriteIfChanged<float>(moveComp + 0x264, h);
+            WriteIfChanged<float>(moveComp + 0x270, h);
             float f = 5000.0f;
-            for (uintptr_t o = 0x2A4; o <= 0x2B8; o += 4) Mem::Write<float>(moveComp + o, f);
-            Mem::Write<float>(moveComp + 0x398, 40000.0f);
-            Mem::Write<float>(moveComp + 0x3A4, 40000.0f);
+            for (uintptr_t o = 0x2A4; o <= 0x2B8; o += 4) WriteIfChanged<float>(moveComp + o, f);
+            WriteIfChanged<float>(moveComp + 0x398, 40000.0f);
+            WriteIfChanged<float>(moveComp + 0x3A4, 40000.0f);
         }
     }
 
@@ -82,7 +91,7 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
 
     if (mem.hitX) {
         struct { float a; float b; } dev = { 100.0f, 1.0f };
-        Mem::Write(shootEnt + Offsets::ShootEntity_Crosshair, dev);
+        WriteIfChanged(shootEnt + Offsets::ShootEntity_Crosshair, dev);
     }
 
     if (mem.smallCrosshair) {
@@ -90,30 +99,30 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
         static const uint8_t zeros[32] = {};
         for (uintptr_t off = 0xB90; off <= 0xBE0; off += 0x10) {
             uint8_t probe[16]{};
-            if (Mem::SafeRead(shootEnt + off, probe, 16)) {
+            if (Mem::SafeRead(shootEnt + off, probe, 16) && std::memcmp(probe, zeros, 16) != 0) {
                 std::memcpy(reinterpret_cast<void*>(shootEnt + off), zeros, 16);
             }
         }
-        Mem::Write<uint64_t>(shootEnt + 0xBF0, 0);
+        WriteIfChanged<uint64_t>(shootEnt + 0xBF0, 0);
         uint8_t probe32[32]{};
-        if (Mem::SafeRead(shootEnt + 0xC24, probe32, 32)) {
+        if (Mem::SafeRead(shootEnt + 0xC24, probe32, 32) && std::memcmp(probe32, zeros, 32) != 0) {
             std::memcpy(reinterpret_cast<void*>(shootEnt + 0xC24), zeros, 32);
         }
-        if (Mem::SafeRead(shootEnt + 0xC44, probe32, 32)) {
+        if (Mem::SafeRead(shootEnt + 0xC44, probe32, 32) && std::memcmp(probe32, zeros, 32) != 0) {
             std::memcpy(reinterpret_cast<void*>(shootEnt + 0xC44), zeros, 32);
         }
-        if (Mem::SafeRead(shootEnt + 0xC60, probe32, 16)) {
+        if (Mem::SafeRead(shootEnt + 0xC60, probe32, 16) && std::memcmp(probe32, zeros, 16) != 0) {
             std::memcpy(reinterpret_cast<void*>(shootEnt + 0xC60), zeros, 16);
         }
-        Mem::Write<uint64_t>(shootEnt + 0xC74, 0);
-        Mem::Write<uint32_t>(shootEnt + 0xC7C, 0);
+        WriteIfChanged<uint64_t>(shootEnt + 0xC74, 0);
+        WriteIfChanged<uint32_t>(shootEnt + 0xC7C, 0);
     }
 
     if (mem.noWeaponShake && Mem::IsValidPtr(attr)) {
-        Mem::Write<float>(attr + 0x2E8, 0.0f);
-        Mem::Write<float>(attr + 0x2EC, 0.0f);
-        Mem::Write<float>(attr + 0x2F0, 0.0f);
-        Mem::Write<double>(shootEnt + 0xD20, 0.0);
+        WriteIfChanged<float>(attr + 0x2E8, 0.0f);
+        WriteIfChanged<float>(attr + 0x2EC, 0.0f);
+        WriteIfChanged<float>(attr + 0x2F0, 0.0f);
+        WriteIfChanged<double>(shootEnt + 0xD20, 0.0);
     }
 }
 
@@ -417,7 +426,7 @@ static FVector PickSmartBone3D(const UE4::PlayerSnapshot& p, int boneMode, bool 
                                float cx, float cy, FVector2D& outPt)
 {
     static const int kFallbackOrder[] = {
-        UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS,
+        UE4::B_HEAD, UE4::B_NECK, UE4::B_CHEST, UE4::B_PELVIS,
         UE4::B_R_UPPERARM, UE4::B_L_UPPERARM,
         UE4::B_R_FOREARM, UE4::B_L_FOREARM,
         UE4::B_R_HAND, UE4::B_L_HAND,
@@ -426,9 +435,10 @@ static FVector PickSmartBone3D(const UE4::PlayerSnapshot& p, int boneMode, bool 
     };
     int bIdx = UE4::B_HEAD;
     if (boneMode == 1) bIdx = UE4::B_NECK;
-    else if (boneMode == 2) bIdx = UE4::B_PELVIS;
-    else if (boneMode == 3) {
-        int idxs[5] = { UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS, UE4::B_R_UPPERARM, UE4::B_L_UPPERARM };
+    else if (boneMode == 2) bIdx = UE4::B_CHEST;
+    else if (boneMode == 3) bIdx = UE4::B_PELVIS;
+    else if (boneMode == 4) {
+        int idxs[6] = { UE4::B_HEAD, UE4::B_NECK, UE4::B_CHEST, UE4::B_PELVIS, UE4::B_R_UPPERARM, UE4::B_L_UPPERARM };
         float bestD = 1e9f;
         int bestVis = -1;
         for (int idx : idxs) {
@@ -574,12 +584,53 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     }
     out.firing = isFiring;
 
-    bool trigOk = (ca.triggerMode == 3 && (hasCameraTouch || isFiring || isADS)) ||
+    // Trigger modes: 0=Fire Only, 1=ADS Only, 2=Fire or ADS, 3=Camera Touch, 4=Always
+    bool trigOk = (ca.triggerMode == 4) ||
                   (ca.triggerMode == 0 && isFiring) ||
-                  (ca.triggerMode == 1 && (hasCameraTouch || isADS)) ||
-                  (ca.triggerMode == 2 && (isFiring || hasCameraTouch || isADS));
+                  (ca.triggerMode == 1 && isADS) ||
+                  (ca.triggerMode == 2 && (isFiring || isADS)) ||
+                  (ca.triggerMode == 3 && hasCameraTouch);
 
     static uintptr_t s_lockedActor = 0;
+    static int s_lockFrames = 0;
+    static NSTimeInterval s_cooldownUntil = 0.0;
+    static float s_scatterX = 0.0f, s_scatterY = 0.0f, s_scatterZ = 0.0f;
+    static float s_phase = 0.0f;
+
+    // Closed-loop per-scope sensitivity gain calibration (5 FOV buckets: hipfire, reddot, 2-3x, 4x, 6-8x)
+    static float s_scopeGain[5] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+    static float s_prevYaw = 0.0f;
+    static float s_prevInjDx = 0.0f;
+    static int   s_prevBucket = -1;
+    static bool  s_hadPrevInj = false;
+
+    auto fovBucket = [](float fov) -> int {
+        if (fov >= 68.0f) return 0; // hipfire
+        if (fov >= 45.0f) return 1; // red dot / holo
+        if (fov >= 26.0f) return 2; // 2x / 3x
+        if (fov >= 14.0f) return 3; // 4x
+        return 4;                   // 6x / 8x
+    };
+
+    int curBucket = fovBucket(pov.FOV);
+    float clampedFov = (pov.FOV > 6.0f) ? pov.FOV : 6.0f;
+    float basePxPerDeg = 4.8f * (80.0f / clampedFov);
+
+    if (ca.autoCalib && s_hadPrevInj && s_prevBucket == curBucket && std::fabsf(s_prevInjDx) > 1.2f) {
+        float actualYawDelta = WrapAngle180(pov.Rotation.Yaw - s_prevYaw);
+        if (std::fabsf(actualYawDelta) > 0.05f && (actualYawDelta * s_prevInjDx) > 0.0f) {
+            float measuredPxPerDeg = std::fabsf(s_prevInjDx / actualYawDelta);
+            float targetGain = measuredPxPerDeg / basePxPerDeg;
+            if (targetGain > 0.35f && targetGain < 2.6f) {
+                s_scopeGain[curBucket] = s_scopeGain[curBucket] * 0.90f + targetGain * 0.10f;
+            }
+        }
+    }
+    s_hadPrevInj = false;
+    s_prevYaw = pov.Rotation.Yaw;
+    s_prevBucket = curBucket;
+
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
     const UE4::PlayerSnapshot* target = nullptr;
     FVector2D targetPt{};
     FVector targetBone3D{};
@@ -599,10 +650,16 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             }
             break;
         }
-        if (!target) s_lockedActor = 0;
+        if (!target) {
+            s_lockedActor = 0;
+            s_lockFrames = 0;
+            if (ca.humanize && ca.switchDelayMs > 1.0f) {
+                s_cooldownUntil = now + (ca.switchDelayMs / 1000.0);
+            }
+        }
     }
 
-    if (!target) {
+    if (!target && now >= s_cooldownUntil) {
         float bestD = ca.fovRadius;
         for (const auto& p : players) {
             if (!p.onScreen || p.isTeammate) continue;
@@ -615,7 +672,14 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
             if (d < bestD) { bestD = d; target = &p; targetPt = pt; targetBone3D = b3; }
         }
-        if (target) s_lockedActor = target->actor;
+        if (target) {
+            s_lockedActor = target->actor;
+            s_lockFrames = 0;
+            // Subtle per-target bone scatter (±3.5 cm) to avoid pixel-identical lock signatures
+            s_scatterX = ((float)(arc4random_uniform(701)) / 100.0f) - 3.5f;
+            s_scatterY = ((float)(arc4random_uniform(701)) / 100.0f) - 3.5f;
+            s_scatterZ = ((float)(arc4random_uniform(501)) / 100.0f) - 2.5f;
+        }
     }
 
     if (!target) return out;
@@ -624,16 +688,22 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     float distCm = target->distanceMeters * 100.0f;
     float leadTime = (distCm / spdCm) * ca.predScale;
     FVector predWorld{
-        targetBone3D.X + target->velocity.X * leadTime,
-        targetBone3D.Y + target->velocity.Y * leadTime,
-        targetBone3D.Z + target->velocity.Z * leadTime
+        targetBone3D.X + target->velocity.X * leadTime + (ca.humanize ? s_scatterX : 0.0f),
+        targetBone3D.Y + target->velocity.Y * leadTime + (ca.humanize ? s_scatterY : 0.0f),
+        targetBone3D.Z + target->velocity.Z * leadTime + (ca.humanize ? s_scatterZ : 0.0f)
     };
     FVector2D predScreen = targetPt;
     WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
     out.hasTarget = true;
     out.targetScreen = predScreen;
 
-    if (!trigOk) return out;
+    if (!trigOk) {
+        s_lockFrames = 0;
+        return out;
+    }
+
+    s_lockFrames++;
+    s_phase += 0.23f;
 
     constexpr float RAD2DEG = 180.0f / 3.14159265358979323846f;
     float dx = predWorld.X - pov.Location.X;
@@ -646,21 +716,33 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     float dPitch = WrapAngle180(targetPitch - pov.Rotation.Pitch);
 
     float smooth = (ca.smooth < 1.2f) ? 1.2f : ca.smooth;
-    out.dYaw = (dYaw / smooth) * ca.xSpeed;
-    out.dPitch = (dPitch / smooth) * ca.ySpeed;
-    if (isFiring && ca.recoilPull > 0.0f) {
-        out.dPitch -= ca.recoilPull * (isADS ? 0.06f : 0.10f);
-    }
+    float pxPerDeg = basePxPerDeg * (ca.autoCalib ? s_scopeGain[curBucket] : 1.0f);
 
-    // FOV-independent touch pixel delta derived from exact 3D angle error
-    float fovScale = (pov.FOV > 5.0f) ? (80.0f / pov.FOV) : 1.0f;
     float errX = predScreen.X - cx;
     float errY = predScreen.Y - cy;
     float errMag = std::hypotf(errX, errY);
     if (errMag > ca.deadzone) {
-        float sx = (dYaw * 6.5f / smooth) * ca.xSpeed * (1.0f / fovScale);
-        float sy = (-dPitch * 6.5f / smooth) * ca.ySpeed * (1.0f / fovScale);
-        if (isFiring && ca.recoilPull > 0.0f) sy += ca.recoilPull * 0.5f;
+        // Ease-out near target + initial acquisition ramp on new lock
+        float ramp = (errMag < 18.0f) ? (0.55f + 0.45f * (errMag / 18.0f)) : 1.0f;
+        if (ca.humanize && s_lockFrames <= 5) {
+            ramp *= (0.35f + 0.13f * static_cast<float>(s_lockFrames));
+        }
+        float speedJitter = ca.humanize ? (0.93f + (static_cast<float>(arc4random_uniform(141)) / 1000.0f)) : 1.0f;
+        float sx = (dYaw * pxPerDeg / smooth) * ca.xSpeed * ramp * speedJitter;
+        float sy = (-dPitch * pxPerDeg / smooth) * ca.ySpeed * ramp * speedJitter;
+
+        // Subtle perpendicular arc drift so motion doesn't trace a mathematically straight line
+        if (ca.humanize) {
+            float m = std::hypotf(sx, sy);
+            if (m > 0.8f) {
+                float curve = std::sinf(s_phase) * 0.22f;
+                sx += (-sy / m) * curve;
+                sy += ( sx / m) * curve;
+            }
+        }
+        if (isFiring && ca.recoilPull > 0.0f) {
+            sy += ca.recoilPull * (isADS ? 0.55f : 0.40f);
+        }
         float mag = std::hypotf(sx, sy);
         if (mag > ca.maxStepPx && mag > 0.001f) {
             float k = ca.maxStepPx / mag;
@@ -668,8 +750,10 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         }
         out.dx = sx;
         out.dy = sy;
+        s_prevInjDx = sx;
+        s_hadPrevInj = true;
     } else if (isFiring && ca.recoilPull > 0.0f) {
-        out.dy = ca.recoilPull * 0.5f;
+        out.dy = ca.recoilPull * (isADS ? 0.55f : 0.40f);
     }
     return out;
 }
