@@ -11,7 +11,9 @@
 #include "../core/ue4_world.h"
 #include "../core/ue4_names.h"
 #include "../features/features.h"
+#include "../features/blink.h"
 #include "../features/skin_tables.h"
+#include "../../offsets.h"
 #include "../antiban/antiban.h"
 
 // Pure synthetic touch proxy injected directly into UE4's FIOSView
@@ -219,9 +221,12 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
 @property (nonatomic, strong) CAShapeLayer *espHealthLayer;
 @property (nonatomic, strong) CAShapeLayer *espAlertLayer;
 @property (nonatomic, strong) CAShapeLayer *aimFovLayer;
+@property (nonatomic, strong) CAShapeLayer *blinkLayer;
 @property (nonatomic, strong) UIView *menuPanel;
 @property (nonatomic, strong) UIButton *bubbleBtn;
+@property (nonatomic, strong) UIButton *blinkBtn;
 @property (nonatomic, strong) UILabel *enemyCountLabel;
+@property (nonatomic, assign) BOOL blinkVisualOn;
 @property (nonatomic, strong) NSMutableArray<UIScrollView *> *tabPages;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *textPool;
@@ -271,6 +276,7 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
         _espAlertLayer  = [self makeShapeLayer:[UIColor colorWithRed:1.0f green:0.25f blue:0.22f alpha:0.95f].CGColor width:1.5f];
         _espAlertLayer.fillColor = [UIColor colorWithRed:1.0f green:0.20f blue:0.20f alpha:0.80f].CGColor;
         _aimFovLayer    = [self makeShapeLayer:[UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:0.85f].CGColor width:1.1f];
+        _blinkLayer     = [self makeShapeLayer:[UIColor colorWithRed:0.15f green:0.95f blue:1.00f alpha:0.92f].CGColor width:2.0f];
 
         _textPool = [NSMutableArray array];
         for (int i = 0; i < 128; ++i) {
@@ -313,6 +319,25 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
         [_bubbleBtn addGestureRecognizer:pan];
         [self addSubview:_bubbleBtn];
 
+        _blinkBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        _blinkBtn.frame = CGRectMake(24.0f, 126.0f, 48.0f, 48.0f);
+        _blinkBtn.layer.cornerRadius = 24.0f;
+        _blinkBtn.layer.borderWidth = 2.0f;
+        _blinkBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0f];
+        _blinkBtn.titleLabel.numberOfLines = 2;
+        _blinkBtn.titleLabel.textAlignment = NSTextAlignmentCenter;
+        _blinkBtn.hidden = !Config::Get().blink.showBubble;
+        [_blinkBtn addTarget:self action:@selector(toggleBlink) forControlEvents:UIControlEventTouchUpInside];
+        UIPanGestureRecognizer *blinkPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragBubble:)];
+        blinkPan.cancelsTouchesInView = YES;
+        [_blinkBtn addGestureRecognizer:blinkPan];
+        UILongPressGestureRecognizer *blinkCancel = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onCancelBlink:)];
+        blinkCancel.minimumPressDuration = 0.65;
+        [_blinkBtn addGestureRecognizer:blinkCancel];
+        [self addSubview:_blinkBtn];
+        _blinkVisualOn = YES; // force initial OFF styling pass
+        [self applyBlinkBubbleStyle:NO elapsed:0.0f];
+
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
         _displayLink.preferredFramesPerSecond = 60;
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -334,12 +359,58 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
     _menuPanel.hidden = !_panelVisible;
 }
 
+- (void)applyBlinkBubbleStyle:(BOOL)active elapsed:(float)elapsed {
+    if (active) {
+        if (!_blinkVisualOn) {
+            _blinkBtn.backgroundColor = [UIColor colorWithRed:0.06f green:0.78f blue:0.46f alpha:0.94f];
+            _blinkBtn.layer.borderColor = [UIColor colorWithRed:0.45f green:1.0f blue:0.72f alpha:1.0f].CGColor;
+            [_blinkBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            _blinkVisualOn = YES;
+        }
+        NSString *txt = [NSString stringWithFormat:@"ON\n%.1fs", elapsed];
+        if (![[_blinkBtn titleForState:UIControlStateNormal] isEqualToString:txt]) {
+            [_blinkBtn setTitle:txt forState:UIControlStateNormal];
+        }
+    } else if (_blinkVisualOn) {
+        _blinkBtn.backgroundColor = [UIColor colorWithRed:18/255.f green:20/255.f blue:30/255.f alpha:0.92f];
+        _blinkBtn.layer.borderColor = [UIColor colorWithRed:1.0f green:0.32f blue:0.32f alpha:0.88f].CGColor;
+        [_blinkBtn setTitleColor:[UIColor colorWithRed:1.0f green:0.65f blue:0.65f alpha:1.0f] forState:UIControlStateNormal];
+        [_blinkBtn setTitle:@"BLINK" forState:UIControlStateNormal];
+        _blinkVisualOn = NO;
+    }
+}
+
+- (void)toggleBlink {
+    uintptr_t world = UE4::GetGWorld();
+    uintptr_t localPawn = world ? UE4::GetLocalPawn(world) : 0;
+    FVector curPos{};
+    if (localPawn) {
+        float p3[3] = {0, 0, 0};
+        if (UE4Names::GetActorWorldPos(localPawn, p3)) {
+            curPos = { p3[0], p3[1], p3[2] };
+        }
+    }
+    bool nextActive = !Blink::IsActive();
+    Blink::SetActive(nextActive, curPos);
+    [self applyBlinkBubbleStyle:Blink::IsActive() elapsed:Blink::GetElapsedSeconds()];
+}
+
+- (void)onCancelBlink:(UILongPressGestureRecognizer *)lp {
+    if (lp.state == UIGestureRecognizerStateBegan && Blink::IsActive()) {
+        Blink::Cancel();
+        [self applyBlinkBubbleStyle:NO elapsed:0.0f];
+    }
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (_panelVisible && CGRectContainsPoint(_menuPanel.frame, point)) {
         return [super hitTest:point withEvent:event];
     }
     if (CGRectContainsPoint(_bubbleBtn.frame, point)) {
         return _bubbleBtn;
+    }
+    if (!_blinkBtn.hidden && CGRectContainsPoint(_blinkBtn.frame, point)) {
+        return _blinkBtn;
     }
     return nil;
 }
@@ -881,6 +952,18 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Auto-Calibrate Scope" sub:@"Adapt sensitivity per zoom" on:c.autoCalib cb:^(BOOL v){ Config::Get().custom.autoCalib = v; }];
     y = [self addToggleRow:p y:y title:@"Long-Range Auto-Adjust" sub:@"Auto chest/neck bias, bullet drop & lead >45m" on:c.longRangeAssist cb:^(BOOL v){ Config::Get().custom.longRangeAssist = v; }];
     y = [self addSliderRow:p y:y title:@"Switch Delay" min:0 max:400 val:c.switchDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().custom.switchDelayMs = v; }];
+    auto& bl = Config::Get().blink;
+    __weak UISceneOverlayHostView *weakSelf = self;
+    y = [self addToggleRow:p y:y title:@"Blink Floating Bubble" sub:@"Show draggable Blink toggle (tap ON/OFF, hold=cancel)" on:bl.showBubble cb:^(BOOL v){
+        Config::Get().blink.showBubble = v;
+        weakSelf.blinkBtn.hidden = !v;
+        if (!v && Blink::IsActive()) {
+            Blink::SetActive(false, FVector{});
+            [weakSelf applyBlinkBubbleStyle:NO elapsed:0.0f];
+        }
+    }];
+    y = [self addToggleRow:p y:y title:@"Blink Origin & Trail" sub:@"Show frozen server position & path while blinking" on:bl.drawOriginMarker cb:^(BOOL v){ Config::Get().blink.drawOriginMarker = v; }];
+    y = [self addSliderRow:p y:y title:@"Blink Auto-Flush" min:2.0f max:15.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = v; }];
     p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
 }
 
@@ -906,6 +989,24 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     uintptr_t world = UE4::GetGWorld();
     uintptr_t pc = world ? UE4::GetLocalPlayerController(world) : 0;
     uintptr_t localPawn = world ? UE4::GetLocalPawn(world) : 0;
+
+    if (Blink::IsActive()) {
+        FVector myPos{};
+        bool isDead = false;
+        if (localPawn) {
+            float p3[3] = {0, 0, 0};
+            if (UE4Names::GetActorWorldPos(localPawn, p3)) {
+                myPos = { p3[0], p3[1], p3[2] };
+            }
+            uint8_t deadFlag = Mem::Read<uint8_t>(localPawn + Offsets::Char_bDead);
+            float hp = Mem::Read<float>(localPawn + Offsets::Char_Health);
+            isDead = ((deadFlag & 1u) != 0) || (hp <= 0.0f);
+        }
+        Blink::Tick(world, localPawn, myPos, isDead);
+    }
+    if (!_blinkBtn.hidden) {
+        [self applyBlinkBubbleStyle:Blink::IsActive() elapsed:Blink::GetElapsedSeconds()];
+    }
 
     if (localPawn) {
         Antiban::ZeroUE4AntiCheat(localPawn);
@@ -941,6 +1042,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGMutablePathRef healthPath = CGPathCreateMutable();
     CGMutablePathRef alertPath  = CGPathCreateMutable();
     CGMutablePathRef aimPath    = CGPathCreateMutable();
+    CGMutablePathRef blinkPath  = CGPathCreateMutable();
 
     int lblIdx = 0;
     auto pushLabel = [&](float x, float y, float lw, float lh, NSString *text, UIColor *col) {
@@ -1083,6 +1185,33 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
     }
 
+    if (hasWorld && Blink::IsActive() && cfg.blink.drawOriginMarker) {
+        FVector anchor = Blink::GetAnchorPos();
+        FVector2D anchorScr{};
+        if (UE4::WorldToScreen(anchor, pov, W, H, anchorScr)) {
+            CGPathAddEllipseInRect(blinkPath, nullptr, CGRectMake(anchorScr.X - 10.0f, anchorScr.Y - 10.0f, 20.0f, 20.0f));
+            AddLineSeg(blinkPath, anchorScr.X - 6.0f, anchorScr.Y, anchorScr.X + 6.0f, anchorScr.Y);
+            AddLineSeg(blinkPath, anchorScr.X, anchorScr.Y - 6.0f, anchorScr.X, anchorScr.Y + 6.0f);
+            pushLabel(anchorScr.X, anchorScr.Y - 24.0f, 125.0f, 13.0f,
+                      [NSString stringWithFormat:@"BLINK (%.1fs | %d pkts)", Blink::GetElapsedSeconds(), Blink::GetQueuedPacketCount()],
+                      [UIColor colorWithRed:0.25f green:0.95f blue:1.0f alpha:1.0f]);
+        }
+        const auto& trail = Blink::GetTrail();
+        if (trail.size() >= 2) {
+            FVector2D prevScr{};
+            bool prevOk = UE4::WorldToScreen(trail[0], pov, W, H, prevScr);
+            for (size_t ti = 1; ti < trail.size(); ++ti) {
+                FVector2D curScr{};
+                bool curOk = UE4::WorldToScreen(trail[ti], pov, W, H, curScr);
+                if (prevOk && curOk) {
+                    AddLineSeg(blinkPath, prevScr.X, prevScr.Y, curScr.X, curScr.Y);
+                }
+                prevScr = curScr;
+                prevOk = curOk;
+            }
+        }
+    }
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (int i = lblIdx; i < _prevLblCount && i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
@@ -1095,6 +1224,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _espHealthLayer.path = healthPath;
     _espAlertLayer.path  = alertPath;
     _aimFovLayer.path    = aimPath;
+    _blinkLayer.path     = blinkPath;
 
     _enemyCountLabel.hidden = !(cfg.player.enabled && cfg.player.enemyCount);
     if (!_enemyCountLabel.hidden) {
@@ -1118,6 +1248,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGPathRelease(healthPath);
     CGPathRelease(alertPath);
     CGPathRelease(aimPath);
+    CGPathRelease(blinkPath);
 }
 
 @end

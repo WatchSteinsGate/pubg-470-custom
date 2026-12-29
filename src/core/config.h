@@ -139,6 +139,12 @@ struct CustomTouchAimConfig {
     float switchDelayMs = 180.0f; // 0..400 ms cooldown after target loss
 };
 
+struct BlinkConfig {
+    bool showBubble = false;       // shows floating Blink bubble on screen (OFF by default)
+    bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
+    float maxDurationSec = 7.0f;   // auto-flush safety timer (seconds) so server does not disconnect
+};
+
 struct CheatConfig {
     bool menuOpen = false;
     bool hideRecording = false;
@@ -149,6 +155,7 @@ struct CheatConfig {
     ZoloMemoryConfig mem;
     SkinModConfig skin;
     CustomTouchAimConfig custom;
+    BlinkConfig blink;
 };
 
 inline CheatConfig& Get() {
