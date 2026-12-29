@@ -537,12 +537,12 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     // then starts a fresh micro-blink from our new synced position — zero rubberbanding!
     if (cfg.mode == 0) {
         float pulseSec = cfg.pulseIntervalMs * 0.001f;
-        if (pulseSec < 0.25f) pulseSec = 0.25f;
-        if (pulseSec > 2.2f)  pulseSec = 2.2f;
+        if (pulseSec < 0.20f) pulseSec = 0.20f;
+        if (pulseSec > 0.95f) pulseSec = 0.95f;
         bool hitDistCap = (cfg.maxDistanceM > 2.0f && movedM >= cfg.maxDistanceM);
         if (elapsed >= pulseSec || hitDistCap) {
             int gapMs = static_cast<int>(cfg.pulseGapMs);
-            if (gapMs < 60)  gapMs = 60;
+            if (gapMs < 80)  gapMs = 80;
             if (gapMs > 500) gapMs = 500;
             {
                 std::lock_guard<std::mutex> lk(g_stateMtx);
@@ -557,7 +557,10 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     }
 
     // Mode 1 (Classic Hold) & Mode 2 (Stutter Drain): auto-flush on maxDurationSec or maxDistanceM
-    if (cfg.maxDurationSec > 0.3f && elapsed >= cfg.maxDurationSec) {
+    // Hard safety ceiling at 1.15s to prevent UE4 MovementTimeDiscrepancy / ServerCheckClientError temp-ban strike
+    float safeMaxDur = cfg.maxDurationSec;
+    if (safeMaxDur > 1.15f) safeMaxDur = 1.15f;
+    if (safeMaxDur > 0.25f && elapsed >= safeMaxDur) {
         SetActive(false, currentWorldPos);
         return;
     }

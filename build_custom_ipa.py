@@ -49,35 +49,6 @@ def patch_shadowtracker_dylib_loads(data: bytes) -> bytes:
     print(f"[ShadowTrackerExtra] replaced PxExtObjc -> @rpath/CoreAudioKitSupport.dylib, weakened {weakened} Zolo dylibs")
     return bytes(buf)
 
-def patch_anogs_scanners_static(data: bytes) -> bytes:
-    """
-    Statically patch remaining anogs report-time scanners in __TEXT BEFORE IPA signing
-    (zero runtime vm_write -> zero CODESIGNING SIGKILL on jailed iOS).
-    Patches verified prologue RVAs with ARM64 `mov x0, #0; ret` (0xD2800000, 0xD65F03C0):
-      - 0x1ACC0: black_module_macho (Mach-O module integrity check)
-      - 0x1A5B0: bmc (binary module check)
-      - 0x6D2E4: crack_scaner_objvm (true prologue after previous function)
-      - 0x826E4: ts2_mod (true prologue)
-      - 0x82890: ts2_iih (import/GOT inline-hook scanner true prologue)
-      - 0x880A4: DoRiskFileTCJTask (true prologue)
-      - 0x93AE0: scan_engine_objvm
-      - 0x83A70: enable_ios_aac (UIApplication sendEvent: touch monitor)
-      - 0xC1C30: jailbroken_check
-      - 0x3D20C: sysctl_P_TRACED
-      - 0x105C1C: shell_report
-      - 0x180F54: dyld_enum_180f54 (dyld image enumeration)
-    """
-    buf = bytearray(data)
-    ret_zero = struct.pack("<II", 0xD2800000, 0xD65F03C0)
-    rvas = (
-        0x1ACC0, 0x1A5B0, 0x6D2E4, 0x826E4, 0x82890, 0x880A4,
-        0x93AE0, 0x83A70, 0xC1C30, 0x3D20C, 0x105C1C, 0x180F54,
-    )
-    for rva in rvas:
-        buf[rva:rva + 8] = ret_zero
-    print(f"[anogs] statically patched {len(rvas)} report-time scanner prologues pre-sign")
-    return bytes(buf)
-
 def build_custom_ipa():
     assert os.path.exists(DYLIB_PATH), f"Missing {DYLIB_PATH}"
     if os.path.exists(OUT_IPA):
@@ -94,8 +65,8 @@ def build_custom_ipa():
             if item.filename == ST_ENTRY:
                 data = patch_shadowtracker_dylib_loads(data)
             elif item.filename == ANOGS_ENTRY:
-                data = patch_anogs_scanners_static(data)
-                print(f"[anogs] kept Zolo __HOOK_DATA + applied static pre-sign scanner patches ({len(data)} bytes)")
+                # Keep Zolo's pre-signed anogs binary 100% intact (all 112 __HOOK_DATA slots + original __TEXT CRC)
+                print(f"[anogs] kept Zolo pre-signed binary intact ({len(data)} bytes)")
             zout.writestr(item, data, compress_type=item.compress_type)
 
         # Add CustomCheat.dylib

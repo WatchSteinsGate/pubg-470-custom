@@ -56,10 +56,6 @@ static int (*g_orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullpt
 static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
 static int (*g_orig_uname)(struct utsname*) = nullptr;
 static int (*g_orig_access)(const char*, int) = nullptr;
-static int (*g_orig_stat)(const char*, struct stat*) = nullptr;
-static int (*g_orig_lstat)(const char*, struct stat*) = nullptr;
-static int (*g_orig_open)(const char*, int, ...) = nullptr;
-static FILE* (*g_orig_fopen)(const char*, const char*) = nullptr;
 static int (*g_orig_proc_regionfilename)(int, uint64_t, void*, uint32_t) = nullptr;
 static uint32_t (*g_orig_dyld_image_count)(void) = nullptr;
 static const struct mach_header* (*g_orig_dyld_get_image_header)(uint32_t) = nullptr;
@@ -173,46 +169,6 @@ static int HookAccess(const char* path, int mode) {
         return -1;
     }
     return g_orig_access ? g_orig_access(path, mode) : -1;
-}
-
-static int HookStat(const char* path, struct stat* st) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return g_orig_stat ? g_orig_stat(path, st) : stat(path, st);
-}
-
-static int HookLstat(const char* path, struct stat* st) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return g_orig_lstat ? g_orig_lstat(path, st) : lstat(path, st);
-}
-
-static int HookOpen(const char* path, int oflag, ...) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    mode_t mode = 0;
-    if (oflag & O_CREAT) {
-        va_list ap;
-        va_start(ap, oflag);
-        mode = static_cast<mode_t>(va_arg(ap, int));
-        va_end(ap);
-        return g_orig_open ? g_orig_open(path, oflag, mode) : open(path, oflag, mode);
-    }
-    return g_orig_open ? g_orig_open(path, oflag) : open(path, oflag);
-}
-
-static FILE* HookFopen(const char* path, const char* mode) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return nullptr;
-    }
-    return g_orig_fopen ? g_orig_fopen(path, mode) : fopen(path, mode);
 }
 
 static uid_t HookGetUid() {
@@ -333,10 +289,6 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "uname",                         reinterpret_cast<void*>(&HookUname),                    reinterpret_cast<void**>(&g_orig_uname) },
         { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),      reinterpret_cast<void**>(&g_orig_sec_item_copy_matching) },
         { "access",                        reinterpret_cast<void*>(&HookAccess),                   reinterpret_cast<void**>(&g_orig_access) },
-        { "stat",                          reinterpret_cast<void*>(&HookStat),                     reinterpret_cast<void**>(&g_orig_stat) },
-        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                    reinterpret_cast<void**>(&g_orig_lstat) },
-        { "open",                          reinterpret_cast<void*>(&HookOpen),                     reinterpret_cast<void**>(&g_orig_open) },
-        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },

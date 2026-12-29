@@ -2,6 +2,7 @@
 #include "antiban.h"
 #include "zolo_hooks.h"
 #include "../../offsets.h"
+#include "../core/config.h"
 #include "../core/safe_mem.h"
 #include "../core/ue4_names.h"
 #include "../features/blink.h"
@@ -211,22 +212,15 @@ static void InstallAnogsScreenShotBlinder() {
 // (touches ONLY RW __DATA pages — zero __TEXT modification, zero CODESIGNING SIGKILL!)
 static void PatchAnogsWritableDataTables(uintptr_t anogs) {
     if (!Mem::IsValidPtr(anogs)) return;
-    struct DataSlot { uintptr_t ptrRva; uintptr_t expectedTargetRva; };
-    static const DataSlot kSlots[] = {
-        { 0x2AF1E8, 0x83A70 }, // enable_ios_aac (UIApplication sendEvent: touch audit)
-        { 0x2BD7B8, 0x93AE0 }, // scan_engine_objvm (VM memory/object & crack scanner)
-        { 0x2B0D20, 0xC1C30 }, // jailbroken_check
-        { 0x2BCB38, 0x880A4 }, // DoRiskFileTCJTask (risk-file uploader)
-    };
-    uint64_t stubFn = reinterpret_cast<uint64_t>(&StubRetZero);
-    for (const auto& s : kSlots) {
-        uintptr_t slotAddr = anogs + s.ptrRva;
-        if (!Mem::IsValidPtr(slotAddr)) continue;
+    // Only neutralize enable_ios_aac (UIApplication sendEvent: touch audit) via its RW __DATA slot;
+    // keep scan_engine_objvm / jailbroken_check / DoRiskFileTCJTask untouched so anogs internal state stays valid.
+    uintptr_t slotAddr = anogs + 0x2AF1E8;
+    if (Mem::IsValidPtr(slotAddr)) {
         vm_address_t page = slotAddr & ~(vm_page_size - 1);
         vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
         uint64_t cur = *reinterpret_cast<uint64_t*>(slotAddr);
-        if (cur == (anogs + s.expectedTargetRva) || cur == s.expectedTargetRva) {
-            *reinterpret_cast<uint64_t*>(slotAddr) = stubFn;
+        if (cur == (anogs + 0x83A70) || cur == 0x83A70) {
+            *reinterpret_cast<uint64_t*>(slotAddr) = reinterpret_cast<uint64_t>(&StubRetZero);
         }
     }
     InstallAnogsScreenShotBlinder();
@@ -317,10 +311,6 @@ static void StartDocumentsCleaner() {
         if (!home) return;
         const char* targets[] = {
             "/Documents/unzipmrpcs.data",
-            "/Documents/mrpcs_abort.dat",
-            "/Documents/tss_ano.dat",
-            "/Documents/custom_tcj.zip",
-            "/Documents/tcj_app_ver.zip",
             "/Documents/iedsafe",
             "/Documents/ios.crashsight"
         };
@@ -345,8 +335,10 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         }
         RebindHooksInImage(mh, slide);
         if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
-            Blink::RebindInImage(mh, slide);
-            Backtrack::RebindInImage(mh, slide);
+            if (Blink::IsActive()) Blink::RebindInImage(mh, slide);
+            if (Config::Get().backtrack.enabled && Config::Get().backtrack.style == 1) {
+                Backtrack::RebindInImage(mh, slide);
+            }
         }
     }
 }
@@ -355,8 +347,6 @@ void InitOnLoad() {
     static std::once_flag once;
     std::call_once(once, []() {
         ApplySafeAnogsPatches();
-        Blink::InitHooks();
-        Backtrack::InitHooks();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         InstallObjCSpoofers();
         StartDocumentsCleaner();
