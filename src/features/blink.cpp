@@ -227,7 +227,7 @@ static void FlushQueuedPacketsAsync(std::deque<QueuedPacket>&& batch) {
     });
 }
 
-void RebindInImage(const struct mach_header* mh, intptr_t slide) {
+void RebindInImage(const ::mach_header* mh, intptr_t slide) {
     if (!mh || mh->magic != MH_MAGIC_64) return;
     const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);

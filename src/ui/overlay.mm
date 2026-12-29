@@ -1188,7 +1188,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     if (hasWorld && Blink::IsActive() && cfg.blink.drawOriginMarker) {
         FVector anchor = Blink::GetAnchorPos();
         FVector2D anchorScr{};
-        if (UE4::WorldToScreen(anchor, pov, W, H, anchorScr)) {
+        if (WorldToScreen(anchor, pov, W, H, anchorScr)) {
             CGPathAddEllipseInRect(blinkPath, nullptr, CGRectMake(anchorScr.X - 10.0f, anchorScr.Y - 10.0f, 20.0f, 20.0f));
             AddLineSeg(blinkPath, anchorScr.X - 6.0f, anchorScr.Y, anchorScr.X + 6.0f, anchorScr.Y);
             AddLineSeg(blinkPath, anchorScr.X, anchorScr.Y - 6.0f, anchorScr.X, anchorScr.Y + 6.0f);
@@ -1199,10 +1199,10 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         const auto& trail = Blink::GetTrail();
         if (trail.size() >= 2) {
             FVector2D prevScr{};
-            bool prevOk = UE4::WorldToScreen(trail[0], pov, W, H, prevScr);
+            bool prevOk = WorldToScreen(trail[0], pov, W, H, prevScr);
             for (size_t ti = 1; ti < trail.size(); ++ti) {
                 FVector2D curScr{};
-                bool curOk = UE4::WorldToScreen(trail[ti], pov, W, H, curScr);
+                bool curOk = WorldToScreen(trail[ti], pov, W, H, curScr);
                 if (prevOk && curOk) {
                     AddLineSeg(blinkPath, prevScr.X, prevScr.Y, curScr.X, curScr.Y);
                 }

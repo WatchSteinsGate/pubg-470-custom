@@ -3,6 +3,8 @@
 #include <vector>
 #include "../core/ue4_math.h"
 
+struct mach_header;
+
 namespace Blink {
 
 // Initializes BSD socket GOT hooks (sendto / send / sendmsg) for Blink packet queuing.
@@ -10,7 +12,7 @@ namespace Blink {
 void InitHooks();
 
 // Rebinds socket hooks in a newly loaded Mach-O image (called from dyld add-image callback).
-void RebindInImage(const struct mach_header* mh, intptr_t slide);
+void RebindInImage(const ::mach_header* mh, intptr_t slide);
 
 // Toggles Blink active state.
 // - Turning ON: records anchor world position & begins queuing outgoing match UDP packets.
