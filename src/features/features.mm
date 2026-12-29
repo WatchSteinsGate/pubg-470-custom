@@ -86,12 +86,24 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     }
 
     if (mem.smallCrosshair) {
-        static const uint8_t zeros[16] = {};
-        for (uintptr_t off = 0xB90; off <= 0xC70; off += 0x10) {
+        // Exact PxExtObjc range (0x277520c..0x2775248): skips 0xBF8..0xC24 so weapon damage/hitreg stays intact
+        static const uint8_t zeros[32] = {};
+        for (uintptr_t off = 0xB90; off <= 0xBE0; off += 0x10) {
             uint8_t probe[16]{};
             if (Mem::SafeRead(shootEnt + off, probe, 16)) {
                 std::memcpy(reinterpret_cast<void*>(shootEnt + off), zeros, 16);
             }
+        }
+        Mem::Write<uint64_t>(shootEnt + 0xBF0, 0);
+        uint8_t probe32[32]{};
+        if (Mem::SafeRead(shootEnt + 0xC24, probe32, 32)) {
+            std::memcpy(reinterpret_cast<void*>(shootEnt + 0xC24), zeros, 32);
+        }
+        if (Mem::SafeRead(shootEnt + 0xC44, probe32, 32)) {
+            std::memcpy(reinterpret_cast<void*>(shootEnt + 0xC44), zeros, 32);
+        }
+        if (Mem::SafeRead(shootEnt + 0xC60, probe32, 16)) {
+            std::memcpy(reinterpret_cast<void*>(shootEnt + 0xC60), zeros, 16);
         }
         Mem::Write<uint64_t>(shootEnt + 0xC74, 0);
         Mem::Write<uint32_t>(shootEnt + 0xC7C, 0);
@@ -377,26 +389,70 @@ void ResetGuestAccount() {
     }
 }
 
-static FVector2D PickPlayerBoneScreen(const UE4::PlayerSnapshot& p, int boneMode, float cx, float cy) {
-    if (boneMode == 0 && p.bonesScreenOk[UE4::B_HEAD]) return p.screenBones[UE4::B_HEAD];
-    if (boneMode == 1 && p.bonesScreenOk[UE4::B_NECK]) return p.screenBones[UE4::B_NECK];
-    if (boneMode == 2 && p.bonesScreenOk[UE4::B_PELVIS]) return p.screenBones[UE4::B_PELVIS];
-    if (boneMode == 3) {
-        int idxs[3] = { UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS };
+static float WrapAngle180(float deg) {
+    while (deg > 180.0f) deg -= 360.0f;
+    while (deg < -180.0f) deg += 360.0f;
+    return deg;
+}
+
+static float GetWeaponBulletSpeedCm(uintptr_t localPawn) {
+    float spdCm = 80000.0f;
+    uintptr_t wMgr = Mem::IsValidPtr(localPawn) ? Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr) : 0;
+    uintptr_t currWpn = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
+    if (Mem::IsValidPtr(currWpn)) {
+        uintptr_t se = 0;
+        uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
+        if (Mem::IsValidPtr(wpn0)) {
+            uintptr_t sub = Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt);
+            if (Mem::IsValidPtr(sub)) se = sub;
+        }
+        if (!Mem::IsValidPtr(se)) se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
+        float spd = Mem::IsValidPtr(se) ? Mem::Read<float>(se + Offsets::Bullet_FireSpeed) : 0.0f;
+        if (spd > 100.0f) spdCm = spd;
+    }
+    return spdCm;
+}
+
+static FVector PickSmartBone3D(const UE4::PlayerSnapshot& p, int boneMode, bool checkVis,
+                               float cx, float cy, FVector2D& outPt)
+{
+    static const int kFallbackOrder[] = {
+        UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS,
+        UE4::B_R_UPPERARM, UE4::B_L_UPPERARM,
+        UE4::B_R_FOREARM, UE4::B_L_FOREARM,
+        UE4::B_R_HAND, UE4::B_L_HAND,
+        UE4::B_R_THIGH, UE4::B_L_THIGH,
+        UE4::B_R_CALF, UE4::B_L_CALF
+    };
+    int bIdx = UE4::B_HEAD;
+    if (boneMode == 1) bIdx = UE4::B_NECK;
+    else if (boneMode == 2) bIdx = UE4::B_PELVIS;
+    else if (boneMode == 3) {
+        int idxs[5] = { UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS, UE4::B_R_UPPERARM, UE4::B_L_UPPERARM };
         float bestD = 1e9f;
-        FVector2D best = p.screenHead;
+        int bestVis = -1;
         for (int idx : idxs) {
             if (!p.bonesScreenOk[idx]) continue;
-            float dx = p.screenBones[idx].X - cx, dy = p.screenBones[idx].Y - cy;
-            float d = dx * dx + dy * dy;
-            if (d < bestD) { bestD = d; best = p.screenBones[idx]; }
+            if (checkVis && !p.boneVisible[idx]) continue;
+            float d = std::hypotf(p.screenBones[idx].X - cx, p.screenBones[idx].Y - cy);
+            if (d < bestD) { bestD = d; bestVis = idx; }
         }
-        return best;
+        if (bestVis >= 0) bIdx = bestVis;
     }
-    return p.screenHead;
+    if (checkVis && p.bonesValid && !p.boneVisible[bIdx]) {
+        for (int idx : kFallbackOrder) {
+            if (p.bonesScreenOk[idx] && p.boneVisible[idx]) {
+                bIdx = idx;
+                break;
+            }
+        }
+    }
+    outPt = p.bonesScreenOk[bIdx] ? p.screenBones[bIdx] : p.screenHead;
+    return p.bones[bIdx];
 }
 
 AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localPawn,
+    const FMinimalViewInfo& pov,
     const std::vector<UE4::PlayerSnapshot>& players, float screenW, float screenH)
 {
     AimTargetInfo out;
@@ -429,6 +485,7 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     float bestD = aim.fov;
     const UE4::PlayerSnapshot* bestP = nullptr;
     FVector2D bestPt{};
+    FVector bestBone3D{};
 
     for (const auto& p : players) {
         if (!p.onScreen || p.isTeammate) continue;
@@ -437,27 +494,54 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
         if (aim.checkVisible && !p.isVisible) continue;
         if (p.distanceMeters > aim.aimDistance) continue;
 
-        FVector2D pt = PickPlayerBoneScreen(p, aim.targetBone, cx, cy);
+        FVector2D pt{};
+        FVector b3 = PickSmartBone3D(p, aim.targetBone, aim.checkVisible, cx, cy, pt);
         float dx = pt.X - cx, dy = pt.Y - cy;
         float d = std::sqrtf(dx * dx + dy * dy);
-        if (d < bestD) { bestD = d; bestP = &p; bestPt = pt; }
+        if (d < bestD) { bestD = d; bestP = &p; bestPt = pt; bestBone3D = b3; }
     }
     if (!bestP) return out;
 
+    float spdCm = GetWeaponBulletSpeedCm(localPawn);
+    float distCm = bestP->distanceMeters * 100.0f;
+    float leadTime = distCm / spdCm;
+    FVector predWorld{
+        bestBone3D.X + bestP->velocity.X * leadTime,
+        bestBone3D.Y + bestP->velocity.Y * leadTime,
+        bestBone3D.Z + bestP->velocity.Z * leadTime
+    };
+    if (aim.distRecoilComp && isFiring) {
+        predWorld.Z -= bestP->distanceMeters * aim.recoilValue;
+    }
+
+    FVector2D predScreen = bestPt;
+    UE4::WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
     out.hasTarget = true;
-    out.targetScreen = bestPt;
+    out.targetScreen = predScreen;
+
+    constexpr float RAD2DEG = 180.0f / 3.14159265358979323846f;
+    float dx = predWorld.X - pov.Location.X;
+    float dy = predWorld.Y - pov.Location.Y;
+    float dz = predWorld.Z - pov.Location.Z;
+    float horiz = std::hypotf(dx, dy);
+    float targetYaw = std::atan2f(dy, dx) * RAD2DEG;
+    float targetPitch = std::atan2f(dz, horiz) * RAD2DEG;
+    float dYaw = WrapAngle180(targetYaw - pov.Rotation.Yaw);
+    float dPitch = WrapAngle180(targetPitch - pov.Rotation.Pitch);
 
     static uintptr_t fnYaw = 0, fnPitch = 0;
     if (!fnYaw) fnYaw = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerYawInput");
     if (!fnPitch) fnPitch = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerPitchInput");
     if (fnYaw && fnPitch) {
         float smooth = (aim.aimSpeed < 1.0f) ? 1.0f : aim.aimSpeed;
-        float dyaw = ((bestPt.X - cx) / cx) * (20.0f / smooth);
-        float dpitch = -((bestPt.Y - cy) / cy) * (20.0f / smooth);
-        if (aim.macroRecoil && isFiring) dpitch -= aim.macroValue * 0.1f;
-        if (aim.distRecoilComp && isFiring) dpitch -= (bestP->distanceMeters / 100.0f) * aim.recoilValue * 0.08f;
-        UE4Names::ProcessEvent(localPawn, fnYaw, &dyaw);
-        UE4Names::ProcessEvent(localPawn, fnPitch, &dpitch);
+        float yawIn = dYaw / smooth;
+        float pitchIn = -dPitch / smooth;
+        if (aim.macroRecoil && isFiring) {
+            float mult = isADS ? 0.6f : 1.0f;
+            pitchIn += (aim.macroValue * mult) / 10.0f;
+        }
+        UE4Names::ProcessEvent(localPawn, fnYaw, &yawIn);
+        UE4Names::ProcessEvent(localPawn, fnPitch, &pitchIn);
     }
     return out;
 }
@@ -498,26 +582,8 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     static uintptr_t s_lockedActor = 0;
     const UE4::PlayerSnapshot* target = nullptr;
     FVector2D targetPt{};
-
-    auto pickBone3D = [&](const UE4::PlayerSnapshot& p, FVector2D& outPt) -> FVector {
-        int bIdx = UE4::B_HEAD;
-        if (ca.targetBone == 1) bIdx = UE4::B_NECK;
-        else if (ca.targetBone == 2) bIdx = UE4::B_PELVIS;
-        else if (ca.targetBone == 3) {
-            int idxs[5] = { UE4::B_HEAD, UE4::B_NECK, UE4::B_PELVIS, UE4::B_R_UPPERARM, UE4::B_L_UPPERARM };
-            float bestD = 1e9f;
-            for (int idx : idxs) {
-                if (!p.bonesScreenOk[idx]) continue;
-                if (ca.checkVisible && !p.boneVisible[idx]) continue;
-                float d = std::hypotf(p.screenBones[idx].X - cx, p.screenBones[idx].Y - cy);
-                if (d < bestD) { bestD = d; bIdx = idx; }
-            }
-        }
-        outPt = p.bonesScreenOk[bIdx] ? p.screenBones[bIdx] : p.screenHead;
-        return p.bones[bIdx];
-    };
-
     FVector targetBone3D{};
+
     if (s_lockedActor) {
         for (const auto& p : players) {
             if (p.actor != s_lockedActor || !p.onScreen || p.isTeammate) continue;
@@ -526,9 +592,9 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (ca.checkVisible && !p.isVisible) break;
             if (p.distanceMeters > ca.maxDistance) break;
             FVector2D pt{};
-            FVector b3 = pickBone3D(p, pt);
+            FVector b3 = PickSmartBone3D(p, ca.targetBone, ca.checkVisible, cx, cy, pt);
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
-            if (d <= ca.fovRadius * 1.25f) {
+            if (d <= ca.fovRadius * 1.35f) {
                 target = &p; targetPt = pt; targetBone3D = b3;
             }
             break;
@@ -545,7 +611,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (ca.checkVisible && !p.isVisible) continue;
             if (p.distanceMeters > ca.maxDistance) continue;
             FVector2D pt{};
-            FVector b3 = pickBone3D(p, pt);
+            FVector b3 = PickSmartBone3D(p, ca.targetBone, ca.checkVisible, cx, cy, pt);
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
             if (d < bestD) { bestD = d; target = &p; targetPt = pt; targetBone3D = b3; }
         }
@@ -553,27 +619,10 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     }
 
     if (!target) return out;
-    out.hasTarget = true;
-    out.targetScreen = targetPt;
 
-    if (!trigOk) return out;
-
-    float bulletSpeed = 820.0f;
-    uintptr_t wMgr = Mem::IsValidPtr(localPawn) ? Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr) : 0;
-    uintptr_t currWpn = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
-    if (Mem::IsValidPtr(currWpn)) {
-        uintptr_t se = 0;
-        uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
-        if (Mem::IsValidPtr(wpn0)) {
-            uintptr_t sub = Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt);
-            if (Mem::IsValidPtr(sub)) se = sub;
-        }
-        if (!Mem::IsValidPtr(se)) se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
-        float spd = Mem::IsValidPtr(se) ? Mem::Read<float>(se + Offsets::Bullet_FireSpeed) : 0.0f;
-        if (spd > 5000.0f) bulletSpeed = spd / 100.0f; // cm/s -> m/s
-    }
-
-    float leadTime = (target->distanceMeters / bulletSpeed) * ca.predScale;
+    float spdCm = GetWeaponBulletSpeedCm(localPawn);
+    float distCm = target->distanceMeters * 100.0f;
+    float leadTime = (distCm / spdCm) * ca.predScale;
     FVector predWorld{
         targetBone3D.X + target->velocity.X * leadTime,
         targetBone3D.Y + target->velocity.Y * leadTime,
@@ -581,24 +630,41 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     };
     FVector2D predScreen = targetPt;
     WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
+    out.hasTarget = true;
     out.targetScreen = predScreen;
 
+    if (!trigOk) return out;
+
+    constexpr float RAD2DEG = 180.0f / 3.14159265358979323846f;
+    float dx = predWorld.X - pov.Location.X;
+    float dy = predWorld.Y - pov.Location.Y;
+    float dz = predWorld.Z - pov.Location.Z;
+    float horiz = std::hypotf(dx, dy);
+    float targetYaw = std::atan2f(dy, dx) * RAD2DEG;
+    float targetPitch = std::atan2f(dz, horiz) * RAD2DEG;
+    float dYaw = WrapAngle180(targetYaw - pov.Rotation.Yaw);
+    float dPitch = WrapAngle180(targetPitch - pov.Rotation.Pitch);
+
+    float smooth = (ca.smooth < 1.2f) ? 1.2f : ca.smooth;
+    out.dYaw = (dYaw / smooth) * ca.xSpeed;
+    out.dPitch = -(dPitch / smooth) * ca.ySpeed;
+    if (isFiring && ca.recoilPull > 0.0f) {
+        out.dPitch += ca.recoilPull * (isADS ? 0.06f : 0.10f);
+    }
+
+    // FOV-independent touch pixel delta derived from exact 3D angle error
+    float fovScale = (pov.FOV > 5.0f) ? (80.0f / pov.FOV) : 1.0f;
     float errX = predScreen.X - cx;
     float errY = predScreen.Y - cy;
     float errMag = std::hypotf(errX, errY);
-
     if (errMag > ca.deadzone) {
-        float smooth = (ca.smooth < 1.2f) ? 1.2f : ca.smooth;
-        float sx = (errX / smooth) * ca.xSpeed;
-        float sy = (errY / smooth) * ca.ySpeed;
-        if (isFiring && ca.recoilPull > 0.0f) {
-            sy += ca.recoilPull;
-        }
+        float sx = (dYaw * 6.5f / smooth) * ca.xSpeed * (1.0f / fovScale);
+        float sy = (-dPitch * 6.5f / smooth) * ca.ySpeed * (1.0f / fovScale);
+        if (isFiring && ca.recoilPull > 0.0f) sy += ca.recoilPull * 0.5f;
         float mag = std::hypotf(sx, sy);
         if (mag > ca.maxStepPx && mag > 0.001f) {
             float k = ca.maxStepPx / mag;
-            sx *= k;
-            sy *= k;
+            sx *= k; sy *= k;
         }
         out.dx = sx;
         out.dy = sy;

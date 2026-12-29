@@ -450,15 +450,13 @@ bool CollectWorld(
         CachedActorType ctype = ClassifyActor(actor);
         if (ctype == CA_PLAYER) {
             if (Mem::Read<uint8_t>(actor + Offsets::Char_bDead) & 1) continue;
-            // Always skip local player even if GetLocalPawn missed (camera is attached / < 1.2m from POV or IsLocallyControlled)
+            // Smart self-exclude: authoritative UE4 Pawn ownership checks (never hides nearby enemies)
+            if (UE4Names::IsLocallyControlled(actor)) continue;
+            if (UE4Names::GetPawnController(actor) == pc) continue;
             float wp[3]{};
             if (!UE4Names::GetActorWorldPos(actor, wp)) continue;
             FVector actorPos = { wp[0], wp[1], wp[2] };
             float distM = pov.Location.DistToMeters(actorPos);
-            // Check ACharacter::Controller == pc or camera-attached local player
-            uintptr_t actorCtrl = Mem::Read<uintptr_t>(actor + 0x4E8);
-            if (actorCtrl == pc) continue;
-            if (distM < 1.0f) continue;
 
             float hp = Mem::Read<float>(actor + Offsets::Char_Health);
             float hpMax = Mem::Read<float>(actor + Offsets::Char_HealthMax);

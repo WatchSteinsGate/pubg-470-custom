@@ -822,34 +822,23 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     bool hasWorld = UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov);
 
     bool hasCamTouch = (g_camTouch != nil);
-    Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, players, W, H);
+    Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, pov, players, W, H);
     Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, hasCamTouch);
     g_touchAim = cAim;
 
-    // Drive Touch Aimbot every frame: use camera touch when actively dragging, otherwise controller aim fallback
-    if (cfg.custom.enabled && (cAim.dx != 0.0f || cAim.dy != 0.0f)) {
+    // Drive Touch Aimbot every frame: inject touch delta when actively dragging camera,
+    // and drive AddControllerYawInput/PitchInput when stationary, scoped, or firing via buttons.
+    if (cfg.custom.enabled && (cAim.dYaw != 0.0f || cAim.dPitch != 0.0f || cAim.dx != 0.0f || cAim.dy != 0.0f)) {
         UITouch *ct = g_camTouch;
-        if (ct && ct.view && (ct.phase == UITouchPhaseMoved || ct.phase == UITouchPhaseStationary)) {
-            if (ct.phase == UITouchPhaseStationary) {
-                g_prevAccX = g_camAccX;
-                g_prevAccY = g_camAccY;
-                g_camAccX += cAim.dx;
-                g_camAccY += cAim.dy;
-                g_touchAim.dx = 0.0f;
-                g_touchAim.dy = 0.0f;
-                [ct.view touchesMoved:[NSSet setWithObject:ct] withEvent:nil];
-            }
-        }
-        // Also drive controller yaw/pitch when no camera touch is held (e.g. scoping/firing with left thumb or buttons)
-        if (!ct && Mem::IsValidPtr(localPawn)) {
+        if (ct && ct.phase == UITouchPhaseMoved) {
+            // SwizzledSendEvent will apply g_touchAim.dx/dy cleanly inside the active UIEvent
+        } else if (Mem::IsValidPtr(localPawn)) {
             static uintptr_t fnYaw = 0, fnPitch = 0;
             if (!fnYaw) fnYaw = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerYawInput");
             if (!fnPitch) fnPitch = UE4Names::GetCachedFunction("Function Engine.Pawn.AddControllerPitchInput");
             if (fnYaw && fnPitch) {
-                float dyaw = (cAim.dx / fmax(1.0f, W * 0.5f)) * 15.0f;
-                float dpitch = -(cAim.dy / fmax(1.0f, H * 0.5f)) * 15.0f;
-                UE4Names::ProcessEvent(localPawn, fnYaw, &dyaw);
-                UE4Names::ProcessEvent(localPawn, fnPitch, &dpitch);
+                UE4Names::ProcessEvent(localPawn, fnYaw, &cAim.dYaw);
+                UE4Names::ProcessEvent(localPawn, fnPitch, &cAim.dPitch);
             }
             g_touchAim.dx = 0.0f;
             g_touchAim.dy = 0.0f;

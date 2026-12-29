@@ -166,6 +166,8 @@ void WarmupNameAndObjectCaches() {
         "Function Gameplay.BackpackComponent.NotifyItemUpdated",
         "Function Engine.Actor.K2_GetActorLocation",
         "Function Engine.Controller.K2_GetPawn",
+        "Function Engine.Pawn.IsLocallyControlled",
+        "Function Engine.Pawn.GetController",
         "Function Engine.KismetSystemLibrary.LineTraceSingle",
         "KismetSystemLibrary /Script/Engine.Default__KismetSystemLibrary"
     };
@@ -177,6 +179,7 @@ void WarmupNameAndObjectCaches() {
         "OnRep_CurrentWeaponReplicated", "DelayHandleAvatarMeshChanged",
         "OnRep_ItemListNet", "NotifyItemUpdated",
         "K2_GetActorLocation", "K2_GetPawn",
+        "IsLocallyControlled", "GetController",
         "LineTraceSingle", "Default__KismetSystemLibrary"
     };
 
@@ -329,6 +332,26 @@ bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor) {
     params.bAlternateChecks = true; // multi-point capsule/head/shoulder visibility
     ProcessEvent(pc, s_fn, &params);
     return params.ReturnVal;
+}
+
+bool IsLocallyControlled(uintptr_t pawn) {
+    if (!Mem::IsValidPtr(pawn)) return false;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Pawn.IsLocallyControlled");
+    if (!s_fn) return false;
+    uint8_t ret = 0;
+    ProcessEvent(pawn, s_fn, &ret);
+    return (ret & 1) != 0;
+}
+
+uintptr_t GetPawnController(uintptr_t pawn) {
+    if (!Mem::IsValidPtr(pawn)) return 0;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Pawn.GetController");
+    if (!s_fn) return 0;
+    uintptr_t ret = 0;
+    ProcessEvent(pawn, s_fn, &ret);
+    return ret;
 }
 
 namespace {

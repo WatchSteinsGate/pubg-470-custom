@@ -9,6 +9,8 @@ struct AimTargetInfo {
     bool firing = false;
     float dx = 0.0f;
     float dy = 0.0f;
+    float dYaw = 0.0f;
+    float dPitch = 0.0f;
     FVector2D targetScreen{};
     FVector2D aimFovCenter{};
     float fovRadiusPx = 0.0f;
@@ -21,6 +23,7 @@ void ResetGuestAccount();
 
 // Zolo Aimbot tab (memory controller input path)
 AimTargetInfo UpdateZoloAimbot(uintptr_t world, uintptr_t pc, uintptr_t localPawn,
+    const FMinimalViewInfo& pov,
     const std::vector<UE4::PlayerSnapshot>& players, float screenW, float screenH);
 
 // CUSTOM Tab (Touch-Simulated Aimbot)
