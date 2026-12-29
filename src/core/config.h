@@ -142,11 +142,13 @@ struct CustomTouchAimConfig {
 struct BlinkConfig {
     bool showBubble = false;       // shows floating Blink bubble on screen (OFF by default)
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
-    bool pacedFlush = true;        // drip-feed queued packets on release to prevent server rubberbanding
     bool cancelOnDamage = false;   // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
-    float maxDurationSec = 4.0f;   // auto-flush safety timer (seconds) so server does not rubberband/disconnect
-    float maxDistanceM = 28.0f;    // auto-flush distance cap (meters) from anchor to prevent snapback
-    float flushRatePps = 90.0f;    // paced flush rate (packets/sec) when pacedFlush is enabled
+    int  mode = 0;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain)
+    float maxDurationSec = 1.6f;   // auto-flush window (seconds): <=2.0s stays inside UE4 sequence & timestamp margin
+    float maxDistanceM = 18.0f;    // auto-flush distance cap (meters) from anchor
+    float pulseIntervalMs = 850.0f;// Pulse mode: hold duration per micro-blink before auto-bursting (ms)
+    float pulseGapMs = 140.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
+    float drainRatePps = 180.0f;   // Stutter mode: strictly ordered FIFO drain rate (packets/sec)
 };
 
 struct BacktrackConfig {

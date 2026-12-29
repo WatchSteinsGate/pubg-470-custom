@@ -18,6 +18,8 @@
 
 namespace Blink {
 
+using Clock = std::chrono::steady_clock;
+
 struct QueuedPacket {
     enum class Kind : uint8_t { SendTo, Send };
     Kind kind = Kind::SendTo;
@@ -28,22 +30,29 @@ struct QueuedPacket {
     socklen_t destLen = 0;
 };
 
+// User-visible Blink enabled state (true during both hold AND Pulse gap phases)
 static std::atomic<bool> g_active{false};
-static std::atomic<bool> g_flushing{false};
+// Whether HookSend* should enqueue packets instead of passing straight to orig
+// True when holding OR while a FIFO drain worker is still emptying g_queue (prevents out-of-order seq!)
+static std::atomic<bool> g_capturing{false};
+static std::atomic<bool> g_draining{false};
+static std::atomic<bool> g_inPulseGap{false};
 static std::atomic<int>  g_queuedCount{0};
+
 static std::mutex g_queueMtx;
 static std::deque<QueuedPacket> g_queue;
+static size_t g_queuedBytes = 0;
 
 static std::mutex g_stateMtx;
 static FVector g_anchorPos{};
 static std::vector<FVector> g_trail;
-static std::chrono::steady_clock::time_point g_startTime{};
-static std::chrono::steady_clock::time_point g_lastTrailSample{};
+static Clock::time_point g_startTime{};       // start of current hold window
+static Clock::time_point g_pulseGapEnd{};     // when Pulse sync gap finishes and next hold begins
+static Clock::time_point g_lastTrailSample{};
 static float g_lastHp = -1.0f;
 
 static constexpr size_t kMaxQueuedPackets = 4096;
 static constexpr size_t kMaxQueuedBytes   = 8 * 1024 * 1024; // 8MB cap
-static size_t g_queuedBytes = 0;
 
 using SendToFn  = ssize_t (*)(int, const void*, size_t, int, const struct sockaddr*, socklen_t);
 using SendFn    = ssize_t (*)(int, const void*, size_t, int);
@@ -53,6 +62,7 @@ static SendToFn  g_orig_sendto  = nullptr;
 static SendFn    g_orig_send    = nullptr;
 static SendMsgFn g_orig_sendmsg = nullptr;
 static std::atomic<bool> g_hooksInstalled{false};
+static dispatch_queue_t  g_drainSerialQ = nullptr;
 
 static inline bool IsGameUdpSocket(int sockfd, const struct sockaddr* destAddr) {
     // Only hold UDP (SOCK_DGRAM) sockets so TCP lobby/chat/CDN/anogs-heartbeat sockets stay live.
@@ -63,7 +73,7 @@ static inline bool IsGameUdpSocket(int sockfd, const struct sockaddr* destAddr) 
     }
     if (sockType != SOCK_DGRAM) return false;
 
-    // Skip DNS (port 53), mDNS (5353), and loopback sockets
+    // Skip DNS (port 53), mDNS (5353), NTP (123), QUIC (443), and loopback sockets
     uint16_t port = 0;
     bool isLoopback = false;
     sockaddr_storage ss{};
@@ -91,11 +101,35 @@ static inline bool IsGameUdpSocket(int sockfd, const struct sockaddr* destAddr) 
     return true;
 }
 
+static inline void TransmitPacket(const QueuedPacket& pkt) {
+    if (pkt.sockfd < 0 || pkt.payload.empty()) return;
+    SendToFn fnSendTo = g_orig_sendto ? g_orig_sendto : &sendto;
+    SendFn   fnSend   = g_orig_send   ? g_orig_send   : &send;
+    if (pkt.kind == QueuedPacket::Kind::SendTo && pkt.destLen > 0) {
+        fnSendTo(pkt.sockfd, pkt.payload.data(), pkt.payload.size(), pkt.flags,
+                 reinterpret_cast<const sockaddr*>(&pkt.destAddr), pkt.destLen);
+    } else {
+        fnSend(pkt.sockfd, pkt.payload.data(), pkt.payload.size(), pkt.flags);
+    }
+}
+
+// Strict FIFO enqueue: used whenever g_capturing OR g_draining is true so that newly generated
+// UE4 packets NEVER leapfrog older queued packets and break NetConnection InPacketId sequence!
+static bool TryEnqueueLocked(QueuedPacket&& pkt) {
+    if (g_queue.size() >= kMaxQueuedPackets || g_queuedBytes + pkt.payload.size() > kMaxQueuedBytes) {
+        return false;
+    }
+    g_queuedBytes += pkt.payload.size();
+    g_queue.push_back(std::move(pkt));
+    g_queuedCount.store(static_cast<int>(g_queue.size()), std::memory_order_relaxed);
+    return true;
+}
+
 static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
                           const struct sockaddr* dest_addr, socklen_t addrlen) {
     SendToFn orig = g_orig_sendto ? g_orig_sendto : &sendto;
-    if (!g_active.load(std::memory_order_relaxed) ||
-        g_flushing.load(std::memory_order_relaxed) ||
+    if ((!g_capturing.load(std::memory_order_acquire) &&
+         !g_draining.load(std::memory_order_acquire)) ||
         !buf || len == 0 || len > 65536) {
         return orig(sockfd, buf, len, flags, dest_addr, addrlen);
     }
@@ -104,12 +138,10 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
         return orig(sockfd, buf, len, flags, dest_addr, addrlen);
     }
 
-    // Queue outgoing UE4 game packet and pretend to the engine it was sent immediately
     {
         std::lock_guard<std::mutex> lk(g_queueMtx);
-        if (g_active.load(std::memory_order_relaxed) &&
-            g_queue.size() < kMaxQueuedPackets &&
-            g_queuedBytes + len <= kMaxQueuedBytes) {
+        if (g_capturing.load(std::memory_order_acquire) ||
+            g_draining.load(std::memory_order_acquire)) {
             QueuedPacket pkt;
             pkt.kind = QueuedPacket::Kind::SendTo;
             pkt.sockfd = sockfd;
@@ -120,10 +152,9 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
                 std::memcpy(&pkt.destAddr, dest_addr, addrlen);
                 pkt.destLen = addrlen;
             }
-            g_queuedBytes += len;
-            g_queue.push_back(std::move(pkt));
-            g_queuedCount.store(static_cast<int>(g_queue.size()), std::memory_order_relaxed);
-            return static_cast<ssize_t>(len);
+            if (TryEnqueueLocked(std::move(pkt))) {
+                return static_cast<ssize_t>(len);
+            }
         }
     }
 
@@ -132,8 +163,8 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
 
 static ssize_t HookSend(int sockfd, const void* buf, size_t len, int flags) {
     SendFn orig = g_orig_send ? g_orig_send : &send;
-    if (!g_active.load(std::memory_order_relaxed) ||
-        g_flushing.load(std::memory_order_relaxed) ||
+    if ((!g_capturing.load(std::memory_order_acquire) &&
+         !g_draining.load(std::memory_order_acquire)) ||
         !buf || len == 0 || len > 65536) {
         return orig(sockfd, buf, len, flags);
     }
@@ -144,19 +175,17 @@ static ssize_t HookSend(int sockfd, const void* buf, size_t len, int flags) {
 
     {
         std::lock_guard<std::mutex> lk(g_queueMtx);
-        if (g_active.load(std::memory_order_relaxed) &&
-            g_queue.size() < kMaxQueuedPackets &&
-            g_queuedBytes + len <= kMaxQueuedBytes) {
+        if (g_capturing.load(std::memory_order_acquire) ||
+            g_draining.load(std::memory_order_acquire)) {
             QueuedPacket pkt;
             pkt.kind = QueuedPacket::Kind::Send;
             pkt.sockfd = sockfd;
             pkt.flags = flags;
             pkt.payload.assign(static_cast<const uint8_t*>(buf),
                                static_cast<const uint8_t*>(buf) + len);
-            g_queuedBytes += len;
-            g_queue.push_back(std::move(pkt));
-            g_queuedCount.store(static_cast<int>(g_queue.size()), std::memory_order_relaxed);
-            return static_cast<ssize_t>(len);
+            if (TryEnqueueLocked(std::move(pkt))) {
+                return static_cast<ssize_t>(len);
+            }
         }
     }
 
@@ -165,8 +194,8 @@ static ssize_t HookSend(int sockfd, const void* buf, size_t len, int flags) {
 
 static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
     SendMsgFn orig = g_orig_sendmsg ? g_orig_sendmsg : &sendmsg;
-    if (!g_active.load(std::memory_order_relaxed) ||
-        g_flushing.load(std::memory_order_relaxed) ||
+    if ((!g_capturing.load(std::memory_order_acquire) &&
+         !g_draining.load(std::memory_order_acquire)) ||
         !msg || msg->msg_iovlen <= 0 || !msg->msg_iov) {
         return orig(sockfd, msg, flags);
     }
@@ -182,9 +211,8 @@ static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
 
     {
         std::lock_guard<std::mutex> lk(g_queueMtx);
-        if (g_active.load(std::memory_order_relaxed) &&
-            g_queue.size() < kMaxQueuedPackets &&
-            g_queuedBytes + total <= kMaxQueuedBytes) {
+        if (g_capturing.load(std::memory_order_acquire) ||
+            g_draining.load(std::memory_order_acquire)) {
             QueuedPacket pkt;
             pkt.kind = (sa && msg->msg_namelen > 0) ? QueuedPacket::Kind::SendTo : QueuedPacket::Kind::Send;
             pkt.sockfd = sockfd;
@@ -198,41 +226,71 @@ static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
                 std::memcpy(&pkt.destAddr, sa, msg->msg_namelen);
                 pkt.destLen = msg->msg_namelen;
             }
-            g_queuedBytes += total;
-            g_queue.push_back(std::move(pkt));
-            g_queuedCount.store(static_cast<int>(g_queue.size()), std::memory_order_relaxed);
-            return static_cast<ssize_t>(total);
+            if (TryEnqueueLocked(std::move(pkt))) {
+                return static_cast<ssize_t>(total);
+            }
         }
     }
 
     return orig(sockfd, msg, flags);
 }
 
-static void FlushQueuedPacketsAsync(std::deque<QueuedPacket>&& batch) {
-    if (batch.empty()) return;
-    bool paced = Config::Get().blink.pacedFlush;
-    float pps = Config::Get().blink.flushRatePps;
-    if (pps < 30.0f) pps = 30.0f;
-    if (pps > 300.0f) pps = 300.0f;
-    // Pace at ~2 packets per micro-burst so UE4 server's CharacterMovement speed/timestamp
-    // validator accepts the replay instead of snapping/rubberbanding the client back.
-    uint64_t burstDelayNs = static_cast<uint64_t>((2.0 / static_cast<double>(pps)) * 1e9);
+// Atomically drains g_queue in STRICT FIFO order.
+// While g_draining is true, any new outgoing game UDP packet generated by the engine is
+// appended to the TAIL of g_queue instead of leapfrogging older packets, completely
+// eliminating UE4 NetConnection InPacketId out-of-order rejection and instant snapback!
+static void StartStrictFifoFlush(bool pacedStutter) {
+    if (!g_drainSerialQ) {
+        g_drainSerialQ = dispatch_queue_create("com.custom.blink.fifo", DISPATCH_QUEUE_SERIAL);
+    }
 
-    auto* heapBatch = new std::deque<QueuedPacket>(std::move(batch));
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        g_flushing.store(true, std::memory_order_release);
-        SendToFn fnSendTo = g_orig_sendto ? g_orig_sendto : &sendto;
-        SendFn   fnSend   = g_orig_send   ? g_orig_send   : &send;
+    float pps = Config::Get().blink.drainRatePps;
+    if (pps < 90.0f) pps = 90.0f;
+    if (pps > 360.0f) pps = 360.0f;
+    // Pace delay per 2-packet micro-burst in Stutter mode; 0 in Instant/Pulse burst mode
+    uint64_t burstDelayNs = pacedStutter
+        ? static_cast<uint64_t>((2.0 / static_cast<double>(pps)) * 1e9)
+        : 0ULL;
+
+    {
+        std::lock_guard<std::mutex> lk(g_queueMtx);
+        g_capturing.store(false, std::memory_order_release);
+        if (g_queue.empty()) {
+            g_draining.store(false, std::memory_order_release);
+            return;
+        }
+        g_draining.store(true, std::memory_order_release);
+    }
+
+    dispatch_async(g_drainSerialQ, ^{
         size_t sentInBurst = 0;
-        for (const auto& pkt : *heapBatch) {
-            if (pkt.sockfd < 0 || pkt.payload.empty()) continue;
-            if (pkt.kind == QueuedPacket::Kind::SendTo && pkt.destLen > 0) {
-                fnSendTo(pkt.sockfd, pkt.payload.data(), pkt.payload.size(), pkt.flags,
-                         reinterpret_cast<const sockaddr*>(&pkt.destAddr), pkt.destLen);
-            } else {
-                fnSend(pkt.sockfd, pkt.payload.data(), pkt.payload.size(), pkt.flags);
+        while (true) {
+            QueuedPacket pkt;
+            {
+                std::lock_guard<std::mutex> lk(g_queueMtx);
+                // If Blink was cancelled or re-entered hold mode, stop draining cleanly
+                if (!g_draining.load(std::memory_order_acquire) ||
+                    g_capturing.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (g_queue.empty()) {
+                    // Queue is completely empty under lock -> safe to turn off g_draining so
+                    // the very next engine sendto() goes straight through with strict ordering!
+                    g_draining.store(false, std::memory_order_release);
+                    g_queuedBytes = 0;
+                    g_queuedCount.store(0, std::memory_order_relaxed);
+                    break;
+                }
+                pkt = std::move(g_queue.front());
+                g_queue.pop_front();
+                g_queuedBytes = (g_queuedBytes >= pkt.payload.size())
+                    ? (g_queuedBytes - pkt.payload.size()) : 0;
+                g_queuedCount.store(static_cast<int>(g_queue.size()), std::memory_order_relaxed);
             }
-            if (paced && ++sentInBurst >= 2) {
+
+            TransmitPacket(pkt);
+
+            if (pacedStutter && burstDelayNs > 0 && ++sentInBurst >= 2) {
                 sentInBurst = 0;
                 struct timespec ts;
                 ts.tv_sec = static_cast<time_t>(burstDelayNs / 1000000000ULL);
@@ -240,8 +298,6 @@ static void FlushQueuedPacketsAsync(std::deque<QueuedPacket>&& batch) {
                 nanosleep(&ts, nullptr);
             }
         }
-        g_flushing.store(false, std::memory_order_release);
-        delete heapBatch;
     });
 }
 
@@ -335,48 +391,57 @@ void InitHooks() {
     }
 }
 
+static void BeginHoldPhase(const FVector& currentWorldPos, float currentHp) {
+    Clock::time_point now = Clock::now();
+    {
+        std::lock_guard<std::mutex> lk(g_stateMtx);
+        g_anchorPos = currentWorldPos;
+        g_trail.clear();
+        g_trail.push_back(currentWorldPos);
+        g_startTime = now;
+        g_lastTrailSample = now;
+        if (currentHp >= 0.0f) g_lastHp = currentHp;
+    }
+    {
+        // Under g_queueMtx: pause any active drain and begin holding into the SAME FIFO queue
+        // (preserving any tail packets that hadn't gone out yet in strict sequence order).
+        std::lock_guard<std::mutex> lk(g_queueMtx);
+        g_draining.store(false, std::memory_order_release);
+        g_inPulseGap.store(false, std::memory_order_release);
+        g_capturing.store(true, std::memory_order_release);
+    }
+}
+
 void SetActive(bool active, const FVector& currentWorldPos, float currentHp) {
     if (active) {
         InitHooks();
-        {
-            std::lock_guard<std::mutex> lk(g_queueMtx);
-            g_queue.clear();
-            g_queuedBytes = 0;
-            g_queuedCount.store(0, std::memory_order_relaxed);
-        }
-        {
-            std::lock_guard<std::mutex> lk(g_stateMtx);
-            g_anchorPos = currentWorldPos;
-            g_trail.clear();
-            g_trail.push_back(currentWorldPos);
-            g_startTime = std::chrono::steady_clock::now();
-            g_lastTrailSample = g_startTime;
-            g_lastHp = currentHp;
-        }
+        BeginHoldPhase(currentWorldPos, currentHp);
         g_active.store(true, std::memory_order_release);
     } else {
         bool wasActive = g_active.exchange(false, std::memory_order_acq_rel);
-        std::deque<QueuedPacket> toFlush;
-        {
-            std::lock_guard<std::mutex> lk(g_queueMtx);
-            toFlush.swap(g_queue);
-            g_queuedBytes = 0;
-            g_queuedCount.store(0, std::memory_order_relaxed);
-        }
+        g_inPulseGap.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(g_stateMtx);
             g_trail.clear();
+            g_lastHp = -1.0f;
         }
-        if (wasActive && !toFlush.empty()) {
-            FlushQueuedPacketsAsync(std::move(toFlush));
+        if (wasActive) {
+            // Mode 2 (Stutter) uses paced strict-FIFO drain; Mode 0 (Pulse) & Mode 1 (Classic) burst-flush
+            bool useStutterDrain = (Config::Get().blink.mode == 2);
+            StartStrictFifoFlush(useStutterDrain);
+        } else {
+            g_capturing.store(false, std::memory_order_release);
         }
     }
 }
 
 void Cancel() {
     g_active.store(false, std::memory_order_release);
+    g_inPulseGap.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(g_queueMtx);
+        g_capturing.store(false, std::memory_order_release);
+        g_draining.store(false, std::memory_order_release);
         g_queue.clear();
         g_queuedBytes = 0;
         g_queuedCount.store(0, std::memory_order_relaxed);
@@ -391,15 +456,16 @@ void Cancel() {
 void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, float currentHp, bool isDead) {
     if (!g_active.load(std::memory_order_relaxed)) return;
 
-    // Flush immediately if we left the match or died (matches LiquidBounce WorldChange/Death flush)
+    // Flush immediately if we left the match or died
     if (!world || !localPawn || isDead) {
         SetActive(false, currentWorldPos);
         return;
     }
 
-    // Auto-cancel on damage: if local HP dropped since Blink started (e.g., server hit our frozen body),
-    // drop queued packets immediately and stop Blink so we snap back cleanly instead of flushing into fire.
-    if (Config::Get().blink.cancelOnDamage && currentHp >= 0.0f) {
+    const auto& cfg = Config::Get().blink;
+
+    // Auto-cancel on damage: if local HP dropped since Blink started, drop queued packets & snap back
+    if (cfg.cancelOnDamage && currentHp >= 0.0f) {
         bool tookHit = false;
         {
             std::lock_guard<std::mutex> lk(g_stateMtx);
@@ -408,7 +474,6 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
             } else if (currentHp < g_lastHp - 0.5f) {
                 tookHit = true;
             } else if (currentHp > g_lastHp) {
-                // Allow healing ticks to raise baseline so subsequent hit still triggers cancel
                 g_lastHp = currentHp;
             }
         }
@@ -418,43 +483,85 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
         }
     }
 
-    auto now = std::chrono::steady_clock::now();
+    Clock::time_point now = Clock::now();
+
+    // Pulse Mode (mode == 0): if we're in the short live sync gap between micro-blinks, wait until
+    // both the gap timer has elapsed AND the FIFO burst finished draining, then start the next hold!
+    if (g_inPulseGap.load(std::memory_order_acquire)) {
+        if (cfg.mode != 0) {
+            // User switched mode out of Pulse while in a gap -> resume holding immediately
+            BeginHoldPhase(currentWorldPos, currentHp);
+            return;
+        }
+        bool gapDone = false;
+        {
+            std::lock_guard<std::mutex> lk(g_stateMtx);
+            gapDone = (now >= g_pulseGapEnd);
+        }
+        if (gapDone && !g_draining.load(std::memory_order_acquire)) {
+            BeginHoldPhase(currentWorldPos, currentHp);
+        }
+        return;
+    }
+
     float elapsed = 0.0f;
+    FVector anchor{};
     {
         std::lock_guard<std::mutex> lk(g_stateMtx);
         elapsed = std::chrono::duration<float>(now - g_startTime).count();
+        anchor = g_anchorPos;
         float sinceSample = std::chrono::duration<float>(now - g_lastTrailSample).count();
         if (sinceSample >= 0.08f && g_trail.size() < 256) {
-            const FVector& last = g_trail.back();
-            float dx = currentWorldPos.X - last.X;
-            float dy = currentWorldPos.Y - last.Y;
-            float dz = currentWorldPos.Z - last.Z;
-            if (dx * dx + dy * dy + dz * dz > 2500.0f) { // > 50cm moved
+            if (g_trail.empty()) {
                 g_trail.push_back(currentWorldPos);
                 g_lastTrailSample = now;
+            } else {
+                const FVector& last = g_trail.back();
+                float dx = currentWorldPos.X - last.X;
+                float dy = currentWorldPos.Y - last.Y;
+                float dz = currentWorldPos.Z - last.Z;
+                if (dx * dx + dy * dy + dz * dz > 2500.0f) { // > 50cm moved
+                    g_trail.push_back(currentWorldPos);
+                    g_lastTrailSample = now;
+                }
             }
         }
     }
 
-    float maxSec = Config::Get().blink.maxDurationSec;
-    if (maxSec > 0.5f && elapsed >= maxSec) {
-        // Auto-flush before server times out or rubberbands the UDP connection
-        SetActive(false, currentWorldPos);
+    float movedM = anchor.DistToMeters(currentWorldPos);
+
+    // Mode 0: Pulse (Auto Micro-Blinks)
+    // Automatically bursts the held queue every pulseIntervalMs (or if movedM >= maxDistanceM),
+    // pauses briefly (pulseGapMs) so UE4 server ACKs our new position & resets timestamp discrepancy,
+    // then starts a fresh micro-blink from our new synced position — zero rubberbanding!
+    if (cfg.mode == 0) {
+        float pulseSec = cfg.pulseIntervalMs * 0.001f;
+        if (pulseSec < 0.25f) pulseSec = 0.25f;
+        if (pulseSec > 2.2f)  pulseSec = 2.2f;
+        bool hitDistCap = (cfg.maxDistanceM > 2.0f && movedM >= cfg.maxDistanceM);
+        if (elapsed >= pulseSec || hitDistCap) {
+            int gapMs = static_cast<int>(cfg.pulseGapMs);
+            if (gapMs < 60)  gapMs = 60;
+            if (gapMs > 500) gapMs = 500;
+            {
+                std::lock_guard<std::mutex> lk(g_stateMtx);
+                g_pulseGapEnd = now + std::chrono::milliseconds(gapMs);
+                g_trail.clear();
+            }
+            g_inPulseGap.store(true, std::memory_order_release);
+            // Burst-flush this short micro-blink in strict FIFO order
+            StartStrictFifoFlush(false);
+        }
         return;
     }
 
-    float maxDistM = Config::Get().blink.maxDistanceM;
-    if (maxDistM > 2.0f) {
-        FVector anchor{};
-        {
-            std::lock_guard<std::mutex> lk(g_stateMtx);
-            anchor = g_anchorPos;
-        }
-        float movedM = anchor.DistToMeters(currentWorldPos);
-        if (movedM >= maxDistM) {
-            // Auto-flush before exceeding server movement-delta rubberband threshold
-            SetActive(false, currentWorldPos);
-        }
+    // Mode 1 (Classic Hold) & Mode 2 (Stutter Drain): auto-flush on maxDurationSec or maxDistanceM
+    if (cfg.maxDurationSec > 0.3f && elapsed >= cfg.maxDurationSec) {
+        SetActive(false, currentWorldPos);
+        return;
+    }
+    if (cfg.maxDistanceM > 2.0f && movedM >= cfg.maxDistanceM) {
+        SetActive(false, currentWorldPos);
     }
 }
 
@@ -462,10 +569,19 @@ bool IsActive() {
     return g_active.load(std::memory_order_relaxed);
 }
 
+bool IsDraining() {
+    return g_draining.load(std::memory_order_relaxed);
+}
+
+bool IsInPulseGap() {
+    return g_inPulseGap.load(std::memory_order_relaxed);
+}
+
 float GetElapsedSeconds() {
     if (!g_active.load(std::memory_order_relaxed)) return 0.0f;
+    if (g_inPulseGap.load(std::memory_order_relaxed)) return 0.0f;
     std::lock_guard<std::mutex> lk(g_stateMtx);
-    return std::chrono::duration<float>(std::chrono::steady_clock::now() - g_startTime).count();
+    return std::chrono::duration<float>(Clock::now() - g_startTime).count();
 }
 
 int GetQueuedPacketCount() {

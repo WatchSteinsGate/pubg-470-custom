@@ -413,7 +413,8 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
             [_blinkBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
             _blinkVisualOn = YES;
         }
-        NSString *txt = [NSString stringWithFormat:@"ON\n%.1fs", elapsed];
+        bool inGap = Blink::IsInPulseGap();
+        NSString *txt = inGap ? @"SYNC" : [NSString stringWithFormat:@"ON\n%.1fs", elapsed];
         if (![[_blinkBtn titleForState:UIControlStateNormal] isEqualToString:txt]) {
             [_blinkBtn setTitle:txt forState:UIControlStateNormal];
         }
@@ -426,9 +427,16 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
     }
 
     if (_blinkMenuStatusLbl) {
-        NSString *st = active
-            ? [NSString stringWithFormat:@"ACTIVE  •  %.1fs  •  %d pkts queued", elapsed, Blink::GetQueuedPacketCount()]
-            : @"IDLE  •  Passing packets normally";
+        NSString *st = nil;
+        if (active) {
+            st = Blink::IsInPulseGap()
+                ? [NSString stringWithFormat:@"PULSE SYNC  •  %d pkts draining", Blink::GetQueuedPacketCount()]
+                : [NSString stringWithFormat:@"HOLDING  •  %.1fs  •  %d pkts queued", elapsed, Blink::GetQueuedPacketCount()];
+        } else if (Blink::IsDraining()) {
+            st = [NSString stringWithFormat:@"DRAINING FIFO  •  %d pkts left", Blink::GetQueuedPacketCount()];
+        } else {
+            st = @"IDLE  •  Passing packets normally";
+        }
         if (![_blinkMenuStatusLbl.text isEqualToString:st]) {
             _blinkMenuStatusLbl.text = st;
             _blinkMenuStatusLbl.textColor = active ? [UIColor colorWithRed:0.35f green:0.98f blue:0.65f alpha:1.0f] : ColTextSub();
@@ -1333,22 +1341,24 @@ typedef void (^CycleBlock)(int idx);
     }];
     by = [self addToggleRow:pBlink y:by title:@"Origin Anchor & Breadcrumb Trail" sub:@"Render frozen server position & path while blinking" on:bl.drawOriginMarker cb:^(BOOL v){ Config::Get().blink.drawOriginMarker = v; }];
 
-    by = [self addSectionHeader:pBlink y:by title:@"Anti-Rubberband & Auto-Flush" accent:ColCyan()];
+    by = [self addSectionHeader:pBlink y:by title:@"Blink Mode & Strict FIFO Sync" accent:ColCyan()];
+    by = [self addComboRow:pBlink y:by title:@"Blink Mode" opts:@[@"Pulse (Auto-Blink)", @"Classic (Hold & Burst)", @"Stutter (FIFO Drain)"] idx:bl.mode cb:^(int i){ Config::Get().blink.mode = i; }];
     by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
-    by = [self addToggleRow:pBlink y:by title:@"Paced Packet Flush" sub:@"Drip-feed queued moves smoothly so server won't lag you back" on:bl.pacedFlush cb:^(BOOL v){ Config::Get().blink.pacedFlush = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Flush Pace Rate" min:40.0f max:240.0f val:bl.flushRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.flushRatePps = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Hold Duration" min:1.5f max:10.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:8.0f max:60.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:350.0f max:1800.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Pulse Sync Gap" min:80.0f max:400.0f val:bl.pulseGapMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseGapMs = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Hold (Classic/Stutter)" min:0.6f max:5.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:6.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Stutter Drain Rate" min:100.0f max:320.0f val:bl.drainRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.drainRatePps = v; }];
 
     // Compact usage note card
-    UIView *tipCard = [[UIView alloc] initWithFrame:CGRectMake(12.0f, by + 2.0f, cardW, 48.0f)];
+    UIView *tipCard = [[UIView alloc] initWithFrame:CGRectMake(12.0f, by + 2.0f, cardW, 54.0f)];
     tipCard.backgroundColor = [ColBgSide() colorWithAlphaComponent:0.85f];
     tipCard.layer.cornerRadius = 8.0f;
     tipCard.layer.borderWidth = 0.8f;
     tipCard.layer.borderColor = ColBorder().CGColor;
-    UILabel *tipLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 6.0f, cardW - 20.0f, 36.0f)];
-    tipLbl.numberOfLines = 2;
-    tipLbl.text = @"Paced flush + 28m/4s cap prevents server speed-check rubberbanding. Hold floating bubble (0.65s) to cancel & snap back.";
+    UILabel *tipLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 5.0f, cardW - 20.0f, 44.0f)];
+    tipLbl.numberOfLines = 3;
+    tipLbl.text = @"Pulse mode auto-cycles short 850ms micro-blinks with 140ms server sync gaps + strict FIFO ordering so PUBG never snaps you back. Hold bubble (0.65s) to cancel.";
     tipLbl.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightRegular];
     tipLbl.textColor = ColTextSub();
     [tipCard addSubview:tipLbl];
@@ -1671,7 +1681,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
     }
 
-    if (hasWorld && Blink::IsActive() && cfg.blink.drawOriginMarker) {
+    if (hasWorld && Blink::IsActive() && !Blink::IsInPulseGap() && cfg.blink.drawOriginMarker) {
         FVector anchor = Blink::GetAnchorPos();
         FVector2D anchorScr{};
         if (WorldToScreen(anchor, pov, W, H, anchorScr)) {
