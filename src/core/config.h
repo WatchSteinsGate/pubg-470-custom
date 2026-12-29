@@ -152,15 +152,19 @@ struct BlinkConfig {
 };
 
 struct BacktrackConfig {
-    bool enabled = false;          // incoming UDP packet delay (LiquidBounce-style Backtrack)
+    bool enabled = false;          // Backtrack master toggle
     bool showBubble = false;       // optional floating quick-toggle pill
-    bool drawGhost = true;         // render lagged backtrack indicator on delayed targets
+    bool drawGhost = true;         // render rewind ghost marker on targets
     bool triggerOnADS = false;     // in Combat mode, also activate while ADS (not just firing)
-    int mode = 0;                  // 0=Combat (Fire), 1=Range, 2=Always
-    float delayMs = 140.0f;        // incoming packet hold latency (30..450ms)
-    float maxRangeM = 65.0f;       // target distance range to engage backtrack (m)
-    float sustainMs = 650.0f;      // keep delaying for X ms after last shot
-    float maxHoldSec = 2.8f;       // brief auto-flush cooldown cap to prevent server timeout
+    bool flushOnDamage = true;     // Smart Packet Delay: instantly flush queue if local HP drops
+    bool smartPeekGuard = true;    // Smart Packet Delay: only hold on strafing/retreating enemies (never late-peek)
+    bool syncAimbot = true;        // suppress forward velocity lead when target is rewound/frozen
+    int style = 0;                 // 0=Client Rewind (0ms Self-Lag), 1=Smart Packet Delay (Pure UDP)
+    int mode = 0;                  // 0=Combat (Fire), 1=Range / ADS, 2=Always
+    float delayMs = 220.0f;        // rewind history window / packet delay (40..420ms)
+    float maxRangeM = 85.0f;       // target distance range to engage backtrack (m)
+    float sustainMs = 550.0f;      // keep active for X ms after last shot
+    float maxHoldSec = 2.4f;       // Smart Packet Delay: brief auto-flush cap to prevent server timeout
 };
 
 struct CheatConfig {

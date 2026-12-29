@@ -1,6 +1,9 @@
 #include "backtrack.h"
 #include "blink.h"
 #include "../core/config.h"
+#include "../core/ue4_world.h"
+#include "../core/ue4_names.h"
+#include "../core/safe_mem.h"
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/select.h>
@@ -13,15 +16,20 @@
 #include <mach-o/nlist.h>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace Backtrack {
 
 using Clock = std::chrono::steady_clock;
 
+// ============================================================================
+// Part 1: Smart Asymmetric Incoming UDP Delay (Mode 1 — Pure Network)
+// ============================================================================
 struct DelayedDatagram {
     int sockfd = -1;
     std::vector<uint8_t> data;
@@ -46,6 +54,32 @@ static Clock::time_point g_lastCombatTime{};
 static Clock::time_point g_holdStartTime{};
 static Clock::time_point g_cooldownUntil{};
 static bool g_hadCombat = false;
+static float g_lastLocalHp = -1.0f;
+
+// ============================================================================
+// Part 2: True One-Sided Client-Side Actor Rewind (Mode 0 — 0ms Self-Lag)
+// ============================================================================
+struct ActorPosSample {
+    Clock::time_point ts{};
+    FVector worldPos{};
+    FVector chestPos{};
+    bool visible = false;
+};
+
+struct ActorHistory {
+    std::deque<ActorPosSample> samples;
+    FVector lastLivePos{};
+    bool currentlyRewound = false;
+    FVector appliedRewindPos{};
+    Clock::time_point lastSeen{};
+};
+
+static std::unordered_map<uintptr_t, ActorHistory> g_actorHist;
+static std::vector<RewindVisual> g_rewindVisuals;
+static uintptr_t g_rewoundActor = 0;
+static std::atomic<bool> g_rewinding{false};
+static Clock::time_point g_lastRewindFireTime{};
+static bool g_hadRewindFire = false;
 
 using RecvFromFn = ssize_t (*)(int, void*, size_t, int, struct sockaddr*, socklen_t*);
 using RecvFn     = ssize_t (*)(int, void*, size_t, int);
@@ -123,7 +157,6 @@ static bool PopReadyPacketLocked(int sockfd, Clock::time_point now, DelayedDatag
     return false;
 }
 
-// Drain live UDP datagrams from the kernel buffer into our delay queue (non-blocking)
 static void DrainKernelIntoQueue(int sockfd) {
     RecvFromFn orig = g_orig_recvfrom ? g_orig_recvfrom : &recvfrom;
     uint8_t tmp[4096];
@@ -137,7 +170,6 @@ static void DrainKernelIntoQueue(int sockfd) {
         ssize_t n = orig(sockfd, tmp, sizeof(tmp), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&src), &srclen);
         if (n <= 0) break;
         if (!IsGameUdpSocket(sockfd, reinterpret_cast<const sockaddr*>(&src))) {
-            // Put it at front with epoch timestamp so it delivers immediately
             DelayedDatagram pkt;
             pkt.sockfd = sockfd;
             pkt.data.assign(tmp, tmp + n);
@@ -423,46 +455,357 @@ void InitHooks() {
     }
 }
 
+// Self-calibrating Engine.Actor.K2_SetActorLocation caller (updates RootComponent + attached Mesh
+// + hitboxes cleanly in UE4's physics Broadphase so client bullet trace hits the rewound enemy!).
+static bool SetActorLocationFast(uintptr_t actor, const FVector& loc) {
+    if (!Mem::IsValidPtr(actor)) return false;
+    struct SetLocLayout {
+        bool init = false;
+        bool valid = false;
+        uintptr_t fn = 0;
+        int32_t offLoc = 0;
+        int32_t offSweep = 12;
+        int32_t offTeleport = -1;
+        int32_t offRet = -1;
+    };
+    static SetLocLayout s_lay;
+    if (!s_lay.init) {
+        s_lay.init = true;
+        uintptr_t fn = UE4Names::GetCachedFunction("Function Engine.Actor.K2_SetActorLocation");
+        if (Mem::IsValidPtr(fn)) {
+            s_lay.fn = fn;
+            uintptr_t children = Mem::Read<uintptr_t>(fn + 0x38);
+            uintptr_t propLoc = 0, propSweep = 0;
+            for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
+                std::string nm = UE4Names::GetObjectName(p);
+                if (nm == "NewLocation") propLoc = p;
+                else if (nm == "bSweep") propSweep = p;
+            }
+            int32_t offField = -1;
+            if (propLoc && propSweep) {
+                for (int32_t cand : { 0x44, 0x48, 0x40, 0x4C, 0x50 }) {
+                    if (Mem::Read<int32_t>(propLoc + cand) == 0 && Mem::Read<int32_t>(propSweep + cand) == 12) {
+                        offField = cand;
+                        break;
+                    }
+                }
+            }
+            if (offField >= 0) {
+                for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
+                    std::string nm = UE4Names::GetObjectName(p);
+                    int32_t off = Mem::Read<int32_t>(p + offField);
+                    if (off < 0 || off >= 384) continue;
+                    if (nm == "NewLocation") s_lay.offLoc = off;
+                    else if (nm == "bSweep") s_lay.offSweep = off;
+                    else if (nm == "bTeleport") s_lay.offTeleport = off;
+                    else if (nm == "ReturnValue") s_lay.offRet = off;
+                }
+                s_lay.valid = true;
+            } else {
+                // Standard UE4 layout fallback: NewLocation@0 (12B), bSweep@12 (1B)
+                s_lay.valid = true;
+            }
+        }
+    }
+    if (s_lay.valid && Mem::IsValidPtr(s_lay.fn)) {
+        uint8_t params[384]{};
+        std::memcpy(params + s_lay.offLoc, &loc, sizeof(FVector));
+        params[s_lay.offSweep] = 0; // no sweep blockage
+        if (s_lay.offTeleport >= 0) params[s_lay.offTeleport] = 1; // bTeleport = true
+        UE4Names::ProcessEvent(actor, s_lay.fn, params);
+        return true;
+    }
+    uintptr_t root = Mem::Read<uintptr_t>(actor + Offsets::Actor_RootComponent);
+    if (!Mem::IsValidPtr(root)) return false;
+    Mem::Write<FVector>(root + 0x1C0, loc);
+    return true;
+}
+
+static void RestoreAllRewoundActors() {
+    for (auto& kv : g_actorHist) {
+        if (kv.second.currentlyRewound) {
+            if (Mem::IsValidPtr(kv.first) && !(Mem::Read<uint8_t>(kv.first + Offsets::Char_bDead) & 1)) {
+                SetActorLocationFast(kv.first, kv.second.lastLivePos);
+            }
+            kv.second.currentlyRewound = false;
+        }
+    }
+    g_rewoundActor = 0;
+    g_rewinding.store(false, std::memory_order_release);
+}
+
 void FlushNow() {
     g_holding.store(false, std::memory_order_release);
     g_flushing.store(true, std::memory_order_release);
+    RestoreAllRewoundActors();
 }
 
-void Tick(uintptr_t world, uintptr_t localPawn, bool isFiring, bool isADS,
-          const FVector& /*localPos*/, float closestEnemyDistM, bool isDead) {
+void Tick(uintptr_t world, uintptr_t localPawn,
+          const std::vector<UE4::PlayerSnapshot>& players,
+          const FMinimalViewInfo& pov, float screenW, float screenH,
+          bool isFiring, bool isADS,
+          float localHp, bool isDead) {
     const auto& bt = Config::Get().backtrack;
     Clock::time_point now = Clock::now();
+    g_rewindVisuals.clear();
 
-    // If disabled, dead, out of match, or Blink is active (avoid simultaneous inbound+outbound choke):
-    if (!bt.enabled || !world || !localPawn || isDead || Blink::IsActive()) {
-        if (!world || !localPawn) {
-            // Disconnected / returned to lobby: drop stale buffers
-            std::lock_guard<std::mutex> lk(g_mtx);
-            g_inQueue.clear();
-            g_queuedBytes = 0;
-            g_queuedCount.store(0, std::memory_order_relaxed);
-            g_holding.store(false, std::memory_order_relaxed);
-            g_flushing.store(false, std::memory_order_relaxed);
-            g_hadCombat = false;
-            return;
-        }
-        g_holding.store(false, std::memory_order_release);
-        g_flushing.store(g_queuedCount.load(std::memory_order_relaxed) > 0, std::memory_order_release);
+    if (!world || !localPawn) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_inQueue.clear();
+        g_queuedBytes = 0;
+        g_queuedCount.store(0, std::memory_order_relaxed);
+        g_holding.store(false, std::memory_order_relaxed);
+        g_flushing.store(false, std::memory_order_relaxed);
+        g_rewinding.store(false, std::memory_order_relaxed);
+        g_actorHist.clear();
+        g_rewoundActor = 0;
         g_hadCombat = false;
+        g_hadRewindFire = false;
+        g_lastLocalHp = -1.0f;
         return;
     }
 
-    InitHooks();
+    if (!bt.enabled || isDead || Blink::IsActive()) {
+        g_holding.store(false, std::memory_order_release);
+        g_flushing.store(g_queuedCount.load(std::memory_order_relaxed) > 0, std::memory_order_release);
+        RestoreAllRewoundActors();
+        g_hadCombat = false;
+        g_hadRewindFire = false;
+        g_lastLocalHp = localHp;
+        return;
+    }
 
     int clampDelay = static_cast<int>(bt.delayMs);
     if (clampDelay < 30) clampDelay = 30;
-    if (clampDelay > 450) clampDelay = 450;
+    if (clampDelay > 420) clampDelay = 420;
     g_activeDelayMs.store(clampDelay, std::memory_order_relaxed);
 
-    // LiquidBounce TargetMode:
-    //   0 = Attack / Combat (trigger on Fire or Fire+ADS, sustain for sustainMs after last shot)
-    //   1 = Range (trigger whenever an enemy is within maxRangeM)
-    //   2 = Always (continuous incoming delay window)
+    // ========================================================================
+    // Style 0: True One-Sided Client-Side Actor Rewind (0ms Self-Lag — Most OP)
+    // ========================================================================
+    if (bt.style == 0) {
+        // Ensure zero UDP packet holding when running pure Client Rewind
+        g_holding.store(false, std::memory_order_release);
+        if (g_queuedCount.load(std::memory_order_relaxed) > 0) {
+            g_flushing.store(true, std::memory_order_release);
+        } else {
+            g_flushing.store(false, std::memory_order_release);
+        }
+        g_lastLocalHp = localHp;
+
+        // 1. Update rolling position + visibility ring buffer for every live enemy
+        float maxWindowMs = static_cast<float>(clampDelay);
+        for (const auto& p : players) {
+            if (!p.actor || p.isTeammate || p.isKnocked) continue;
+            auto& h = g_actorHist[p.actor];
+            h.lastSeen = now;
+
+            // If we rewound this actor last frame and replication didn't overwrite it yet
+            // (within 15cm of our applied rewind pos), keep its true lastLivePos intact!
+            bool isStillAtRewind = h.currentlyRewound &&
+                (p.worldPos.DistToMeters(h.appliedRewindPos) < 0.18f);
+
+            if (!isStillAtRewind) {
+                h.lastLivePos = p.worldPos;
+                h.currentlyRewound = false;
+                bool shouldSample = h.samples.empty();
+                if (!shouldSample) {
+                    auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - h.samples.back().ts).count();
+                    if (dtMs >= 14) shouldSample = true;
+                }
+                if (shouldSample) {
+                    ActorPosSample smp;
+                    smp.ts = now;
+                    smp.worldPos = p.worldPos;
+                    smp.chestPos = p.bones[UE4::B_CHEST];
+                    smp.visible = p.isVisible;
+                    h.samples.push_back(smp);
+                }
+            }
+
+            // Prune samples older than maxWindowMs + 60ms margin
+            while (!h.samples.empty()) {
+                float age = std::chrono::duration<float, std::milli>(now - h.samples.front().ts).count();
+                if (age > maxWindowMs + 60.0f) h.samples.pop_front();
+                else break;
+            }
+        }
+
+        // Prune stale actors no longer in the world
+        if (g_actorHist.size() > 96) {
+            for (auto it = g_actorHist.begin(); it != g_actorHist.end(); ) {
+                float unseenSec = std::chrono::duration<float>(now - it->second.lastSeen).count();
+                if (unseenSec > 2.5f) it = g_actorHist.erase(it);
+                else ++it;
+            }
+        }
+
+        // 2. Determine if rewind trigger is active
+        bool triggerActive = false;
+        if (bt.mode == 0) {
+            if (isFiring || (bt.triggerOnADS && isADS)) {
+                g_lastRewindFireTime = now;
+                g_hadRewindFire = true;
+            }
+            if (g_hadRewindFire) {
+                auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastRewindFireTime).count();
+                if (sinceMs <= static_cast<int64_t>(bt.sustainMs)) triggerActive = true;
+                else g_hadRewindFire = false;
+            }
+        } else if (bt.mode == 1) {
+            triggerActive = isFiring || isADS;
+        } else {
+            triggerActive = true;
+        }
+
+        // 3. Pick best rewind candidate near crosshair & compute optimal historical sample:
+        //    - If enemy just ducked behind cover (!p.isVisible), prioritize their LAST VISIBLE sample
+        //      within clampDelay ms so you still hit them behind the wall/tree!
+        //    - Otherwise pick the historical sample within [35ms .. clampDelay ms] closest to your crosshair!
+        float cx = screenW * 0.5f;
+        float cy = screenH * 0.5f;
+        uintptr_t chosenActor = 0;
+        FVector chosenRewindPos{};
+        float bestCrosshairDist = 260.0f; // generous screen radius around crosshair
+
+        for (const auto& p : players) {
+            if (!p.actor || p.isTeammate || p.isKnocked || p.distanceMeters > bt.maxRangeM) continue;
+            auto it = g_actorHist.find(p.actor);
+            if (it == g_actorHist.end() || it->second.samples.size() < 2) continue;
+            auto& h = it->second;
+
+            const ActorPosSample* bestSample = nullptr;
+            float bestSampleScore = 1e9f;
+
+            for (const auto& smp : h.samples) {
+                float ageMs = std::chrono::duration<float, std::milli>(now - smp.ts).count();
+                if (ageMs < 25.0f || ageMs > maxWindowMs) continue;
+                // Must have actually moved at least 25cm from live pos to be worth rewinding
+                if (smp.worldPos.DistToMeters(h.lastLivePos) < 0.25f) continue;
+
+                // Cover-peek magic: if enemy is currently behind cover, strongly prefer a sample where they WERE visible!
+                if (!p.isVisible && !smp.visible) continue;
+
+                FVector2D scr{};
+                if (!WorldToScreen(smp.chestPos, pov, screenW, screenH, scr)) continue;
+                float dPx = std::hypotf(scr.X - cx, scr.Y - cy);
+                float score = dPx - (smp.visible ? 35.0f : 0.0f);
+                if (score < bestSampleScore) {
+                    bestSampleScore = score;
+                    bestSample = &smp;
+                }
+            }
+
+            if (bestSample) {
+                float ageMs = std::chrono::duration<float, std::milli>(now - bestSample->ts).count();
+                FVector2D scr{};
+                float dPx = WorldToScreen(bestSample->chestPos, pov, screenW, screenH, scr)
+                    ? std::hypotf(scr.X - cx, scr.Y - cy) : 999.0f;
+
+                RewindVisual vis;
+                vis.actor = p.actor;
+                vis.livePos = h.lastLivePos;
+                vis.rewindPos = bestSample->worldPos;
+                vis.ageMs = ageMs;
+                vis.wasVisible = bestSample->visible;
+                vis.activeRewind = false;
+                g_rewindVisuals.push_back(vis);
+
+                if (triggerActive && dPx < bestCrosshairDist) {
+                    bestCrosshairDist = dPx;
+                    chosenActor = p.actor;
+                    chosenRewindPos = bestSample->worldPos;
+                }
+            }
+        }
+
+        // 4. Restore any previously rewound actor that is no longer the chosen target
+        for (auto& kv : g_actorHist) {
+            if (kv.second.currentlyRewound && kv.first != chosenActor) {
+                if (Mem::IsValidPtr(kv.first) && !(Mem::Read<uint8_t>(kv.first + Offsets::Char_bDead) & 1)) {
+                    SetActorLocationFast(kv.first, kv.second.lastLivePos);
+                }
+                kv.second.currentlyRewound = false;
+            }
+        }
+
+        // 5. Apply one-sided local collider rewind to the chosen enemy while firing/engaging!
+        if (triggerActive && chosenActor) {
+            auto& h = g_actorHist[chosenActor];
+            if (SetActorLocationFast(chosenActor, chosenRewindPos)) {
+                h.currentlyRewound = true;
+                h.appliedRewindPos = chosenRewindPos;
+                g_rewoundActor = chosenActor;
+                g_rewinding.store(true, std::memory_order_release);
+                for (auto& v : g_rewindVisuals) {
+                    if (v.actor == chosenActor) v.activeRewind = true;
+                }
+            }
+        } else {
+            g_rewoundActor = 0;
+            g_rewinding.store(false, std::memory_order_release);
+        }
+        return;
+    }
+
+    // ========================================================================
+    // Style 1: Smart Asymmetric Incoming UDP Delay (Pure Network, 0 Mem Writes)
+    // ========================================================================
+    RestoreAllRewoundActors();
+    InitHooks();
+
+    // Asymmetric Fix #1: Instant Flush On Damage!
+    // The millisecond our HP drops, flush all delayed packets & enter brief cooldown so we NEVER
+    // react late in a trade or take stacked burst damage.
+    if (bt.flushOnDamage && localHp >= 0.0f) {
+        if (g_lastLocalHp >= 0.0f && localHp < g_lastLocalHp - 0.5f) {
+            g_lastLocalHp = localHp;
+            g_holding.store(false, std::memory_order_release);
+            g_flushing.store(true, std::memory_order_release);
+            g_hadCombat = false;
+            g_cooldownUntil = now + std::chrono::milliseconds(320);
+            return;
+        }
+        g_lastLocalHp = localHp;
+    }
+
+    // Asymmetric Fix #2: Smart Peeker & Retreat Guard
+    // Compute closest enemy in range AND check whether our target near crosshair is moving laterally
+    // or retreating (good for us to freeze!) vs pushing straight toward us while we aren't shooting
+    // (bad to delay — would give THEM peeker's advantage!).
+    float closestEnemyDistM = 9999.0f;
+    bool enemyFavorableToFreeze = false;
+    bool enemyAggroPeekingUs = false;
+    float cx = screenW * 0.5f;
+    float cy = screenH * 0.5f;
+
+    for (const auto& p : players) {
+        if (p.isTeammate || p.isKnocked) continue;
+        if (p.distanceMeters < closestEnemyDistM) closestEnemyDistM = p.distanceMeters;
+        if (p.distanceMeters > bt.maxRangeM) continue;
+
+        float vx = p.velocity.X;
+        float vy = p.velocity.Y;
+        float spdCm = std::hypotf(vx, vy);
+        if (spdCm < 65.0f) continue; // stationary enemy -> delaying packets gains nothing, only lags our ACKs!
+
+        // Vector from us (pov.Location) to enemy
+        float rx = p.worldPos.X - pov.Location.X;
+        float ry = p.worldPos.Y - pov.Location.Y;
+        float rLen = std::hypotf(rx, ry);
+        if (rLen > 1.0f) {
+            // Radial velocity (>0 = retreating away from us, <0 = rushing toward us)
+            float radialSpd = (vx * rx + vy * ry) / rLen;
+            float lateralSpd = std::fabsf((-vx * ry + vy * rx) / rLen);
+            if (lateralSpd > 85.0f || radialSpd > 40.0f) {
+                enemyFavorableToFreeze = true;
+            }
+            if (!isFiring && radialSpd < -180.0f && p.isVisible) {
+                enemyAggroPeekingUs = true;
+            }
+        }
+    }
+
     bool wantHold = false;
     if (bt.mode == 0) {
         if (isFiring || (bt.triggerOnADS && isADS)) {
@@ -483,6 +826,13 @@ void Tick(uintptr_t world, uintptr_t localPawn, bool isFiring, bool isADS,
         wantHold = true;
     }
 
+    if (bt.smartPeekGuard) {
+        // Never delay incoming packets against stationary enemies or when an enemy is rushing us before we fire
+        if (!enemyFavorableToFreeze || enemyAggroPeekingUs) {
+            wantHold = false;
+        }
+    }
+
     if (now < g_cooldownUntil) {
         wantHold = false;
     }
@@ -494,7 +844,6 @@ void Tick(uintptr_t world, uintptr_t localPawn, bool isFiring, bool isADS,
             g_flushing.store(false, std::memory_order_release);
             g_holding.store(true, std::memory_order_release);
         } else {
-            // Safety cap: flush briefly if continuous hold exceeds maxHoldSec so server never rubberbands/times out
             float heldSec = std::chrono::duration<float>(now - g_holdStartTime).count();
             if (bt.maxHoldSec > 0.5f && heldSec >= bt.maxHoldSec) {
                 g_holding.store(false, std::memory_order_release);
@@ -510,10 +859,26 @@ void Tick(uintptr_t world, uintptr_t localPawn, bool isFiring, bool isADS,
             g_flushing.store(false, std::memory_order_release);
         }
     }
+    (void)cx; (void)cy;
 }
 
 bool IsHolding() {
-    return g_holding.load(std::memory_order_relaxed) || g_queuedCount.load(std::memory_order_relaxed) > 0;
+    return g_holding.load(std::memory_order_relaxed) ||
+           g_queuedCount.load(std::memory_order_relaxed) > 0 ||
+           g_rewinding.load(std::memory_order_relaxed);
+}
+
+bool IsRewinding() {
+    return g_rewinding.load(std::memory_order_relaxed);
+}
+
+bool ShouldSuppressAimbotLead(uintptr_t targetActor) {
+    const auto& bt = Config::Get().backtrack;
+    if (!bt.enabled || !bt.syncAimbot) return false;
+    if (bt.style == 0) {
+        return g_rewinding.load(std::memory_order_relaxed) && (targetActor == g_rewoundActor);
+    }
+    return g_holding.load(std::memory_order_relaxed);
 }
 
 int GetQueuedPacketCount() {
@@ -522,6 +887,10 @@ int GetQueuedPacketCount() {
 
 int GetActiveDelayMs() {
     return g_activeDelayMs.load(std::memory_order_relaxed);
+}
+
+const std::vector<RewindVisual>& GetRewindVisuals() {
+    return g_rewindVisuals;
 }
 
 } // namespace Backtrack

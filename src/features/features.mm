@@ -1,4 +1,5 @@
 #include "features.h"
+#include "backtrack.h"
 #include "skin_tables.h"
 #include "../core/config.h"
 #include "../core/ue4_names.h"
@@ -660,7 +661,8 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
 
     WeaponBallistics wb = GetWeaponBallistics(localPawn);
     FVector myVel = GetActorVelocityRobust(localPawn);
-    FVector predWorld = SolveBallisticIntercept(pov.Location, myVel, bestBone3D, bestP->velocity, wb, 1.0f, 1.0f);
+    float zLead = Backtrack::ShouldSuppressAimbotLead(bestP->actor) ? 0.0f : 1.0f;
+    FVector predWorld = SolveBallisticIntercept(pov.Location, myVel, bestBone3D, bestP->velocity, wb, zLead, 1.0f);
     if (aim.distRecoilComp && isFiring) {
         predWorld.Z -= bestP->distanceMeters * aim.recoilValue;
     }
@@ -865,6 +867,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         leadMult = leadMult + (1.0f - leadMult) * lrAlpha;
     }
     FVector myVel = GetActorVelocityRobust(localPawn);
+    if (Backtrack::ShouldSuppressAimbotLead(target->actor)) leadMult = 0.0f;
     FVector predWorld = SolveBallisticIntercept(pov.Location, myVel, targetBone3D, target->velocity, wb, leadMult, lrAlpha);
     // Attenuate random scatter at long range so shots don't miss a tiny distant hitbox
     float scatterScale = ca.humanize ? (1.0f - 0.85f * lrAlpha) : 0.0f;

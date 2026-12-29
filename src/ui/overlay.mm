@@ -503,7 +503,10 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
             : [UIColor colorWithRed:26/255.f green:22/255.f blue:44/255.f alpha:0.94f];
         _btBtn.layer.borderColor = ColPurple().CGColor;
         [_btBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        NSString *t = holding ? [NSString stringWithFormat:@"BT\n%dp", pkts] : @"BT\nRDY";
+        bool isRewStyle = (Config::Get().backtrack.style == 0);
+        NSString *t = holding
+            ? (isRewStyle ? @"BT\nREW" : [NSString stringWithFormat:@"BT\n%dp", pkts])
+            : (isRewStyle ? @"BT\n0ms" : @"BT\nRDY");
         if (![[_btBtn titleForState:UIControlStateNormal] isEqualToString:t]) {
             [_btBtn setTitle:t forState:UIControlStateNormal];
         }
@@ -516,11 +519,19 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         _btVisualOn = NO;
     }
     if (_btMenuStatusLbl) {
-        NSString *st = !enabled
-            ? @"DISABLED  •  Incoming packets live"
-            : (holding
-                ? [NSString stringWithFormat:@"DELAYING  •  %dms window  •  %d pkts held", Backtrack::GetActiveDelayMs(), pkts]
-                : [NSString stringWithFormat:@"ARMED  •  %.0fms delay ready", Config::Get().backtrack.delayMs]);
+        bool isRewStyle = (Config::Get().backtrack.style == 0);
+        NSString *st = nil;
+        if (!enabled) {
+            st = @"DISABLED  •  No backtrack active";
+        } else if (isRewStyle) {
+            st = Backtrack::IsRewinding()
+                ? [NSString stringWithFormat:@"REWINDING  •  %.0fms window  •  0ms self-lag", Config::Get().backtrack.delayMs]
+                : [NSString stringWithFormat:@"ARMED (CLIENT REWIND)  •  %.0fms  •  0ms self-lag", Config::Get().backtrack.delayMs];
+        } else {
+            st = holding
+                ? [NSString stringWithFormat:@"DELAYING UDP  •  %dms  •  %d pkts held", Backtrack::GetActiveDelayMs(), pkts]
+                : [NSString stringWithFormat:@"ARMED (SMART UDP)  •  %.0fms asymmetric", Config::Get().backtrack.delayMs];
+        }
         if (![_btMenuStatusLbl.text isEqualToString:st]) {
             _btMenuStatusLbl.text = st;
             _btMenuStatusLbl.textColor = holding ? ColPurple() : (enabled ? ColTextMain() : ColTextSub());
@@ -1372,9 +1383,9 @@ typedef void (^CycleBlock)(int idx);
     auto& bt = Config::Get().backtrack;
     CGFloat ty = 6.0f;
 
-    ty = [self addSectionHeader:pBt y:ty title:@"LiquidBounce Backtrack (Incoming)" accent:ColPurple()];
+    ty = [self addSectionHeader:pBt y:ty title:@"One-Sided Backtrack Engine" accent:ColPurple()];
 
-    UIView *btCard = [[UIView alloc] initWithFrame:CGRectMake(12.0f, ty, cardW, 74.0f)];
+    UIView *btCard = [[UIView alloc] initWithFrame:CGRectMake(12.0f, ty, cardW, 76.0f)];
     btCard.backgroundColor = ColBgCard();
     btCard.layer.cornerRadius = 9.0f;
     btCard.layer.borderWidth = 0.9f;
@@ -1382,14 +1393,14 @@ typedef void (^CycleBlock)(int idx);
     [pBt addSubview:btCard];
 
     UILabel *btHdr = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 8.0f, cardW - 120.0f, 15.0f)];
-    btHdr.text = @"Incoming Position Delay";
+    btHdr.text = @"Dual-Mode Backtrack";
     btHdr.font = [UIFont systemFontOfSize:11.5f weight:UIFontWeightBold];
     btHdr.textColor = ColTextMain();
     [btCard addSubview:btHdr];
 
     _btMenuStatusLbl = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 25.0f, cardW - 120.0f, 14.0f)];
-    _btMenuStatusLbl.text = @"DISABLED  •  Incoming packets live";
-    _btMenuStatusLbl.font = [UIFont monospacedDigitSystemFontOfSize:9.5f weight:UIFontWeightSemibold];
+    _btMenuStatusLbl.text = @"DISABLED  •  No backtrack active";
+    _btMenuStatusLbl.font = [UIFont monospacedDigitSystemFontOfSize:9.2f weight:UIFontWeightSemibold];
     _btMenuStatusLbl.textColor = ColTextSub();
     [btCard addSubview:_btMenuStatusLbl];
 
@@ -1399,39 +1410,48 @@ typedef void (^CycleBlock)(int idx);
     btFlushBtn.layer.cornerRadius = 7.0f;
     btFlushBtn.layer.borderWidth = 0.8f;
     btFlushBtn.layer.borderColor = [ColPurple() colorWithAlphaComponent:0.55f].CGColor;
-    [btFlushBtn setTitle:@"Flush Queue" forState:UIControlStateNormal];
+    [btFlushBtn setTitle:@"Reset / Flush" forState:UIControlStateNormal];
     [btFlushBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     btFlushBtn.titleLabel.font = [UIFont systemFontOfSize:10.0f weight:UIFontWeightBold];
     [btFlushBtn addTarget:self action:@selector(onFlushBacktrackTap) forControlEvents:UIControlEventTouchUpInside];
     [btCard addSubview:btFlushBtn];
 
-    UILabel *btSubNote = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 45.0f, cardW - 124.0f, 22.0f)];
+    UILabel *btSubNote = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 44.0f, cardW - 124.0f, 26.0f)];
     btSubNote.numberOfLines = 2;
-    btSubNote.text = @"Delays incoming enemy replication packets so moving targets stay hittable in their lagged hitbox.";
-    btSubNote.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightRegular];
+    btSubNote.text = @"Client Rewind pulls only the enemy hitbox back to their last visible spot (0ms self-lag). Smart UDP delays incoming packets asymmetrically.";
+    btSubNote.font = [UIFont systemFontOfSize:8.3f weight:UIFontWeightRegular];
     btSubNote.textColor = ColTextSub();
     [btCard addSubview:btSubNote];
-    ty += 82.0f;
+    ty += 84.0f;
 
-    ty = [self addToggleRow:pBt y:ty title:@"Enable Backtrack" sub:@"Hold incoming game UDP packets by Delay (ms)" on:bt.enabled cb:^(BOOL v){
+    ty = [self addToggleRow:pBt y:ty title:@"Enable Backtrack" sub:@"Activate selected Backtrack engine" on:bt.enabled cb:^(BOOL v){
         Config::Get().backtrack.enabled = v;
         if (!v) Backtrack::FlushNow();
     }];
-    ty = [self addComboRow:pBt y:ty title:@"Trigger Mode" opts:@[@"Combat (On Fire)", @"Enemy In Range", @"Always Active"] idx:bt.mode cb:^(int i){ Config::Get().backtrack.mode = i; }];
+    ty = [self addComboRow:pBt y:ty title:@"Backtrack Method" opts:@[@"Client Rewind (0ms Lag)", @"Smart UDP Delay"] idx:bt.style cb:^(int i){
+        Config::Get().backtrack.style = i;
+        Backtrack::FlushNow();
+    }];
+    ty = [self addComboRow:pBt y:ty title:@"Trigger Mode" opts:@[@"Combat (On Fire)", @"Range / ADS", @"Always Active"] idx:bt.mode cb:^(int i){ Config::Get().backtrack.mode = i; }];
     ty = [self addToggleRow:pBt y:ty title:@"Trigger On ADS Too" sub:@"Also engage backtrack while scoped-in (Combat mode)" on:bt.triggerOnADS cb:^(BOOL v){ Config::Get().backtrack.triggerOnADS = v; }];
 
+    ty = [self addSectionHeader:pBt y:ty title:@"Asymmetric & Aimbot Sync" accent:ColPurple()];
+    ty = [self addToggleRow:pBt y:ty title:@"Aimbot Zero-Lead Sync" sub:@"Disable forward lead when target is rewound/frozen so shots connect dead-center" on:bt.syncAimbot cb:^(BOOL v){ Config::Get().backtrack.syncAimbot = v; }];
+    ty = [self addToggleRow:pBt y:ty title:@"Instant Flush On Damage" sub:@"Smart UDP: drop delay immediately if your HP drops (no late trades)" on:bt.flushOnDamage cb:^(BOOL v){ Config::Get().backtrack.flushOnDamage = v; }];
+    ty = [self addToggleRow:pBt y:ty title:@"Smart Peeker Guard" sub:@"Smart UDP: only delay retreating/strafing targets, never enemies peeking you" on:bt.smartPeekGuard cb:^(BOOL v){ Config::Get().backtrack.smartPeekGuard = v; }];
+
     ty = [self addSectionHeader:pBt y:ty title:@"Timing & Range Window" accent:ColPurple()];
-    ty = [self addSliderRow:pBt y:ty title:@"Backtrack Delay" min:40.0f max:350.0f val:bt.delayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.delayMs = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Rewind / Delay Window" min:40.0f max:400.0f val:bt.delayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.delayMs = v; }];
     ty = [self addSliderRow:pBt y:ty title:@"Engage Range" min:15.0f max:200.0f val:bt.maxRangeM fmt:@"%.0fm" cb:^(float v){ Config::Get().backtrack.maxRangeM = v; }];
     ty = [self addSliderRow:pBt y:ty title:@"Combat Sustain" min:150.0f max:1500.0f val:bt.sustainMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.sustainMs = v; }];
-    ty = [self addSliderRow:pBt y:ty title:@"Max Continuous Hold" min:1.0f max:6.0f val:bt.maxHoldSec fmt:@"%.1fs" cb:^(float v){ Config::Get().backtrack.maxHoldSec = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Max Hold (UDP Mode)" min:1.0f max:6.0f val:bt.maxHoldSec fmt:@"%.1fs" cb:^(float v){ Config::Get().backtrack.maxHoldSec = v; }];
 
     ty = [self addSectionHeader:pBt y:ty title:@"HUD & Visuals" accent:ColPurple()];
     ty = [self addToggleRow:pBt y:ty title:@"Floating BT Bubble" sub:@"Draggable on-screen Backtrack quick toggle" on:bt.showBubble cb:^(BOOL v){
         Config::Get().backtrack.showBubble = v;
         weakSelf.btBtn.hidden = !v;
     }];
-    ty = [self addToggleRow:pBt y:ty title:@"Draw Lagged Target Marker" sub:@"Purple diamond & projected real-position vector while delaying" on:bt.drawGhost cb:^(BOOL v){ Config::Get().backtrack.drawGhost = v; }];
+    ty = [self addToggleRow:pBt y:ty title:@"Draw Rewind Ghost Marker" sub:@"Purple diamond at hittable rewind position & vector to live body" on:bt.drawGhost cb:^(BOOL v){ Config::Get().backtrack.drawGhost = v; }];
 
     pBt.contentSize = CGSizeMake(W, ty + 14.0f);
     [self selectCustomSubTab:0];
@@ -1493,25 +1513,20 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     int pCnt = 0, bCnt = 0;
     bool hasWorld = UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov);
 
-    // Update LiquidBounce-style incoming Backtrack state
+    // Update Dual-Mode Backtrack (Client Rewind 0ms Self-Lag / Smart Asymmetric UDP)
     {
         bool myDead = false;
         bool myFiring = false;
         bool myADS = false;
-        FVector myPos = pov.Location;
+        float myHp = -1.0f;
         if (localPawn) {
             uint8_t deadFlag = Mem::Read<uint8_t>(localPawn + Offsets::Char_bDead);
-            float hp = Mem::Read<float>(localPawn + Offsets::Char_Health);
-            myDead = ((deadFlag & 1u) != 0) || (hp <= 0.0f);
+            myHp = Mem::Read<float>(localPawn + Offsets::Char_Health);
+            myDead = ((deadFlag & 1u) != 0) || (myHp <= 0.0f);
             myFiring = (Mem::Read<uint8_t>(localPawn + Offsets::Char_bIsFiring) & 1) != 0;
             myADS = ((Mem::Read<uint8_t>(localPawn + 0x5D4) & 1) != 0) || (Mem::Read<uint8_t>(localPawn + 0x114C) != 0);
         }
-        float closestEnemyM = 9999.0f;
-        for (const auto& p : players) {
-            if (p.isTeammate || p.isKnocked) continue;
-            if (p.distanceMeters < closestEnemyM) closestEnemyM = p.distanceMeters;
-        }
-        Backtrack::Tick(world, localPawn, myFiring, myADS, myPos, closestEnemyM, myDead);
+        Backtrack::Tick(world, localPawn, players, pov, W, H, myFiring, myADS, myHp, myDead);
     }
     if (!_btBtn.hidden || (_panelVisible && Config::Get().activeTab == 5 && _activeCustomSubTab == 2)) {
         [self applyBacktrackStyle:cfg.backtrack.enabled holding:Backtrack::IsHolding() pkts:Backtrack::GetQueuedPacketCount()];
@@ -1708,29 +1723,51 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
     }
 
-    // Backtrack visual ghost marker: shows lagged hitbox vs estimated real server position (pos + vel * delay)
-    if (hasWorld && cfg.backtrack.enabled && cfg.backtrack.drawGhost && Backtrack::IsHolding()) {
-        float delaySec = static_cast<float>(Backtrack::GetActiveDelayMs()) * 0.001f;
-        for (const auto& p : players) {
-            if (!p.onScreen || p.isTeammate || p.isKnocked || p.distanceMeters > cfg.backtrack.maxRangeM) continue;
-            float vSq = p.velocity.X * p.velocity.X + p.velocity.Y * p.velocity.Y;
-            if (vSq < 2500.0f) continue; // only draw on moving enemies (> 0.5 m/s)
-            FVector chest = p.bones[UE4::B_CHEST];
-            FVector estReal = {
-                chest.X + p.velocity.X * delaySec,
-                chest.Y + p.velocity.Y * delaySec,
-                chest.Z + p.velocity.Z * delaySec
-            };
-            FVector2D lagScr{}, realScr{};
-            if (WorldToScreen(chest, pov, W, H, lagScr) && WorldToScreen(estReal, pov, W, H, realScr)) {
-                // Diamond around active lagged hitbox + vector line to projected real server position
-                CGPathMoveToPoint(btPath, nullptr, lagScr.X, lagScr.Y - 7.0f);
-                CGPathAddLineToPoint(btPath, nullptr, lagScr.X + 7.0f, lagScr.Y);
-                CGPathAddLineToPoint(btPath, nullptr, lagScr.X, lagScr.Y + 7.0f);
-                CGPathAddLineToPoint(btPath, nullptr, lagScr.X - 7.0f, lagScr.Y);
-                CGPathCloseSubpath(btPath);
-                AddLineSeg(btPath, lagScr.X, lagScr.Y, realScr.X, realScr.Y);
-                CGPathAddEllipseInRect(btPath, nullptr, CGRectMake(realScr.X - 3.0f, realScr.Y - 3.0f, 6.0f, 6.0f));
+    // Backtrack visual ghost marker:
+    // - Style 0 (Client Rewind): draws exact recorded historical hitbox ghost (last visible / optimal pos) + link to live body
+    // - Style 1 (Smart UDP Delay): draws lagged hitbox diamond + projected real server position vector
+    if (hasWorld && cfg.backtrack.enabled && cfg.backtrack.drawGhost) {
+        if (cfg.backtrack.style == 0) {
+            const auto& visList = Backtrack::GetRewindVisuals();
+            for (const auto& rv : visList) {
+                FVector ghostChest = { rv.rewindPos.X, rv.rewindPos.Y, rv.rewindPos.Z + 40.0f };
+                FVector liveChest  = { rv.livePos.X,   rv.livePos.Y,   rv.livePos.Z   + 40.0f };
+                FVector2D gScr{}, lScr{};
+                if (WorldToScreen(ghostChest, pov, W, H, gScr)) {
+                    float sz = rv.activeRewind ? 9.5f : 6.5f;
+                    CGPathMoveToPoint(btPath, nullptr, gScr.X, gScr.Y - sz);
+                    CGPathAddLineToPoint(btPath, nullptr, gScr.X + sz, gScr.Y);
+                    CGPathAddLineToPoint(btPath, nullptr, gScr.X, gScr.Y + sz);
+                    CGPathAddLineToPoint(btPath, nullptr, gScr.X - sz, gScr.Y);
+                    CGPathCloseSubpath(btPath);
+                    if (WorldToScreen(liveChest, pov, W, H, lScr)) {
+                        AddLineSeg(btPath, gScr.X, gScr.Y, lScr.X, lScr.Y);
+                        CGPathAddEllipseInRect(btPath, nullptr, CGRectMake(lScr.X - 3.0f, lScr.Y - 3.0f, 6.0f, 6.0f));
+                    }
+                }
+            }
+        } else if (Backtrack::IsHolding()) {
+            float delaySec = static_cast<float>(Backtrack::GetActiveDelayMs()) * 0.001f;
+            for (const auto& p : players) {
+                if (!p.onScreen || p.isTeammate || p.isKnocked || p.distanceMeters > cfg.backtrack.maxRangeM) continue;
+                float vSq = p.velocity.X * p.velocity.X + p.velocity.Y * p.velocity.Y;
+                if (vSq < 2500.0f) continue;
+                FVector chest = p.bones[UE4::B_CHEST];
+                FVector estReal = {
+                    chest.X + p.velocity.X * delaySec,
+                    chest.Y + p.velocity.Y * delaySec,
+                    chest.Z + p.velocity.Z * delaySec
+                };
+                FVector2D lagScr{}, realScr{};
+                if (WorldToScreen(chest, pov, W, H, lagScr) && WorldToScreen(estReal, pov, W, H, realScr)) {
+                    CGPathMoveToPoint(btPath, nullptr, lagScr.X, lagScr.Y - 7.0f);
+                    CGPathAddLineToPoint(btPath, nullptr, lagScr.X + 7.0f, lagScr.Y);
+                    CGPathAddLineToPoint(btPath, nullptr, lagScr.X, lagScr.Y + 7.0f);
+                    CGPathAddLineToPoint(btPath, nullptr, lagScr.X - 7.0f, lagScr.Y);
+                    CGPathCloseSubpath(btPath);
+                    AddLineSeg(btPath, lagScr.X, lagScr.Y, realScr.X, realScr.Y);
+                    CGPathAddEllipseInRect(btPath, nullptr, CGRectMake(realScr.X - 3.0f, realScr.Y - 3.0f, 6.0f, 6.0f));
+                }
             }
         }
     }

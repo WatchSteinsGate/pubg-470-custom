@@ -5,25 +5,47 @@
 
 struct mach_header;
 
+namespace UE4 {
+struct PlayerSnapshot;
+}
+
 namespace Backtrack {
 
+// Historical ghost sample for UI rendering (shows where enemy can be rewound / hit)
+struct RewindVisual {
+    uintptr_t actor = 0;
+    FVector livePos{};
+    FVector rewindPos{};
+    float ageMs = 0.0f;
+    bool wasVisible = false;
+    bool activeRewind = false;
+};
+
 // Rebinds incoming BSD socket GOT entries (recvfrom / recv / recvmsg / select / poll)
-// on the main game binary. Transparent zero-overhead pass-through when Backtrack is OFF.
+// on the main game binary. Transparent zero-overhead pass-through unless Packet Delay mode is active.
 void InitHooks();
 void RebindInImage(const ::mach_header* mh, intptr_t slide);
 
-// Per-frame update (called from main thread onFrame):
-// - Manages engagement window (combat/firing/ADS or enemy-in-range).
-// - Flushes delayed incoming packets older than delayMs (or immediately on disengage / death / lobby).
-// - Maintains per-enemy trail/history snapshots for ESP backtrack ghost marker.
-void Tick(uintptr_t world, uintptr_t localPawn, bool isFiring, bool isADS,
-          const FVector& localPos, float closestEnemyDistM, bool isDead);
+// Per-frame update (called from main thread onFrame AFTER CollectWorld and BEFORE Aimbot):
+// - Mode 0 (Client Rewind — 0ms Self-Lag): records per-enemy rolling history (live + last visible pos),
+//   rewinds the targeted enemy's local collider/actor transform while firing/locking, and restores
+//   cleanly once firing stops. Zero UDP delay, zero ping penalty!
+// - Mode 1 (Smart Packet Delay): asymmetric incoming UDP delay with instant damage-flush and
+//   peeker/retreat guard so you never lag behind an enemy peeking you.
+void Tick(uintptr_t world, uintptr_t localPawn,
+          const std::vector<UE4::PlayerSnapshot>& players,
+          const FMinimalViewInfo& pov, float screenW, float screenH,
+          bool isFiring, bool isADS,
+          float localHp, bool isDead);
 
-// Force-flush all queued incoming packets immediately.
+// Force-flush all queued incoming packets AND restore any rewound actors immediately.
 void FlushNow();
 
 bool IsHolding();
+bool IsRewinding();
+bool ShouldSuppressAimbotLead(uintptr_t targetActor);
 int  GetQueuedPacketCount();
 int  GetActiveDelayMs();
+const std::vector<RewindVisual>& GetRewindVisuals();
 
 } // namespace Backtrack
