@@ -823,7 +823,9 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     }
 
     if (!target && now >= s_cooldownUntil) {
-        float bestD = ca.fovRadius;
+        float bestScore = 1e9f;
+        float invFov = (ca.fovRadius > 1.0f) ? (1.0f / ca.fovRadius) : 0.01f;
+        float invMaxDist = (ca.maxDistance > 1.0f) ? (1.0f / ca.maxDistance) : 0.005f;
         for (const auto& p : players) {
             if (!p.onScreen || p.isTeammate) continue;
             if (ca.ignoreBots && p.isBot) continue;
@@ -833,7 +835,28 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             FVector2D pt{};
             FVector b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
-            if (d < bestD) { bestD = d; target = &p; targetPt = pt; targetBone3D = b3; }
+            if (d > ca.fovRadius) continue;
+
+            float score = d; // 0 = Crosshair (closest px to reticle)
+            if (ca.targetPriority == 1) {
+                // 1 = Closest Distance (meters), slight tie-break by crosshair proximity
+                score = p.distanceMeters + (d * invFov) * 1.5f;
+            } else if (ca.targetPriority == 2) {
+                // 2 = Lowest Health (%), tie-break by crosshair proximity so full-HP targets pick nearest reticle
+                float hpPct = (p.healthMax > 1.0f) ? (p.health / p.healthMax) : (p.health * 0.01f);
+                if (hpPct < 0.0f) hpPct = 0.0f;
+                if (hpPct > 1.0f) hpPct = 1.0f;
+                score = hpPct * 100.0f + (d * invFov) * 12.0f;
+            } else if (ca.targetPriority == 3) {
+                // 3 = Smart Hybrid: combines crosshair (45%), distance (35%), low HP (20%), plus real-player priority
+                float normFov = d * invFov;
+                float normDist = p.distanceMeters * invMaxDist;
+                float hpPct = (p.healthMax > 1.0f) ? (p.health / p.healthMax) : (p.health * 0.01f);
+                if (hpPct < 0.0f) hpPct = 0.0f;
+                if (hpPct > 1.0f) hpPct = 1.0f;
+                score = normFov * 0.45f + normDist * 0.35f + hpPct * 0.20f + (p.isBot ? 0.18f : 0.0f);
+            }
+            if (score < bestScore) { bestScore = score; target = &p; targetPt = pt; targetBone3D = b3; }
         }
         if (target) {
             s_lockedActor = target->actor;

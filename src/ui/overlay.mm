@@ -1263,6 +1263,7 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:pAim y:y title:@"Draw Target Line" sub:@"Snapline to active locked target" on:c.drawTargetLine cb:^(BOOL v){ Config::Get().custom.drawTargetLine = v; }];
 
     y = [self addSectionHeader:pAim y:y title:@"Target Selection & Rules"];
+    y = [self addComboRow:pAim y:y title:@"Target Priority" opts:@[@"Crosshair (FOV)", @"Closest Distance", @"Lowest Health", @"Smart (Hybrid)"] idx:c.targetPriority cb:^(int i){ Config::Get().custom.targetPriority = i; }];
     y = [self addComboRow:pAim y:y title:@"Target Bone" opts:@[@"Head", @"Neck", @"Chest", @"Pelvis", @"Auto"] idx:c.targetBone cb:^(int i){ Config::Get().custom.targetBone = i; }];
     y = [self addComboRow:pAim y:y title:@"Trigger Mode" opts:@[@"Fire Only", @"ADS Only", @"Fire or ADS", @"Camera Touch", @"Always"] idx:c.triggerMode cb:^(int i){ Config::Get().custom.triggerMode = i; }];
     y = [self addComboRow:pAim y:y title:@"Touch Zone" opts:@[@"Right Half (Camera)", @"Full Screen"] idx:c.touchZone cb:^(int i){ Config::Get().custom.touchZone = i; }];

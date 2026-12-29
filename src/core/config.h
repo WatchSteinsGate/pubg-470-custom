@@ -122,6 +122,7 @@ struct CustomTouchAimConfig {
     bool ignoreKnock = true;
     bool checkVisible = true;
     int targetBone = 0;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
+    int targetPriority = 0;   // 0=Crosshair (FOV), 1=Closest Distance, 2=Lowest Health, 3=Smart (Hybrid)
     int triggerMode = 2;      // 0=Fire Only, 1=ADS Only, 2=Fire or ADS, 3=Camera Touch, 4=Always
     int touchZone = 0;        // 0=Right Half, 1=Full Screen
     float fovRadius = 95.0f;  // px
