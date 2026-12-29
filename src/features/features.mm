@@ -635,6 +635,18 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     FVector2D targetPt{};
     FVector targetBone3D{};
 
+    auto effectiveBone = [&](const UE4::PlayerSnapshot& p) -> int {
+        if (!ca.longRangeAssist) return ca.targetBone;
+        // At mid/long range, shift Head -> Neck (45..85m) or Chest (>85m) so bullet spread/drop lands center-mass/neck instead of skimming off the head
+        if (ca.targetBone == 0) {
+            if (p.distanceMeters > 85.0f) return 2; // Chest (spine_02)
+            if (p.distanceMeters > 45.0f) return 1; // Neck (neck_01)
+        } else if (ca.targetBone == 1 && p.distanceMeters > 110.0f) {
+            return 2; // Chest
+        }
+        return ca.targetBone;
+    };
+
     if (s_lockedActor) {
         for (const auto& p : players) {
             if (p.actor != s_lockedActor || !p.onScreen || p.isTeammate) continue;
@@ -643,7 +655,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (ca.checkVisible && !p.isVisible) break;
             if (p.distanceMeters > ca.maxDistance) break;
             FVector2D pt{};
-            FVector b3 = PickSmartBone3D(p, ca.targetBone, ca.checkVisible, cx, cy, pt);
+            FVector b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
             if (d <= ca.fovRadius * 1.35f) {
                 target = &p; targetPt = pt; targetBone3D = b3;
@@ -668,7 +680,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (ca.checkVisible && !p.isVisible) continue;
             if (p.distanceMeters > ca.maxDistance) continue;
             FVector2D pt{};
-            FVector b3 = PickSmartBone3D(p, ca.targetBone, ca.checkVisible, cx, cy, pt);
+            FVector b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
             if (d < bestD) { bestD = d; target = &p; targetPt = pt; targetBone3D = b3; }
         }
@@ -686,11 +698,26 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
 
     float spdCm = GetWeaponBulletSpeedCm(localPawn);
     float distCm = target->distanceMeters * 100.0f;
-    float leadTime = (distCm / spdCm) * ca.predScale;
+    float flightTime = distCm / spdCm;
+    // Blend from 0.0 (<=45m) to 1.0 (>=100m) when Long-Range Auto-Adjust is enabled
+    float lrAlpha = 0.0f;
+    if (ca.longRangeAssist && target->distanceMeters > 45.0f) {
+        lrAlpha = (target->distanceMeters - 45.0f) / 55.0f;
+        if (lrAlpha > 1.0f) lrAlpha = 1.0f;
+    }
+    // Scale lead toward full 1.0x ballistic flight time at long range, plus gravity drop (0.5 * g * t^2, g = 980 cm/s^2)
+    float leadMult = ca.predScale;
+    if (lrAlpha > 0.0f && leadMult < 1.0f) {
+        leadMult = leadMult + (1.0f - leadMult) * lrAlpha;
+    }
+    float leadTime = flightTime * leadMult;
+    float dropCompCm = (lrAlpha > 0.0f) ? (0.5f * 980.0f * flightTime * flightTime * lrAlpha) : 0.0f;
+    // Attenuate random scatter at long range so shots don't miss a tiny distant hitbox
+    float scatterScale = ca.humanize ? (1.0f - 0.85f * lrAlpha) : 0.0f;
     FVector predWorld{
-        targetBone3D.X + target->velocity.X * leadTime + (ca.humanize ? s_scatterX : 0.0f),
-        targetBone3D.Y + target->velocity.Y * leadTime + (ca.humanize ? s_scatterY : 0.0f),
-        targetBone3D.Z + target->velocity.Z * leadTime + (ca.humanize ? s_scatterZ : 0.0f)
+        targetBone3D.X + target->velocity.X * leadTime + s_scatterX * scatterScale,
+        targetBone3D.Y + target->velocity.Y * leadTime + s_scatterY * scatterScale,
+        targetBone3D.Z + target->velocity.Z * leadTime + dropCompCm + s_scatterZ * scatterScale
     };
     FVector2D predScreen = targetPt;
     WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
@@ -721,7 +748,9 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     float errX = predScreen.X - cx;
     float errY = predScreen.Y - cy;
     float errMag = std::hypotf(errX, errY);
-    if (errMag > ca.deadzone) {
+    // Shrink deadzone at long range so distant targets stay centered instead of stopping 2px off-target
+    float effDeadzone = (lrAlpha > 0.0f) ? (ca.deadzone * (1.0f - 0.75f * lrAlpha)) : ca.deadzone;
+    if (errMag > effDeadzone) {
         // Ease-out near target + initial acquisition ramp on new lock
         float ramp = (errMag < 18.0f) ? (0.55f + 0.45f * (errMag / 18.0f)) : 1.0f;
         if (ca.humanize && s_lockFrames <= 5) {
@@ -731,11 +760,11 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         float sx = (dYaw * pxPerDeg / smooth) * ca.xSpeed * ramp * speedJitter;
         float sy = (-dPitch * pxPerDeg / smooth) * ca.ySpeed * ramp * speedJitter;
 
-        // Subtle perpendicular arc drift so motion doesn't trace a mathematically straight line
-        if (ca.humanize) {
+        // Subtle perpendicular arc drift (attenuated at long range to prevent skimming off tiny distant hitboxes)
+        if (ca.humanize && lrAlpha < 0.8f) {
             float m = std::hypotf(sx, sy);
             if (m > 0.8f) {
-                float curve = std::sinf(s_phase) * 0.22f;
+                float curve = std::sinf(s_phase) * 0.22f * (1.0f - lrAlpha);
                 sx += (-sy / m) * curve;
                 sy += ( sx / m) * curve;
             }

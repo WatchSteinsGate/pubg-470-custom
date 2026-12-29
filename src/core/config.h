@@ -135,6 +135,7 @@ struct CustomTouchAimConfig {
     float deadzone = 2.0f;    // 0..10 px
     bool humanize = true;     // ramp + organic curve + bone scatter
     bool autoCalib = true;    // closed-loop per-scope sensitivity gain
+    bool longRangeAssist = true; // auto long-range aim: Neck/Chest shift + full ballistic lead + bullet drop + tighter lock
     float switchDelayMs = 180.0f; // 0..400 ms cooldown after target loss
 };
 

@@ -879,6 +879,7 @@ typedef void (^CycleBlock)(int idx);
     y = [self addSliderRow:p y:y title:@"Deadzone" min:0 max:10 val:c.deadzone fmt:@"%.1fpx" cb:^(float v){ Config::Get().custom.deadzone = v; }];
     y = [self addToggleRow:p y:y title:@"Humanize Motion" sub:@"Ramp, organic curve & bone scatter" on:c.humanize cb:^(BOOL v){ Config::Get().custom.humanize = v; }];
     y = [self addToggleRow:p y:y title:@"Auto-Calibrate Scope" sub:@"Adapt sensitivity per zoom" on:c.autoCalib cb:^(BOOL v){ Config::Get().custom.autoCalib = v; }];
+    y = [self addToggleRow:p y:y title:@"Long-Range Auto-Adjust" sub:@"Auto chest/neck bias, bullet drop & lead >45m" on:c.longRangeAssist cb:^(BOOL v){ Config::Get().custom.longRangeAssist = v; }];
     y = [self addSliderRow:p y:y title:@"Switch Delay" min:0 max:400 val:c.switchDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().custom.switchDelayMs = v; }];
     p.contentSize = CGSizeMake(p.bounds.size.width, y + 10.0f);
 }
