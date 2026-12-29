@@ -610,7 +610,7 @@ bool CollectWorld(
                 snap.screenHead.Y >= -40.0f && snap.screenHead.Y <= screenH + 40.0f;
             snap.onScreen = inBounds;
 
-            if (needBones && snap.onScreen && snap.distanceMeters <= 250.0f) {
+            if (needBones && snap.onScreen && snap.distanceMeters <= cfg.player.espDistance) {
                 int validCnt = 0;
                 // Reuse already-fetched Head bone instead of calling GetBonePos("Head") twice
                 if (headOk) {
@@ -641,9 +641,8 @@ bool CollectWorld(
                 snap.bonesScreenOk[B_PELVIS] = WorldToScreen(snap.bones[B_PELVIS], pov, screenW, screenH, snap.screenBones[B_PELVIS]);
             }
 
-            if (needVis && snap.onScreen && snap.distanceMeters <= 250.0f) {
-                // Keep exact per-bone LineTraceSingle visibility, refreshed every 3rd frame (20Hz, staggered per actor)
-                // so main thread doesn't run 16*N UE4 physics raycasts every single 16ms frame.
+            if (needVis && snap.onScreen && snap.distanceMeters <= cfg.player.espDistance) {
+                // Keep exact per-bone LineTraceSingle visibility, refreshed staggered per actor.
                 auto& vc = g_visCache[actor];
                 uint32_t stagger = static_cast<uint32_t>((actor >> 6) & 3u);
                 bool refreshVis = (vc.tick == 0) || (((frameTick + stagger) & 3u) == 0u);
@@ -663,6 +662,12 @@ bool CollectWorld(
                     }
                     if (usedTrace) {
                         vc.isVisible = anyBoneVis;
+                        // At long range (>180m), physics collision meshes for far cover can be culled;
+                        // gate with controller LineOfSightTo so enemies behind distant terrain/buildings stay red.
+                        if (vc.isVisible && snap.distanceMeters > 180.0f && !UE4Names::LineOfSightTo(pc, actor)) {
+                            vc.isVisible = false;
+                            for (int b = 0; b < B_COUNT; ++b) vc.boneVisible[b] = false;
+                        }
                     } else {
                         vc.isVisible = UE4Names::LineOfSightTo(pc, actor);
                         for (int b = 0; b < B_COUNT; ++b) vc.boneVisible[b] = vc.isVisible;
@@ -670,6 +675,9 @@ bool CollectWorld(
                 }
                 snap.isVisible = vc.isVisible;
                 for (int b = 0; b < B_COUNT; ++b) snap.boneVisible[b] = vc.boneVisible[b];
+            } else {
+                snap.isVisible = false;
+                for (int b = 0; b < B_COUNT; ++b) snap.boneVisible[b] = false;
             }
 
             if (cfg.player.arrow360 && !snap.onScreen && !snap.isTeammate) {

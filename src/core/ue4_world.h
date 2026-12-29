@@ -29,7 +29,7 @@ struct PlayerSnapshot {
     bool isTeammate = false;
     bool isBot = false;
     bool isKnocked = false;
-    bool isVisible = true;
+    bool isVisible = false;
     float health = 0.0f;
     float healthMax = 100.0f;
     float distanceMeters = 0.0f;

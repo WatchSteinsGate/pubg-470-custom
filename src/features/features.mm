@@ -404,55 +404,121 @@ static float WrapAngle180(float deg) {
     return deg;
 }
 
-static float GetWeaponBulletSpeedCm(uintptr_t localPawn) {
-    float spdCm = 80000.0f;
+struct WeaponBallistics {
+    float speedCm = 80000.0f;   // muzzle velocity in cm/s
+    float dragPerM = 0.00075f;  // aerodynamic slowdown per meter past 80m
+    float gravityScale = 0.85f; // PUBG Mobile effective gravity factor vs 980 cm/s^2
+    float zeroDistM = 100.0f;   // PUBG default sight zeroing distance (m)
+    bool  isSniper = false;     // bolt-action SR (AWM/M24/Kar98k/Mosin/AMR/Win94)
+    bool  isDMR = false;        // DMR (Mini14/SLR/SKS/Mk14/QBU/VSS/Mk12)
+};
+
+static WeaponBallistics GetWeaponBallistics(uintptr_t localPawn) {
+    WeaponBallistics wb;
     uintptr_t wMgr = Mem::IsValidPtr(localPawn) ? Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr) : 0;
     uintptr_t currWpn = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
-    if (Mem::IsValidPtr(currWpn)) {
-        // 1) Authoritative UE4 UFunction: STExtraShootWeapon.GetBulletFireSpeedFromEntity()
-        float fnSpd = UE4Names::GetWeaponBulletFireSpeed(currWpn);
-        if (fnSpd >= 15000.0f && fnSpd <= 200000.0f) return fnSpd;
+    if (!Mem::IsValidPtr(currWpn)) return wb;
 
-        // 2) Direct ShootWeaponEntity + 0x570 (BulletFireSpeed)
-        uintptr_t se = 0;
-        uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
-        if (Mem::IsValidPtr(wpn0)) {
-            uintptr_t sub = Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt);
-            if (Mem::IsValidPtr(sub)) se = sub;
-        }
-        if (!Mem::IsValidPtr(se)) se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
-        float spd = Mem::IsValidPtr(se) ? Mem::Read<float>(se + Offsets::Bullet_FireSpeed) : 0.0f;
-        if (spd >= 15000.0f && spd <= 200000.0f) spdCm = spd;
+    int32_t wid = UE4Names::GetWeaponID(currWpn);
+    // Known PUBG Mobile weapon ballistic profiles (fallback & class classification)
+    switch (wid) {
+        // Bolt-action Snipers
+        case 103003: wb = { 94500.0f, 0.00050f, 0.80f, 100.0f, true,  false }; break; // AWM
+        case 103002: wb = { 79000.0f, 0.00060f, 0.82f, 100.0f, true,  false }; break; // M24
+        case 103001: wb = { 76000.0f, 0.00065f, 0.82f, 100.0f, true,  false }; break; // Kar98k
+        case 103011: wb = { 76000.0f, 0.00065f, 0.82f, 100.0f, true,  false }; break; // Mosin
+        case 103012: wb = { 98000.0f, 0.00045f, 0.78f, 100.0f, true,  false }; break; // AMR
+        case 103004: wb = { 76000.0f, 0.00070f, 0.82f, 100.0f, true,  false }; break; // Win94
+        // DMRs
+        case 103007: wb = { 99000.0f, 0.00055f, 0.80f, 100.0f, false, true  }; break; // Mini14
+        case 103010: wb = { 94500.0f, 0.00055f, 0.80f, 100.0f, false, true  }; break; // QBU
+        case 103008: wb = { 85300.0f, 0.00065f, 0.82f, 100.0f, false, true  }; break; // Mk14
+        case 103009: wb = { 84000.0f, 0.00065f, 0.82f, 100.0f, false, true  }; break; // SLR
+        case 103005: wb = { 80000.0f, 0.00070f, 0.82f, 100.0f, false, true  }; break; // SKS
+        case 103013: wb = { 93000.0f, 0.00055f, 0.80f, 100.0f, false, true  }; break; // Mk12
+        case 103006: wb = { 33000.0f, 0.00120f, 0.90f, 100.0f, false, true  }; break; // VSS (subsonic!)
+        // 5.56 ARs
+        case 101004: wb = { 88000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // M416
+        case 101003: wb = { 87000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // SCAR-L
+        case 101002: wb = { 90000.0f, 0.00070f, 0.82f, 100.0f, false, false }; break; // M16A4
+        case 101006: wb = { 94000.0f, 0.00070f, 0.82f, 100.0f, false, false }; break; // AUG
+        case 101007: wb = { 87000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // QBZ
+        case 101010: wb = { 87000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // G36C
+        case 101100: wb = { 92500.0f, 0.00070f, 0.82f, 100.0f, false, false }; break; // FAMAS
+        // 7.62 ARs
+        case 101001: wb = { 71500.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // AKM
+        case 101005: wb = { 71500.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // Groza
+        case 101008: wb = { 71500.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // M762
+        case 101009: wb = { 78000.0f, 0.00080f, 0.84f, 100.0f, false, false }; break; // Mk47
+        case 101012: wb = { 72000.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // HoneyBadger
+        // LMGs
+        case 105001: wb = { 91500.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // M249
+        case 105002: wb = { 71500.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // DP-28
+        case 105010: wb = { 82000.0f, 0.00080f, 0.84f, 100.0f, false, false }; break; // MG3
+        // SMGs
+        case 102001: wb = { 35000.0f, 0.00120f, 0.90f,  50.0f, false, false }; break; // UZI
+        case 102002: wb = { 36000.0f, 0.00110f, 0.90f,  50.0f, false, false }; break; // UMP
+        case 102003: wb = { 35000.0f, 0.00120f, 0.90f,  50.0f, false, false }; break; // Vector
+        case 102004: wb = { 28000.0f, 0.00120f, 0.90f,  50.0f, false, false }; break; // Thompson
+        case 102005: wb = { 40800.0f, 0.00110f, 0.90f,  50.0f, false, false }; break; // Bizon
+        case 102007: wb = { 40000.0f, 0.00110f, 0.90f,  50.0f, false, false }; break; // MP5K
+        default:
+            if (wid / 1000 == 103) wb.isDMR = true;
+            else if (wid / 1000 == 102) { wb.speedCm = 38000.0f; wb.zeroDistM = 50.0f; }
+            break;
     }
-    return spdCm;
+
+    // Override speed with live engine value when valid (handles attachments / game patches / custom WOW guns)
+    float fnSpd = UE4Names::GetWeaponBulletFireSpeed(currWpn);
+    if (fnSpd >= 20000.0f && fnSpd <= 180000.0f) {
+        wb.speedCm = fnSpd;
+        return wb;
+    }
+    uintptr_t se = 0;
+    uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
+    if (Mem::IsValidPtr(wpn0)) {
+        uintptr_t sub = Mem::Read<uintptr_t>(wpn0 + Offsets::ShootEntity_BulletEnt);
+        if (Mem::IsValidPtr(sub)) se = sub;
+    }
+    if (!Mem::IsValidPtr(se)) se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
+    float spd = Mem::IsValidPtr(se) ? Mem::Read<float>(se + Offsets::Bullet_FireSpeed) : 0.0f;
+    if (spd >= 20000.0f && spd <= 180000.0f) wb.speedCm = spd;
+    return wb;
 }
 
-// Two-pass ballistic intercept solver (accounts for target movement changing flight distance,
-// PUBG aerodynamic slowdown over distance, and gravity drop 0.5*g*t^2).
+// Two-pass ballistic intercept solver with PUBG sight zeroing:
+// PUBG scopes are zeroed at zeroDistM (typically 100m), meaning the barrel is already angled up
+// so drop at <= zeroDistM is ~0; applying raw 0.5*g*t^2 below 100m causes shots to fly OVER the head!
 static FVector SolveBallisticIntercept(
     const FVector& origin, const FVector& targetPos, const FVector& targetVel,
-    float bulletSpeedCm, float leadScale, float dropScale)
+    const WeaponBallistics& wb, float leadScale, float dropScale)
 {
-    if (bulletSpeedCm < 15000.0f) bulletSpeedCm = 80000.0f;
+    float spd = (wb.speedCm >= 20000.0f) ? wb.speedCm : 80000.0f;
     FVector aim = targetPos;
     float t = 0.0f;
+    float distM = 0.0f;
     for (int iter = 0; iter < 2; ++iter) {
         float dx = aim.X - origin.X;
         float dy = aim.Y - origin.Y;
         float dz = aim.Z - origin.Z;
         float distCm = std::sqrtf(dx * dx + dy * dy + dz * dz);
-        float distM = distCm * 0.01f;
-        // PUBG Mobile bullet drag slightly increases flight time beyond ~100m
-        float dragFactor = 1.0f + (distM > 60.0f ? (distM - 60.0f) * 0.00085f : 0.0f);
-        t = (distCm / bulletSpeedCm) * dragFactor;
+        distM = distCm * 0.01f;
+        float dragFactor = 1.0f + (distM > 80.0f ? (distM - 80.0f) * wb.dragPerM : 0.0f);
+        t = (distCm / spd) * dragFactor;
         float leadT = t * leadScale;
         aim.X = targetPos.X + targetVel.X * leadT;
         aim.Y = targetPos.Y + targetVel.Y * leadT;
         aim.Z = targetPos.Z + targetVel.Z * leadT;
     }
-    // Gravity drop compensation (UE4 Z-up, g = 980 cm/s^2; PUBG zeroing handles < 50m)
-    if (dropScale > 0.0f && t > 0.05f) {
-        aim.Z += 0.5f * 980.0f * t * t * dropScale;
+    // Zeroing-corrected drop: only add residual drop ABOVE weapon zeroing distance (prevents overthrowing!)
+    if (dropScale > 0.0f && distM > wb.zeroDistM) {
+        float tZero = (wb.zeroDistM * 100.0f) / spd;
+        float gEff = 980.0f * wb.gravityScale;
+        // Drop relative to the zeroed sight line: 0.5*g*(t^2 - t*tZero)
+        float netDropCm = 0.5f * gEff * (t * t - t * tZero);
+        if (netDropCm > 0.0f) {
+            aim.Z += netDropCm * dropScale;
+        }
     }
     return aim;
 }
@@ -547,9 +613,8 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     }
     if (!bestP) return out;
 
-    float spdCm = GetWeaponBulletSpeedCm(localPawn);
-    float dropAlpha = (bestP->distanceMeters > 50.0f) ? fminf(1.0f, (bestP->distanceMeters - 50.0f) / 60.0f) : 0.0f;
-    FVector predWorld = SolveBallisticIntercept(pov.Location, bestBone3D, bestP->velocity, spdCm, 1.0f, dropAlpha);
+    WeaponBallistics wb = GetWeaponBallistics(localPawn);
+    FVector predWorld = SolveBallisticIntercept(pov.Location, bestBone3D, bestP->velocity, wb, 1.0f, 1.0f);
     if (aim.distRecoilComp && isFiring) {
         predWorld.Z -= bestP->distanceMeters * aim.recoilValue;
     }
@@ -665,13 +730,19 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     FVector2D targetPt{};
     FVector targetBone3D{};
 
+    WeaponBallistics wb = GetWeaponBallistics(localPawn);
     auto effectiveBone = [&](const UE4::PlayerSnapshot& p) -> int {
         if (!ca.longRangeAssist) return ca.targetBone;
-        // At mid/long range, shift Head -> Neck (45..85m) or Chest (>85m) so bullet spread/drop lands center-mass/neck instead of skimming off the head
+        // Bolt-action snipers keep Head/Neck precision; automatic weapons shift to Neck/Chest at long range so spray connects
+        if (wb.isSniper) return ca.targetBone;
+        if (wb.isDMR) {
+            if (ca.targetBone == 0 && p.distanceMeters > 120.0f) return 1; // Neck for long DMR taps
+            return ca.targetBone;
+        }
         if (ca.targetBone == 0) {
-            if (p.distanceMeters > 85.0f) return 2; // Chest (spine_02)
+            if (p.distanceMeters > 90.0f) return 2; // Chest (spine_02)
             if (p.distanceMeters > 45.0f) return 1; // Neck (neck_01)
-        } else if (ca.targetBone == 1 && p.distanceMeters > 110.0f) {
+        } else if (ca.targetBone == 1 && p.distanceMeters > 115.0f) {
             return 2; // Chest
         }
         return ca.targetBone;
@@ -726,19 +797,26 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
 
     if (!target) return out;
 
-    float spdCm = GetWeaponBulletSpeedCm(localPawn);
-    // Blend from 0.0 (<=45m) to 1.0 (>=100m) when Long-Range Auto-Adjust is enabled
+    // Auto close-range vs long-range blend:
+    // Close range (<=45m & not zoomed): lrAlpha = 0.0 (100% original close-range feel)
+    // Long range (>45m or 3x/4x/6x/8x scope): smoothly enters precision long-range ballistic & anti-overshoot mode
     float lrAlpha = 0.0f;
-    if (ca.longRangeAssist && target->distanceMeters > 45.0f) {
-        lrAlpha = (target->distanceMeters - 45.0f) / 55.0f;
+    if (ca.longRangeAssist) {
+        if (target->distanceMeters > 45.0f) {
+            lrAlpha = (target->distanceMeters - 45.0f) / 55.0f;
+        }
+        if (pov.FOV < 32.0f && target->distanceMeters > 30.0f) {
+            float scopeAlpha = (32.0f - pov.FOV) / 18.0f;
+            if (scopeAlpha > lrAlpha) lrAlpha = scopeAlpha;
+        }
         if (lrAlpha > 1.0f) lrAlpha = 1.0f;
     }
-    // Scale lead toward full 1.0x ballistic flight time at long range, plus gravity drop & aerodynamic drag
+    // Scale lead toward full 1.0x ballistic flight time at long range (snipers/DMRs get exact 1.0x lead)
     float leadMult = ca.predScale;
     if (lrAlpha > 0.0f && leadMult < 1.0f) {
         leadMult = leadMult + (1.0f - leadMult) * lrAlpha;
     }
-    FVector predWorld = SolveBallisticIntercept(pov.Location, targetBone3D, target->velocity, spdCm, leadMult, lrAlpha);
+    FVector predWorld = SolveBallisticIntercept(pov.Location, targetBone3D, target->velocity, wb, leadMult, lrAlpha);
     // Attenuate random scatter at long range so shots don't miss a tiny distant hitbox
     float scatterScale = ca.humanize ? (1.0f - 0.85f * lrAlpha) : 0.0f;
     predWorld.X += s_scatterX * scatterScale;
@@ -782,8 +860,26 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             ramp *= (0.35f + 0.13f * static_cast<float>(s_lockFrames));
         }
         float speedJitter = ca.humanize ? (0.93f + (static_cast<float>(arc4random_uniform(141)) / 1000.0f)) : 1.0f;
-        float sx = (dYaw * pxPerDeg / smooth) * ca.xSpeed * ramp * speedJitter;
-        float sy = (-dPitch * pxPerDeg / smooth) * ca.ySpeed * ramp * speedJitter;
+        // At long range / scoped zoom, raise effective smoothing floor and damp near-target gain to prevent overthrowing
+        float effSmooth = smooth;
+        if (lrAlpha > 0.0f) {
+            float minLrSmooth = (pov.FOV < 22.0f) ? 6.5f : 4.5f;
+            float targetSmooth = smooth + (minLrSmooth > smooth ? (minLrSmooth - smooth) * lrAlpha : 0.0f);
+            effSmooth = targetSmooth;
+            if (errMag < 14.0f) {
+                ramp *= (0.45f + 0.55f * (errMag / 14.0f));
+            }
+        }
+        float sx = (dYaw * pxPerDeg / effSmooth) * ca.xSpeed * ramp * speedJitter;
+        float sy = (-dPitch * pxPerDeg / effSmooth) * ca.ySpeed * ramp * speedJitter;
+
+        // Hard anti-overshoot clamp at long range: never step past 65% of remaining pixel error on either axis
+        if (lrAlpha > 0.0f) {
+            float maxAxisX = std::fabsf(errX) * 0.65f + 0.35f;
+            float maxAxisY = std::fabsf(errY) * 0.65f + 0.35f;
+            if (std::fabsf(sx) > maxAxisX) sx = (sx > 0.0f ? maxAxisX : -maxAxisX);
+            if (std::fabsf(sy) > maxAxisY) sy = (sy > 0.0f ? maxAxisY : -maxAxisY);
+        }
 
         // Subtle perpendicular arc drift (attenuated at long range to prevent skimming off tiny distant hitboxes)
         if (ca.humanize && lrAlpha < 0.8f) {
@@ -797,9 +893,10 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         if (isFiring && ca.recoilPull > 0.0f) {
             sy += ca.recoilPull * (isADS ? 0.55f : 0.40f);
         }
+        float effMaxStep = (lrAlpha > 0.0f) ? fminf(ca.maxStepPx, 10.0f + (ca.maxStepPx - 10.0f) * (1.0f - 0.6f * lrAlpha)) : ca.maxStepPx;
         float mag = std::hypotf(sx, sy);
-        if (mag > ca.maxStepPx && mag > 0.001f) {
-            float k = ca.maxStepPx / mag;
+        if (mag > effMaxStep && mag > 0.001f) {
+            float k = effMaxStep / mag;
             sx *= k; sy *= k;
         }
         out.dx = sx;
