@@ -515,7 +515,7 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     }
 
     FVector2D predScreen = bestPt;
-    UE4::WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
+    WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
     out.hasTarget = true;
     out.targetScreen = predScreen;
 
@@ -535,10 +535,10 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     if (fnYaw && fnPitch) {
         float smooth = (aim.aimSpeed < 1.0f) ? 1.0f : aim.aimSpeed;
         float yawIn = dYaw / smooth;
-        float pitchIn = -dPitch / smooth;
+        float pitchIn = dPitch / smooth;
         if (aim.macroRecoil && isFiring) {
             float mult = isADS ? 0.6f : 1.0f;
-            pitchIn += (aim.macroValue * mult) / 10.0f;
+            pitchIn -= (aim.macroValue * mult) / 10.0f;
         }
         UE4Names::ProcessEvent(localPawn, fnYaw, &yawIn);
         UE4Names::ProcessEvent(localPawn, fnPitch, &pitchIn);
@@ -647,9 +647,9 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
 
     float smooth = (ca.smooth < 1.2f) ? 1.2f : ca.smooth;
     out.dYaw = (dYaw / smooth) * ca.xSpeed;
-    out.dPitch = -(dPitch / smooth) * ca.ySpeed;
+    out.dPitch = (dPitch / smooth) * ca.ySpeed;
     if (isFiring && ca.recoilPull > 0.0f) {
-        out.dPitch += ca.recoilPull * (isADS ? 0.06f : 0.10f);
+        out.dPitch -= ca.recoilPull * (isADS ? 0.06f : 0.10f);
     }
 
     // FOV-independent touch pixel delta derived from exact 3D angle error
