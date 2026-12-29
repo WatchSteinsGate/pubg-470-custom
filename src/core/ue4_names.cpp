@@ -103,12 +103,13 @@ void ProcessEvent(uintptr_t obj, uintptr_t func, void* params) {
     uintptr_t fnPtr = Mem::Read<uintptr_t>(vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t));
     if (!Mem::IsValidPtr(fnPtr)) return;
 
-    // Temporarily ensure FUNC_Native / bypass flags like Zolo (orr w8, w20, #0x400)
+    // Only set FUNC_Native (0x400) if not already set; avoid needless UFunction flag writes every frame
     uint32_t origFlags = Mem::Read<uint32_t>(func + Offsets::UFunction_FuncFlags);
-    Mem::Write<uint32_t>(func + Offsets::UFunction_FuncFlags, origFlags | 0x400u);
+    bool needFlag = (origFlags & 0x400u) == 0;
+    if (needFlag) Mem::Write<uint32_t>(func + Offsets::UFunction_FuncFlags, origFlags | 0x400u);
     using ProcessEventFn = void(*)(uintptr_t, uintptr_t, void*);
     reinterpret_cast<ProcessEventFn>(fnPtr)(obj, func, params);
-    Mem::Write<uint32_t>(func + Offsets::UFunction_FuncFlags, origFlags);
+    if (needFlag) Mem::Write<uint32_t>(func + Offsets::UFunction_FuncFlags, origFlags);
 }
 
 void WarmupNameAndObjectCaches() {

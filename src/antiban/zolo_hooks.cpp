@@ -9,6 +9,9 @@
 #include <sys/utsname.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
@@ -38,8 +41,8 @@ static bool IsSuspiciousImage(const char* name) {
     if (!name) return false;
     if (strstr(name, "ShadowTrackerExtra") && !strstr(name, ".dylib")) return false;
     static const char* kHidden[] = {
-        "CustomCheat", "Dobby", "Cydia", "Frida", "Shadow.dylib",
-        "Shadow.framework", "Tweak", "AnogsHooks", "PxExtObjc",
+        "CoreAudioKitSupport", "CustomCheat", "Dobby", "Cydia", "Frida",
+        "Shadow.dylib", "Shadow.framework", "Tweak", "AnogsHooks", "PxExtObjc",
         "MobileSubstrate", "ellekit", "libhooker", "substitute",
         "Service15we", "Support7ha", "Utility8z53", "Utilityyrq"
     };
@@ -53,12 +56,54 @@ static int (*g_orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullpt
 static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
 static int (*g_orig_uname)(struct utsname*) = nullptr;
 static int (*g_orig_access)(const char*, int) = nullptr;
+static int (*g_orig_stat)(const char*, struct stat*) = nullptr;
+static int (*g_orig_lstat)(const char*, struct stat*) = nullptr;
+static int (*g_orig_open)(const char*, int, ...) = nullptr;
+static FILE* (*g_orig_fopen)(const char*, const char*) = nullptr;
 static int (*g_orig_proc_regionfilename)(int, uint64_t, void*, uint32_t) = nullptr;
+static uint32_t (*g_orig_dyld_image_count)(void) = nullptr;
+static const struct mach_header* (*g_orig_dyld_get_image_header)(uint32_t) = nullptr;
+static intptr_t (*g_orig_dyld_get_image_vmaddr_slide)(uint32_t) = nullptr;
 static const char* (*g_orig_dyld_get_image_name)(uint32_t) = nullptr;
 static void* (*g_orig_dlsym)(void*, const char*) = nullptr;
 static OSStatus (*g_orig_sec_item_copy_matching)(CFDictionaryRef, CFTypeRef*) = nullptr;
 static kern_return_t (*g_orig_mach_timebase_info)(mach_timebase_info_t) = nullptr;
 static struct tm* (*g_orig_gmtime)(const time_t*) = nullptr;
+
+// Map filtered logical dyld index -> real dyld index (hides our dylib & any tweak dylibs completely)
+static uint32_t MapVisibleDyldIndex(uint32_t logicalIdx) {
+    uint32_t realCnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < realCnt; ++i) {
+        const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+        if (IsSuspiciousImage(nm)) continue;
+        if (seen == logicalIdx) return i;
+        ++seen;
+    }
+    return UINT32_MAX;
+}
+
+static uint32_t HookDyldImageCount(void) {
+    uint32_t realCnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
+    uint32_t visCnt = 0;
+    for (uint32_t i = 0; i < realCnt; ++i) {
+        const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+        if (!IsSuspiciousImage(nm)) ++visCnt;
+    }
+    return visCnt;
+}
+
+static const struct mach_header* HookDyldGetImageHeader(uint32_t idx) {
+    uint32_t realIdx = MapVisibleDyldIndex(idx);
+    if (realIdx == UINT32_MAX) return nullptr;
+    return g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(realIdx) : _dyld_get_image_header(realIdx);
+}
+
+static intptr_t HookDyldGetImageVmaddrSlide(uint32_t idx) {
+    uint32_t realIdx = MapVisibleDyldIndex(idx);
+    if (realIdx == UINT32_MAX) return 0;
+    return g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(realIdx) : _dyld_get_image_vmaddr_slide(realIdx);
+}
 
 static int CopySpoofString(void* oldp, size_t* oldlenp, const char* str) {
     size_t len = strlen(str) + 1;
@@ -99,7 +144,11 @@ static int HookUname(struct utsname* buf) {
 static bool IsBlockedPath(const char* path) {
     if (!path) return false;
     return strstr(path, "unzipmrpcs.data") || strstr(path, "iedsafe") ||
-           strstr(path, "ios.crashsight");
+           strstr(path, "ios.crashsight") || strstr(path, "CoreAudioKitSupport") ||
+           strstr(path, "CustomCheat") || strstr(path, "PxExtObjc") ||
+           strstr(path, "Cydia") || strstr(path, "MobileSubstrate") ||
+           strstr(path, "ellekit") || strstr(path, "libhooker") ||
+           strstr(path, "frida");
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -124,6 +173,46 @@ static int HookAccess(const char* path, int mode) {
         return -1;
     }
     return g_orig_access ? g_orig_access(path, mode) : -1;
+}
+
+static int HookStat(const char* path, struct stat* st) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_orig_stat ? g_orig_stat(path, st) : stat(path, st);
+}
+
+static int HookLstat(const char* path, struct stat* st) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_orig_lstat ? g_orig_lstat(path, st) : lstat(path, st);
+}
+
+static int HookOpen(const char* path, int oflag, ...) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+        return g_orig_open ? g_orig_open(path, oflag, mode) : open(path, oflag, mode);
+    }
+    return g_orig_open ? g_orig_open(path, oflag) : open(path, oflag);
+}
+
+static FILE* HookFopen(const char* path, const char* mode) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return nullptr;
+    }
+    return g_orig_fopen ? g_orig_fopen(path, mode) : fopen(path, mode);
 }
 
 static uid_t HookGetUid() {
@@ -152,7 +241,9 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
 }
 
 static const char* HookDyldGetImageName(uint32_t idx) {
-    const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
+    uint32_t realIdx = MapVisibleDyldIndex(idx);
+    if (realIdx == UINT32_MAX) return nullptr;
+    const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(realIdx) : _dyld_get_image_name(realIdx);
     if (IsSuspiciousImage(nm)) {
         return "/usr/lib/libobjc.A.dylib";
     }
@@ -189,10 +280,10 @@ static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
-        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&_dyld_get_image_vmaddr_slide);
-        if (strcmp(symbol, "_dyld_get_image_header") == 0) return reinterpret_cast<void*>(&_dyld_get_image_header);
+        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
+        if (strcmp(symbol, "_dyld_get_image_header") == 0) return reinterpret_cast<void*>(&HookDyldGetImageHeader);
         if (strcmp(symbol, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
-        if (strcmp(symbol, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&_dyld_image_count);
+        if (strcmp(symbol, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
         if (strcmp(symbol, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
@@ -207,7 +298,7 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
     const struct symtab_command* symtab = nullptr;
     const struct dysymtab_command* dysymtab = nullptr;
     const struct segment_command_64* linkedit = nullptr;
-    const struct segment_command_64* dataSegs[4] = {};
+    const struct segment_command_64* dataSegs[6] = {};
     size_t nDataSegs = 0;
 
     for (uint32_t i = 0; i < mh64->ncmds; ++i) {
@@ -220,7 +311,9 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
             const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
             if (strcmp(seg->segname, SEG_LINKEDIT) == 0) {
                 linkedit = seg;
-            } else if ((strcmp(seg->segname, SEG_DATA) == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) && nDataSegs < 4) {
+            } else if ((strcmp(seg->segname, SEG_DATA) == 0 ||
+                        strcmp(seg->segname, "__DATA_CONST") == 0 ||
+                        strcmp(seg->segname, "__DATA_DIRTY") == 0) && nDataSegs < 6) {
                 dataSegs[nDataSegs++] = seg;
             }
         }
@@ -240,10 +333,17 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "uname",                         reinterpret_cast<void*>(&HookUname),                    reinterpret_cast<void**>(&g_orig_uname) },
         { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),      reinterpret_cast<void**>(&g_orig_sec_item_copy_matching) },
         { "access",                        reinterpret_cast<void*>(&HookAccess),                   reinterpret_cast<void**>(&g_orig_access) },
+        { "stat",                          reinterpret_cast<void*>(&HookStat),                     reinterpret_cast<void**>(&g_orig_stat) },
+        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                    reinterpret_cast<void**>(&g_orig_lstat) },
+        { "open",                          reinterpret_cast<void*>(&HookOpen),                     reinterpret_cast<void**>(&g_orig_open) },
+        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
         { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),       reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
+        { "_dyld_image_count",             reinterpret_cast<void*>(&HookDyldImageCount),           reinterpret_cast<void**>(&g_orig_dyld_image_count) },
+        { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),       reinterpret_cast<void**>(&g_orig_dyld_get_image_header) },
+        { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),  reinterpret_cast<void**>(&g_orig_dyld_get_image_vmaddr_slide) },
         { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
         { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   nullptr },
         { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
@@ -288,12 +388,13 @@ void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {
 }
 
 void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
-    uint32_t cnt = _dyld_image_count();
+    uint32_t cnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
     for (uint32_t i = 0; i < cnt; ++i) {
-        const struct mach_header* mh = _dyld_get_image_header(i);
-        const char* name = _dyld_get_image_name(i);
+        const struct mach_header* mh = g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i);
+        const char* name = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
         if (!name || IsSuspiciousImage(name)) continue;
-        RebindInImage(mh, _dyld_get_image_vmaddr_slide(i));
+        intptr_t slide = g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
+        RebindInImage(mh, slide);
     }
 }
 

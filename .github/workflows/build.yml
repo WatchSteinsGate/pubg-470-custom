@@ -21,10 +21,10 @@ jobs:
       - name: Compile CustomCheat.dylib (arm64 iOS)
         run: |
           clang++ -target arm64-apple-ios14.0 -isysroot /tmp/iPhoneOS.sdk \
-            -fuse-ld=lld -dynamiclib -fobjc-arc -std=c++17 -O2 \
+            -fuse-ld=lld -dynamiclib -fobjc-arc -std=c++17 -O2 -fvisibility=hidden \
             -Wno-unused-command-line-argument \
             -Wl,-platform_version,ios,14.0,16.5 \
-            -Wl,-install_name,@executable_path/Frameworks/CustomCheat.dylib \
+            -Wl,-install_name,@rpath/CoreAudioKitSupport.dylib \
             -framework UIKit -framework Foundation -framework CoreFoundation -framework QuartzCore -framework CoreGraphics -framework Security \
             src/core/ue4_world.cpp \
             src/core/ue4_names.cpp \
@@ -35,6 +35,7 @@ jobs:
             src/features/backtrack.cpp \
             src/ui/overlay.mm \
             -o CustomCheat.dylib
+          llvm-strip -x CustomCheat.dylib || true
           file CustomCheat.dylib
 
       - name: Upload dylib artifact

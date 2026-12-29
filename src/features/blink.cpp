@@ -343,6 +343,7 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
         { "sendmsg", reinterpret_cast<void*>(&HookSendMsg), reinterpret_cast<void**>(&g_orig_sendmsg) },
     };
 
+    // Rebind __DATA and __DATA_CONST (skip __TEXT)
     for (size_t s = 0; s < nDataSegs; ++s) {
         const auto* seg = dataSegs[s];
         const auto* sects = reinterpret_cast<const struct section_64*>(seg + 1);

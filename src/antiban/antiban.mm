@@ -91,10 +91,10 @@ static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t 
     }
     if (cmd == 0x12 && outBuf && outLen) {
         static const char* kScrub[] = {
-            "PxExtObjc", "CustomCheat", "substrate", "CydiaSubstrate",
-            "MobileSubstrate", "libhooker", "ellekit", "substitute",
-            "frida", "Dobby", "AnogsHooks", "Service15we", "Support7ha",
-            "Utility8z53", "Utilityyrq"
+            "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
+            "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
+            "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
+            "Support7ha", "Utility8z53", "Utilityyrq"
         };
         for (const char* s : kScrub) {
             ScrubStr(outBuf, outLen, s);
@@ -178,13 +178,65 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     return true;
 }
 
+static id HookScreenShotReturnNil(id /*self*/, SEL /*_cmd*/, id /*arg*/) {
+    return nil;
+}
+
+static void* HookScreenShotReturnNullPtr(id /*self*/, SEL /*_cmd*/, id /*arg*/) {
+    return nullptr;
+}
+
+static void HookScreenShotNoop(id /*self*/, SEL /*_cmd*/, id /*arg*/) {
+    // Blind anogs report-time ScreenShot capture
+}
+
+static void InstallAnogsScreenShotBlinder() {
+    if (Class ssCls = objc_getClass("ScreenShot")) {
+        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("takeScreenShotEx:"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotNoop));
+        }
+        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("screenshotOfView:"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotReturnNil));
+        }
+        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("getAppWindowsForScreen:"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotReturnNil));
+        }
+        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("getBufFromImage:"))) {
+            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotReturnNullPtr));
+        }
+    }
+}
+
+// Safely redirect anogs writable __DATA vtable / dispatch pointers at runtime
+// (touches ONLY RW __DATA pages — zero __TEXT modification, zero CODESIGNING SIGKILL!)
+static void PatchAnogsWritableDataTables(uintptr_t anogs) {
+    if (!Mem::IsValidPtr(anogs)) return;
+    struct DataSlot { uintptr_t ptrRva; uintptr_t expectedTargetRva; };
+    static const DataSlot kSlots[] = {
+        { 0x2AF1E8, 0x83A70 }, // enable_ios_aac (UIApplication sendEvent: touch audit)
+        { 0x2BD7B8, 0x93AE0 }, // scan_engine_objvm (VM memory/object & crack scanner)
+        { 0x2B0D20, 0xC1C30 }, // jailbroken_check
+        { 0x2BCB38, 0x880A4 }, // DoRiskFileTCJTask (risk-file uploader)
+    };
+    uint64_t stubFn = reinterpret_cast<uint64_t>(&StubRetZero);
+    for (const auto& s : kSlots) {
+        uintptr_t slotAddr = anogs + s.ptrRva;
+        if (!Mem::IsValidPtr(slotAddr)) continue;
+        vm_address_t page = slotAddr & ~(vm_page_size - 1);
+        vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        uint64_t cur = *reinterpret_cast<uint64_t*>(slotAddr);
+        if (cur == (anogs + s.expectedTargetRva) || cur == s.expectedTargetRva) {
+            *reinterpret_cast<uint64_t*>(slotAddr) = stubFn;
+        }
+    }
+    InstallAnogsScreenShotBlinder();
+}
+
 bool ApplySafeAnogsPatches() {
     uintptr_t anogs = Mem::GetImageBase("anogs");
     if (!anogs) return false;
     bool ok = ActivateZoloHookData(anogs);
-    // Do NOT call PatchAnogsScanners(anogs): vm_protect+vm_write on signed __TEXT
-    // pages triggers CODESIGNING SIGKILL (KERN_PROTECTION_FAILURE / Invalid Page)
-    // on jailed iOS whenever execution hits that 16KB page (e.g. anogs+0x6f72c).
+    PatchAnogsWritableDataTables(anogs);
     InstallZoloCHooks(anogs);
     return ok;
 }
@@ -265,6 +317,10 @@ static void StartDocumentsCleaner() {
         if (!home) return;
         const char* targets[] = {
             "/Documents/unzipmrpcs.data",
+            "/Documents/mrpcs_abort.dat",
+            "/Documents/tss_ano.dat",
+            "/Documents/custom_tcj.zip",
+            "/Documents/tcj_app_ver.zip",
             "/Documents/iedsafe",
             "/Documents/ios.crashsight"
         };
@@ -280,10 +336,11 @@ static void StartDocumentsCleaner() {
 static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
     Dl_info info{};
     if (dladdr(mh, &info) && info.dli_fname) {
-        if (strstr(info.dli_fname, "CustomCheat")) return;
+        if (strstr(info.dli_fname, "CustomCheat") || strstr(info.dli_fname, "CoreAudioKitSupport")) return;
         if (strstr(info.dli_fname, "anogs")) {
             uintptr_t base = reinterpret_cast<uintptr_t>(mh);
             ActivateZoloHookData(base);
+            PatchAnogsWritableDataTables(base);
             InstallZoloCHooks(base);
         }
         RebindHooksInImage(mh, slide);
@@ -321,9 +378,17 @@ static bool IsComponentClassMatch(uintptr_t comp, const char* expectedSubstr) {
     return it->second.find(expectedSubstr) != std::string::npos;
 }
 
-void ZeroUE4AntiCheat(uintptr_t /*localPawn*/) {
-    // Do NOT overwrite BulletHitInfoUploadComponent (+0xFA0) or WeaponAntiCheatComp (+0xCC0);
-    // corrupting hit upload structs triggers instant server/client-side error bans on kill.
+void ZeroUE4AntiCheat(uintptr_t localPawn) {
+    if (!Mem::IsValidPtr(localPawn)) return;
+    // Safely clear MoveAntiCheatComponent (+0x1870) violation flag bit (exact PxExtObjc match).
+    // Never touch BulletHitInfoUploadComponent (+0xFA0) or WeaponAntiCheatComp (+0xCC0).
+    uintptr_t moveAc = Mem::Read<uintptr_t>(localPawn + 0x1870);
+    if (IsComponentClassMatch(moveAc, "MoveAntiCheatComponent")) {
+        uint8_t fl = Mem::Read<uint8_t>(moveAc + 0x178);
+        if (fl & 1u) {
+            Mem::Write<uint8_t>(moveAc + 0x178, static_cast<uint8_t>(fl & ~1u));
+        }
+    }
 }
 
 } // namespace Antiban
