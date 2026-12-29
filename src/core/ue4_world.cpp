@@ -381,6 +381,19 @@ static CachedActorType ClassifyActor(uintptr_t actor) {
 
 static std::vector<WorldObjectSnapshot> g_cachedWorldObjs;
 static uintptr_t g_lastLevel = 0;
+struct ActorTeamCache {
+    uint32_t tick = 0;
+    int32_t teamId = -1;
+    int32_t campId = -1;
+    bool sameLocal = false;
+};
+static std::unordered_map<uintptr_t, ActorTeamCache> g_teamCache;
+struct ActorVisCache {
+    uint32_t tick = 0;
+    bool isVisible = false;
+    bool boneVisible[B_COUNT] = {};
+};
+static std::unordered_map<uintptr_t, ActorVisCache> g_visCache;
 
 static void ComputeOffscreenArrow(const FVector& worldPos, const FMinimalViewInfo& pov,
     float screenW, float screenH, float radiusCfg, FVector2D& outPos, float& outYawDeg)
@@ -424,17 +437,26 @@ bool CollectWorld(
     const auto& cfg = Config::Get();
     uintptr_t localPawn = GetLocalPawn(world);
     int32_t localTeam = localPawn ? Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID) : Mem::Read<int32_t>(pc + Offsets::PC_TeamOrID);
-    if (localTeam <= 0 && localPawn) {
-        localTeam = Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID2);
+    int32_t localCamp = localPawn ? Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID2) : -1;
+    if (localPawn && localTeam <= 0) {
+        localTeam = UE4Names::GetCharacterTeamID(localPawn);
+        if (localTeam <= 0) localTeam = Mem::Read<int32_t>(pc + Offsets::PC_TeamOrID);
+    }
+    if (localPawn && localCamp <= 0) {
+        localCamp = UE4Names::GetCharacterCampID(localPawn);
     }
     uintptr_t level = Mem::Read<uintptr_t>(world + Offsets::UWorld_PersistentLevel);
     if (level != g_lastLevel) {
         g_cachedWorldObjs.clear();
+        g_teamCache.clear();
+        g_visCache.clear();
         g_lastLevel = level;
     }
+    if (g_teamCache.size() > 256) g_teamCache.clear();
+    if (g_visCache.size() > 256) g_visCache.clear();
 
     bool rescanSlowObjs = ((frameTick & 7u) == 0u);
-    bool wantSlowScan = rescanSlowObjs && (cfg.item.drawItem || cfg.item.drawVehicles || cfg.item.lootBox || cfg.player.grenadeWarning);
+    bool wantSlowScan = rescanSlowObjs && (cfg.item.drawItem || cfg.item.drawVehicles || cfg.item.drawTombBox || cfg.item.drawAirdrop || cfg.player.grenadeWarning);
     if (rescanSlowObjs) g_cachedWorldObjs.clear();
 
     std::vector<uintptr_t> actors;
@@ -462,9 +484,21 @@ bool CollectWorld(
             float hpMax = Mem::Read<float>(actor + Offsets::Char_HealthMax);
             if (hpMax <= 1.0f) hpMax = 100.0f;
 
+            // Check both TeamID (0x990) AND CampID (0x9A8) like PxExtObjc + authoritative IsSameTeamWithLocal for WOW modes
             int32_t team = Mem::Read<int32_t>(actor + Offsets::Char_TeamID);
-            if (team <= 0) team = Mem::Read<int32_t>(actor + Offsets::Char_TeamID2);
-            bool isTeammate = (localTeam > 0 && team == localTeam);
+            int32_t camp = Mem::Read<int32_t>(actor + Offsets::Char_TeamID2);
+            auto& tc = g_teamCache[actor];
+            if (tc.tick == 0 || (frameTick - tc.tick) >= 32u) {
+                tc.tick = frameTick ? frameTick : 1;
+                tc.teamId = (team > 0) ? team : UE4Names::GetCharacterTeamID(actor);
+                tc.campId = (camp > 0) ? camp : UE4Names::GetCharacterCampID(actor);
+                tc.sameLocal = UE4Names::IsSameTeamWithLocal(actor);
+            }
+            if (team <= 0) team = tc.teamId;
+            if (camp <= 0) camp = tc.campId;
+            bool isTeammate = tc.sameLocal ||
+                              (localTeam > 0 && team > 0 && team == localTeam) ||
+                              (localCamp > 0 && camp > 0 && camp == localCamp);
             if (isTeammate && !cfg.player.showTeammates) continue;
 
             PlayerSnapshot snap;
@@ -514,13 +548,19 @@ bool CollectWorld(
 
             if (needBones && snap.onScreen && snap.distanceMeters <= 250.0f) {
                 int validCnt = 0;
-                for (int b = 0; b < B_COUNT; ++b) {
+                // Reuse already-fetched Head bone instead of calling GetBonePos("Head") twice
+                if (headOk) {
+                    snap.bones[B_HEAD] = headWorld;
+                    snap.screenBones[B_HEAD] = snap.screenHead;
+                    snap.bonesScreenOk[B_HEAD] = true;
+                    validCnt = 1;
+                }
+                for (int b = 1; b < B_COUNT; ++b) {
                     if (!cfg.player.bone && b > B_PELVIS) break;
                     float vec[3]{};
                     if (UE4Names::GetBoneWorldPos(actor, kBoneNames[b], vec)) {
                         snap.bones[b] = { vec[0], vec[1], vec[2] };
                         snap.bonesScreenOk[b] = WorldToScreen(snap.bones[b], pov, screenW, screenH, snap.screenBones[b]);
-                        if (b == B_HEAD && snap.bonesScreenOk[b]) snap.screenHead = snap.screenBones[b];
                         validCnt++;
                     }
                 }
@@ -538,24 +578,34 @@ bool CollectWorld(
             }
 
             if (needVis && snap.onScreen && snap.distanceMeters <= 250.0f) {
-                float start[3] = { pov.Location.X, pov.Location.Y, pov.Location.Z };
-                bool anyBoneVis = false;
-                bool usedTrace = false;
-                int boneLimit = snap.bonesValid ? B_COUNT : 4;
-                for (int b = 0; b < boneLimit; ++b) {
-                    if (!snap.bonesScreenOk[b]) continue;
-                    float end[3] = { snap.bones[b].X, snap.bones[b].Y, snap.bones[b].Z };
-                    bool bv = UE4Names::IsPointVisible(world, localPawn, actor, start, end);
-                    snap.boneVisible[b] = bv;
-                    if (bv) anyBoneVis = true;
-                    usedTrace = true;
+                // Keep exact per-bone LineTraceSingle visibility, refreshed every 3rd frame (20Hz, staggered per actor)
+                // so main thread doesn't run 16*N UE4 physics raycasts every single 16ms frame.
+                auto& vc = g_visCache[actor];
+                uint32_t stagger = static_cast<uint32_t>((actor >> 6) & 3u);
+                bool refreshVis = (vc.tick == 0) || (((frameTick + stagger) & 3u) == 0u);
+                if (refreshVis) {
+                    vc.tick = frameTick ? frameTick : 1;
+                    float start[3] = { pov.Location.X, pov.Location.Y, pov.Location.Z };
+                    bool anyBoneVis = false;
+                    bool usedTrace = false;
+                    int boneLimit = snap.bonesValid ? B_COUNT : 4;
+                    for (int b = 0; b < boneLimit; ++b) {
+                        if (!snap.bonesScreenOk[b]) { vc.boneVisible[b] = false; continue; }
+                        float end[3] = { snap.bones[b].X, snap.bones[b].Y, snap.bones[b].Z };
+                        bool bv = UE4Names::IsPointVisible(world, localPawn, actor, start, end);
+                        vc.boneVisible[b] = bv;
+                        if (bv) anyBoneVis = true;
+                        usedTrace = true;
+                    }
+                    if (usedTrace) {
+                        vc.isVisible = anyBoneVis;
+                    } else {
+                        vc.isVisible = UE4Names::LineOfSightTo(pc, actor);
+                        for (int b = 0; b < B_COUNT; ++b) vc.boneVisible[b] = vc.isVisible;
+                    }
                 }
-                if (usedTrace) {
-                    snap.isVisible = anyBoneVis;
-                } else {
-                    snap.isVisible = UE4Names::LineOfSightTo(pc, actor);
-                    for (int b = 0; b < B_COUNT; ++b) snap.boneVisible[b] = snap.isVisible;
-                }
+                snap.isVisible = vc.isVisible;
+                for (int b = 0; b < B_COUNT; ++b) snap.boneVisible[b] = vc.boneVisible[b];
             }
 
             if (cfg.player.arrow360 && !snap.onScreen && !snap.isTeammate) {
@@ -585,12 +635,19 @@ bool CollectWorld(
                 if (!FilterAndLabelItem(id, cfg.item, obj.label, sizeof(obj.label), obj.colorHex)) continue;
                 obj.kind = OBJ_ITEM; obj.itemOrVehId = id;
                 g_cachedWorldObjs.push_back(obj);
-            } else if (ctype == CA_TOMBBOX && cfg.item.lootBox && obj.distanceMeters <= cfg.item.itemDistance) {
+            } else if (ctype == CA_TOMBBOX) {
                 uint8_t bt = Mem::Read<uint8_t>(actor + Offsets::TombBox_Type);
-                std::snprintf(obj.label, sizeof(obj.label), "%s", bt == 7 ? "LootBox" : (bt == 1 ? "Airdrop" : "TombBox"));
-                obj.kind = (bt == 1) ? OBJ_AIRDROP : OBJ_TOMBBOX; obj.colorHex = 0xFFFFD54F;
-                g_cachedWorldObjs.push_back(obj);
-            } else if (ctype == CA_AIRDROP && cfg.item.lootBox && obj.distanceMeters <= 300.0f) {
+                bool isDrop = (bt == 1);
+                if (isDrop && cfg.item.drawAirdrop && obj.distanceMeters <= 300.0f) {
+                    std::snprintf(obj.label, sizeof(obj.label), "Airdrop");
+                    obj.kind = OBJ_AIRDROP; obj.colorHex = 0xFFFF7043;
+                    g_cachedWorldObjs.push_back(obj);
+                } else if (!isDrop && cfg.item.drawTombBox && obj.distanceMeters <= cfg.item.itemDistance) {
+                    std::snprintf(obj.label, sizeof(obj.label), "%s", bt == 7 ? "LootBox" : "TombBox");
+                    obj.kind = OBJ_TOMBBOX; obj.colorHex = 0xFFFFD54F;
+                    g_cachedWorldObjs.push_back(obj);
+                }
+            } else if (ctype == CA_AIRDROP && cfg.item.drawAirdrop && obj.distanceMeters <= 300.0f) {
                 std::snprintf(obj.label, sizeof(obj.label), "Airdrop");
                 obj.kind = OBJ_AIRDROP; obj.colorHex = 0xFFFF7043;
                 g_cachedWorldObjs.push_back(obj);

@@ -32,6 +32,9 @@ int32_t GetWeaponID(uintptr_t weapon);
 bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor);
 bool IsLocallyControlled(uintptr_t pawn);
 uintptr_t GetPawnController(uintptr_t pawn);
+bool IsSameTeamWithLocal(uintptr_t character);
+int32_t GetCharacterTeamID(uintptr_t character);
+int32_t GetCharacterCampID(uintptr_t character);
 bool IsPointVisible(uintptr_t worldCtx, uintptr_t localPawn, uintptr_t targetActor,
                     const float start[3], const float end[3]);
 

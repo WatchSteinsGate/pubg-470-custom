@@ -123,11 +123,11 @@ void WarmupNameAndObjectCaches() {
     g_warmedUp = true;
 
     static const char* kBones[] = {
-        "Head", "neck_01", "pelvis", "upperarm_r", "lowerarm_r", "hand_r",
+        "Head", "neck_01", "spine_02", "pelvis", "upperarm_r", "lowerarm_r", "hand_r",
         "upperarm_l", "lowerarm_l", "hand_l", "thigh_r", "calf_r", "foot_r",
         "thigh_l", "calf_l", "foot_l"
     };
-    int32_t remBones = 15;
+    int32_t remBones = 16;
     for (int32_t c = 0; c < 64 && remBones > 0; ++c) {
         uintptr_t chunk = Mem::Read<uintptr_t>(gnames + static_cast<uintptr_t>(c) * 8);
         if (!Mem::IsValidPtr(chunk)) break;
@@ -168,6 +168,9 @@ void WarmupNameAndObjectCaches() {
         "Function Engine.Controller.K2_GetPawn",
         "Function Engine.Pawn.IsLocallyControlled",
         "Function Engine.Pawn.GetController",
+        "Function ShadowTrackerExtra.STExtraBaseCharacter.IsSameTeamWithLocal",
+        "Function Gameplay.UAECharacter.GetTeamID",
+        "Function Gameplay.UAECharacter.GetCampID",
         "Function Engine.KismetSystemLibrary.LineTraceSingle",
         "KismetSystemLibrary /Script/Engine.Default__KismetSystemLibrary"
     };
@@ -180,6 +183,7 @@ void WarmupNameAndObjectCaches() {
         "OnRep_ItemListNet", "NotifyItemUpdated",
         "K2_GetActorLocation", "K2_GetPawn",
         "IsLocallyControlled", "GetController",
+        "IsSameTeamWithLocal", "GetTeamID", "GetCampID",
         "LineTraceSingle", "Default__KismetSystemLibrary"
     };
 
@@ -352,6 +356,40 @@ uintptr_t GetPawnController(uintptr_t pawn) {
     uintptr_t ret = 0;
     ProcessEvent(pawn, s_fn, &ret);
     return ret;
+}
+
+bool IsSameTeamWithLocal(uintptr_t character) {
+    if (!Mem::IsValidPtr(character)) return false;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraBaseCharacter.IsSameTeamWithLocal");
+    if (!s_fn) return false;
+    uint8_t ret[16]{};
+    ProcessEvent(character, s_fn, ret);
+    return (ret[0] & 1) != 0;
+}
+
+int32_t GetCharacterTeamID(uintptr_t character) {
+    if (!Mem::IsValidPtr(character)) return -1;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function Gameplay.UAECharacter.GetTeamID");
+    if (s_fn) {
+        int32_t ret[4]{};
+        ProcessEvent(character, s_fn, ret);
+        if (ret[0] > 0) return ret[0];
+    }
+    return Mem::Read<int32_t>(character + Offsets::Char_TeamID);
+}
+
+int32_t GetCharacterCampID(uintptr_t character) {
+    if (!Mem::IsValidPtr(character)) return -1;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function Gameplay.UAECharacter.GetCampID");
+    if (s_fn) {
+        int32_t ret[4]{};
+        ProcessEvent(character, s_fn, ret);
+        if (ret[0] > 0) return ret[0];
+    }
+    return Mem::Read<int32_t>(character + Offsets::Char_TeamID2);
 }
 
 namespace {

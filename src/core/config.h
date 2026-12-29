@@ -23,6 +23,8 @@ struct PlayerEspConfig {
 
 struct ItemEspConfig {
     bool drawItem = false;
+    bool drawTombBox = false;
+    bool drawAirdrop = false;
     bool drawVehicles = false;
 
     // 30 Item categories (matches Zolo 1:1)
@@ -55,7 +57,7 @@ struct ItemEspConfig {
     bool bagLv3 = true;
     bool helmetLv3 = true;
     bool vestLv3 = true;
-    bool lootBox = true;
+    bool lootBox = false;
 
     // 27 Vehicle toggles (matches Zolo 1:1)
     bool veh[27] = {

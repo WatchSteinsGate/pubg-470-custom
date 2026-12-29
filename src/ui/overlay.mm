@@ -228,6 +228,7 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
 @property (nonatomic, strong) NSMutableArray<UIButton *> *skinPickBtns;
 @property (nonatomic, assign) BOOL panelVisible;
 @property (nonatomic, assign) uint32_t frameTick;
+@property (nonatomic, assign) int prevLblCount;
 @end
 
 @implementation UISceneOverlayHostView
@@ -272,15 +273,13 @@ static UIColor* ColTextSub() { return [UIColor colorWithWhite:0.58f alpha:1.0f];
         _aimFovLayer    = [self makeShapeLayer:[UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:0.85f].CGColor width:1.1f];
 
         _textPool = [NSMutableArray array];
-        for (int i = 0; i < 256; ++i) {
+        for (int i = 0; i < 128; ++i) {
             UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectZero];
             lbl.font = [UIFont boldSystemFontOfSize:10.0f];
             lbl.textColor = [UIColor whiteColor];
             lbl.textAlignment = NSTextAlignmentCenter;
-            lbl.layer.shadowColor = [UIColor blackColor].CGColor;
-            lbl.layer.shadowOpacity = 0.9f;
-            lbl.layer.shadowRadius = 1.0f;
-            lbl.layer.shadowOffset = CGSizeMake(0.8f, 0.8f);
+            lbl.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.9f];
+            lbl.shadowOffset = CGSizeMake(0.8f, 0.8f);
             lbl.hidden = YES;
             [_espCanvas addSubview:lbl];
             [_textPool addObject:lbl];
@@ -619,6 +618,8 @@ typedef void (^CycleBlock)(int idx);
     auto& it = Config::Get().item;
     CGFloat y = 8.0f;
     y = [self addToggleRow:p y:y title:@"Draw Items" sub:@"Show ground loot" on:it.drawItem cb:^(BOOL v){ Config::Get().item.drawItem = v; }];
+    y = [self addToggleRow:p y:y title:@"Draw TombBox / LootBox" sub:@"Show player death crates (OFF by default)" on:it.drawTombBox cb:^(BOOL v){ Config::Get().item.drawTombBox = v; }];
+    y = [self addToggleRow:p y:y title:@"Draw Airdrop" sub:@"Show airdrop crates (OFF by default)" on:it.drawAirdrop cb:^(BOOL v){ Config::Get().item.drawAirdrop = v; }];
     y = [self addSliderRow:p y:y title:@"Item Distance" min:50 max:200 val:it.itemDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.itemDistance = v; }];
     y = [self addToggleRow:p y:y title:@"Assault Rifles" sub:@"AR" on:it.ar cb:^(BOOL v){ Config::Get().item.ar = v; }];
     y = [self addToggleRow:p y:y title:@"SR / DMR" sub:@"Sniper & DMR" on:it.srDmr cb:^(BOOL v){ Config::Get().item.srDmr = v; }];
@@ -649,7 +650,6 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Backpack Lv3" sub:nil on:it.bagLv3 cb:^(BOOL v){ Config::Get().item.bagLv3 = v; }];
     y = [self addToggleRow:p y:y title:@"Helmet Lv3" sub:nil on:it.helmetLv3 cb:^(BOOL v){ Config::Get().item.helmetLv3 = v; }];
     y = [self addToggleRow:p y:y title:@"Vest Lv3" sub:nil on:it.vestLv3 cb:^(BOOL v){ Config::Get().item.vestLv3 = v; }];
-    y = [self addToggleRow:p y:y title:@"Loot Box & Airdrop" sub:nil on:it.lootBox cb:^(BOOL v){ Config::Get().item.lootBox = v; }];
 
     y = [self addToggleRow:p y:y title:@"Draw Vehicles" sub:@"Show vehicles" on:it.drawVehicles cb:^(BOOL v){ Config::Get().item.drawVehicles = v; }];
     y = [self addSliderRow:p y:y title:@"Vehicle Distance" min:50 max:300 val:it.vehicleDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.vehicleDistance = v; }];
@@ -896,6 +896,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
 }
 
 - (void)onFrame {
+    Mem::BeginFrame();
     const auto& cfg = Config::Get();
     _frameTick++;
     float W = self.bounds.size.width;
@@ -944,10 +945,16 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     auto pushLabel = [&](float x, float y, float lw, float lh, NSString *text, UIColor *col) {
         if (lblIdx >= (int)_textPool.count) return;
         UILabel *l = _textPool[lblIdx++];
-        l.frame = CGRectMake(x - lw * 0.5f, y, lw, lh);
-        l.text = text;
-        l.textColor = col;
-        l.hidden = NO;
+        CGFloat nx = floorf((x - lw * 0.5f) * 2.0f) * 0.5f;
+        CGFloat ny = floorf(y * 2.0f) * 0.5f;
+        CGRect cur = l.frame;
+        if (fabs(cur.origin.x - nx) > 0.5f || fabs(cur.origin.y - ny) > 0.5f ||
+            cur.size.width != lw || cur.size.height != lh) {
+            l.frame = CGRectMake(nx, ny, lw, lh);
+        }
+        if (![l.text isEqualToString:text]) l.text = text;
+        if (l.textColor != col) l.textColor = col;
+        if (l.hidden) l.hidden = NO;
     };
 
     if (hasWorld && cfg.player.enabled) {
@@ -1077,7 +1084,8 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    for (int i = lblIdx; i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
+    for (int i = lblIdx; i < _prevLblCount && i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
+    _prevLblCount = lblIdx;
     _espBoxLayer.path    = boxPath;
     _espBoxOccLayer.path = boxOccPath;
     _espLineLayer.path   = linePath;
