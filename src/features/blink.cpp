@@ -8,6 +8,7 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <dispatch/dispatch.h>
+#include <time.h>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -208,11 +209,20 @@ static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
 
 static void FlushQueuedPacketsAsync(std::deque<QueuedPacket>&& batch) {
     if (batch.empty()) return;
+    bool paced = Config::Get().blink.pacedFlush;
+    float pps = Config::Get().blink.flushRatePps;
+    if (pps < 30.0f) pps = 30.0f;
+    if (pps > 300.0f) pps = 300.0f;
+    // Pace at ~2 packets per micro-burst so UE4 server's CharacterMovement speed/timestamp
+    // validator accepts the replay instead of snapping/rubberbanding the client back.
+    uint64_t burstDelayNs = static_cast<uint64_t>((2.0 / static_cast<double>(pps)) * 1e9);
+
     auto* heapBatch = new std::deque<QueuedPacket>(std::move(batch));
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         g_flushing.store(true, std::memory_order_release);
         SendToFn fnSendTo = g_orig_sendto ? g_orig_sendto : &sendto;
         SendFn   fnSend   = g_orig_send   ? g_orig_send   : &send;
+        size_t sentInBurst = 0;
         for (const auto& pkt : *heapBatch) {
             if (pkt.sockfd < 0 || pkt.payload.empty()) continue;
             if (pkt.kind == QueuedPacket::Kind::SendTo && pkt.destLen > 0) {
@@ -220,6 +230,13 @@ static void FlushQueuedPacketsAsync(std::deque<QueuedPacket>&& batch) {
                          reinterpret_cast<const sockaddr*>(&pkt.destAddr), pkt.destLen);
             } else {
                 fnSend(pkt.sockfd, pkt.payload.data(), pkt.payload.size(), pkt.flags);
+            }
+            if (paced && ++sentInBurst >= 2) {
+                sentInBurst = 0;
+                struct timespec ts;
+                ts.tv_sec = static_cast<time_t>(burstDelayNs / 1000000000ULL);
+                ts.tv_nsec = static_cast<long>(burstDelayNs % 1000000000ULL);
+                nanosleep(&ts, nullptr);
             }
         }
         g_flushing.store(false, std::memory_order_release);
@@ -397,8 +414,23 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
 
     float maxSec = Config::Get().blink.maxDurationSec;
     if (maxSec > 0.5f && elapsed >= maxSec) {
-        // Auto-flush before server times out the UDP connection
+        // Auto-flush before server times out or rubberbands the UDP connection
         SetActive(false, currentWorldPos);
+        return;
+    }
+
+    float maxDistM = Config::Get().blink.maxDistanceM;
+    if (maxDistM > 2.0f) {
+        FVector anchor{};
+        {
+            std::lock_guard<std::mutex> lk(g_stateMtx);
+            anchor = g_anchorPos;
+        }
+        float movedM = anchor.DistToMeters(currentWorldPos);
+        if (movedM >= maxDistM) {
+            // Auto-flush before exceeding server movement-delta rubberband threshold
+            SetActive(false, currentWorldPos);
+        }
     }
 }
 

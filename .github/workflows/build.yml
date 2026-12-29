@@ -32,6 +32,7 @@ jobs:
             src/antiban/zolo_hooks.cpp \
             src/features/features.mm \
             src/features/blink.cpp \
+            src/features/backtrack.cpp \
             src/ui/overlay.mm \
             -o CustomCheat.dylib
           file CustomCheat.dylib

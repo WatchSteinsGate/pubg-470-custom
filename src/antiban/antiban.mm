@@ -5,6 +5,7 @@
 #include "../core/safe_mem.h"
 #include "../core/ue4_names.h"
 #include "../features/blink.h"
+#include "../features/backtrack.h"
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <libkern/OSCacheControl.h>
@@ -288,6 +289,7 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         RebindHooksInImage(mh, slide);
         if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
             Blink::RebindInImage(mh, slide);
+            Backtrack::RebindInImage(mh, slide);
         }
     }
 }
@@ -297,6 +299,7 @@ void InitOnLoad() {
     std::call_once(once, []() {
         ApplySafeAnogsPatches();
         Blink::InitHooks();
+        Backtrack::InitHooks();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         InstallObjCSpoofers();
         StartDocumentsCleaner();

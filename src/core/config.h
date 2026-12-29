@@ -131,7 +131,7 @@ struct CustomTouchAimConfig {
     float smooth = 5.5f;      // 1.5..15.0
     float maxStepPx = 18.0f;  // 2..35 px/frame
     float recoilPull = 0.0f;  // 0..8 px/frame while firing
-    float predScale = 0.35f;  // 0..1.5 velocity prediction
+    float predScale = 0.75f;  // 0..1.5 velocity prediction
     float deadzone = 2.0f;    // 0..10 px
     bool humanize = true;     // ramp + organic curve + bone scatter
     bool autoCalib = true;    // closed-loop per-scope sensitivity gain
@@ -142,7 +142,22 @@ struct CustomTouchAimConfig {
 struct BlinkConfig {
     bool showBubble = false;       // shows floating Blink bubble on screen (OFF by default)
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
-    float maxDurationSec = 7.0f;   // auto-flush safety timer (seconds) so server does not disconnect
+    bool pacedFlush = true;        // drip-feed queued packets on release to prevent server rubberbanding
+    float maxDurationSec = 4.0f;   // auto-flush safety timer (seconds) so server does not rubberband/disconnect
+    float maxDistanceM = 28.0f;    // auto-flush distance cap (meters) from anchor to prevent snapback
+    float flushRatePps = 90.0f;    // paced flush rate (packets/sec) when pacedFlush is enabled
+};
+
+struct BacktrackConfig {
+    bool enabled = false;          // incoming UDP packet delay (LiquidBounce-style Backtrack)
+    bool showBubble = false;       // optional floating quick-toggle pill
+    bool drawGhost = true;         // render lagged backtrack indicator on delayed targets
+    bool triggerOnADS = false;     // in Combat mode, also activate while ADS (not just firing)
+    int mode = 0;                  // 0=Combat (Fire), 1=Range, 2=Always
+    float delayMs = 140.0f;        // incoming packet hold latency (30..450ms)
+    float maxRangeM = 65.0f;       // target distance range to engage backtrack (m)
+    float sustainMs = 650.0f;      // keep delaying for X ms after last shot
+    float maxHoldSec = 2.8f;       // brief auto-flush cooldown cap to prevent server timeout
 };
 
 struct CheatConfig {
@@ -156,6 +171,7 @@ struct CheatConfig {
     SkinModConfig skin;
     CustomTouchAimConfig custom;
     BlinkConfig blink;
+    BacktrackConfig backtrack;
 };
 
 inline CheatConfig& Get() {

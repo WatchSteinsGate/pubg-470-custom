@@ -486,37 +486,82 @@ static WeaponBallistics GetWeaponBallistics(uintptr_t localPawn) {
     return wb;
 }
 
-// Two-pass ballistic intercept solver with PUBG sight zeroing:
-// PUBG scopes are zeroed at zeroDistM (typically 100m), meaning the barrel is already angled up
-// so drop at <= zeroDistM is ~0; applying raw 0.5*g*t^2 below 100m causes shots to fly OVER the head!
+static FVector GetActorVelocityRobust(uintptr_t actor) {
+    FVector v{};
+    if (!Mem::IsValidPtr(actor)) return v;
+    uintptr_t movComp = Mem::Read<uintptr_t>(actor + Offsets::Char_MovementComp);
+    if (Mem::IsValidPtr(movComp)) {
+        v = Mem::Read<FVector>(movComp + Offsets::CharMove_Velocity);
+    }
+    float magSq = v.X * v.X + v.Y * v.Y + v.Z * v.Z;
+    if (magSq < 1.0f || magSq > 36000000.0f) {
+        float gv[3]{};
+        if (UE4Names::GetActorVelocity(actor, gv)) {
+            v = { gv[0], gv[1], gv[2] };
+            magSq = v.X * v.X + v.Y * v.Y + v.Z * v.Z;
+        }
+    }
+    if (magSq < 1.0f || magSq > 36000000.0f) {
+        uintptr_t veh = UE4Names::GetCurrentVehicle(actor);
+        if (veh) {
+            float vv[3]{};
+            if (UE4Names::GetActorVelocity(veh, vv)) {
+                v = { vv[0], vv[1], vv[2] };
+                magSq = v.X * v.X + v.Y * v.Y + v.Z * v.Z;
+            }
+        }
+    }
+    if (magSq > 36000000.0f || std::isnan(v.X) || std::isnan(v.Y) || std::isnan(v.Z)) {
+        return FVector{};
+    }
+    return v;
+}
+
+// Three-pass ballistic intercept solver with shooter-motion compensation & calibrated PUBG drop:
+// 1. Compensates own movement velocity (strafing / running / drive-by) for frame+touch latency so
+//    moving+shooting stays locked onto the target instead of dragging behind.
+// 2. Uses realistic PUBG bullet drop above sight zeroing distance without over-leading distant targets.
 static FVector SolveBallisticIntercept(
-    const FVector& origin, const FVector& targetPos, const FVector& targetVel,
+    const FVector& origin, const FVector& shooterVel,
+    const FVector& targetPos, const FVector& targetVel,
     const WeaponBallistics& wb, float leadScale, float dropScale)
 {
     float spd = (wb.speedCm >= 20000.0f) ? wb.speedCm : 80000.0f;
+    // Project own muzzle forward ~1.5 frames (25ms) for touch-to-fire latency while strafing/moving
+    constexpr float kShooterLatencySec = 0.025f;
+    FVector effOrigin = {
+        origin.X + shooterVel.X * kShooterLatencySec,
+        origin.Y + shooterVel.Y * kShooterLatencySec,
+        origin.Z + shooterVel.Z * kShooterLatencySec
+    };
+
     FVector aim = targetPos;
     float t = 0.0f;
     float distM = 0.0f;
-    for (int iter = 0; iter < 2; ++iter) {
-        float dx = aim.X - origin.X;
-        float dy = aim.Y - origin.Y;
-        float dz = aim.Z - origin.Z;
+    for (int iter = 0; iter < 3; ++iter) {
+        float dx = aim.X - effOrigin.X;
+        float dy = aim.Y - effOrigin.Y;
+        float dz = aim.Z - effOrigin.Z;
         float distCm = std::sqrtf(dx * dx + dy * dy + dz * dz);
         distM = distCm * 0.01f;
-        float dragFactor = 1.0f + (distM > 80.0f ? (distM - 80.0f) * wb.dragPerM : 0.0f);
+        float dragFactor = 1.0f + (distM > 100.0f ? (distM - 100.0f) * (wb.dragPerM * 0.50f) : 0.0f);
         t = (distCm / spd) * dragFactor;
         float leadT = t * leadScale;
-        aim.X = targetPos.X + targetVel.X * leadT;
-        aim.Y = targetPos.Y + targetVel.Y * leadT;
-        aim.Z = targetPos.Z + targetVel.Z * leadT;
+        // Compensate target velocity during bullet flight + own pre-fire lateral parallax shift
+        float selfComp = kShooterLatencySec + ((distM < 60.0f) ? (t * 0.35f) : (t * 0.15f));
+        aim.X = targetPos.X + targetVel.X * leadT - shooterVel.X * selfComp;
+        aim.Y = targetPos.Y + targetVel.Y * leadT - shooterVel.Y * selfComp;
+        aim.Z = targetPos.Z + targetVel.Z * leadT - shooterVel.Z * kShooterLatencySec;
     }
-    // Zeroing-corrected drop: only add residual drop ABOVE weapon zeroing distance (prevents overthrowing!)
+
+    // Calibrated zeroing-corrected gravity drop:
+    // PUBG sights are zeroed at zeroDistM (100m rifles/snipers, 50m SMGs).
     if (dropScale > 0.0f && distM > wb.zeroDistM) {
         float tZero = (wb.zeroDistM * 100.0f) / spd;
-        float gEff = 980.0f * wb.gravityScale;
-        // Drop relative to the zeroed sight line: 0.5*g*(t^2 - t*tZero)
+        float gEff = 980.0f * wb.gravityScale * 0.55f;
         float netDropCm = 0.5f * gEff * (t * t - t * tZero);
         if (netDropCm > 0.0f) {
+            if (netDropCm > 420.0f) netDropCm = 420.0f;
             aim.Z += netDropCm * dropScale;
         }
     }
@@ -614,7 +659,8 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     if (!bestP) return out;
 
     WeaponBallistics wb = GetWeaponBallistics(localPawn);
-    FVector predWorld = SolveBallisticIntercept(pov.Location, bestBone3D, bestP->velocity, wb, 1.0f, 1.0f);
+    FVector myVel = GetActorVelocityRobust(localPawn);
+    FVector predWorld = SolveBallisticIntercept(pov.Location, myVel, bestBone3D, bestP->velocity, wb, 1.0f, 1.0f);
     if (aim.distRecoilComp && isFiring) {
         predWorld.Z -= bestP->distanceMeters * aim.recoilValue;
     }
@@ -709,15 +755,17 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
 
     int curBucket = fovBucket(pov.FOV);
     float clampedFov = (pov.FOV > 6.0f) ? pov.FOV : 6.0f;
-    float basePxPerDeg = 4.8f * (80.0f / clampedFov);
+    // PUBG Mobile scoped touch sensitivity scales roughly with sqrt(80/FOV), NOT linear (80/FOV).
+    // Linear 80/FOV over-amplifies 4x/6x/8x by 2x-3x, causing long-range overthrow/oscillation.
+    float basePxPerDeg = 4.6f * std::sqrtf(80.0f / clampedFov);
 
-    if (ca.autoCalib && s_hadPrevInj && s_prevBucket == curBucket && std::fabsf(s_prevInjDx) > 1.2f) {
+    if (ca.autoCalib && s_hadPrevInj && s_prevBucket == curBucket && std::fabsf(s_prevInjDx) > 0.9f) {
         float actualYawDelta = WrapAngle180(pov.Rotation.Yaw - s_prevYaw);
-        if (std::fabsf(actualYawDelta) > 0.05f && (actualYawDelta * s_prevInjDx) > 0.0f) {
+        if (std::fabsf(actualYawDelta) > 0.03f && (actualYawDelta * s_prevInjDx) > 0.0f) {
             float measuredPxPerDeg = std::fabsf(s_prevInjDx / actualYawDelta);
             float targetGain = measuredPxPerDeg / basePxPerDeg;
-            if (targetGain > 0.35f && targetGain < 2.6f) {
-                s_scopeGain[curBucket] = s_scopeGain[curBucket] * 0.90f + targetGain * 0.10f;
+            if (targetGain > 0.25f && targetGain < 4.0f) {
+                s_scopeGain[curBucket] = s_scopeGain[curBucket] * 0.82f + targetGain * 0.18f;
             }
         }
     }
@@ -816,7 +864,8 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     if (lrAlpha > 0.0f && leadMult < 1.0f) {
         leadMult = leadMult + (1.0f - leadMult) * lrAlpha;
     }
-    FVector predWorld = SolveBallisticIntercept(pov.Location, targetBone3D, target->velocity, wb, leadMult, lrAlpha);
+    FVector myVel = GetActorVelocityRobust(localPawn);
+    FVector predWorld = SolveBallisticIntercept(pov.Location, myVel, targetBone3D, target->velocity, wb, leadMult, lrAlpha);
     // Attenuate random scatter at long range so shots don't miss a tiny distant hitbox
     float scatterScale = ca.humanize ? (1.0f - 0.85f * lrAlpha) : 0.0f;
     predWorld.X += s_scatterX * scatterScale;
@@ -851,32 +900,33 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     float errX = predScreen.X - cx;
     float errY = predScreen.Y - cy;
     float errMag = std::hypotf(errX, errY);
-    // Shrink deadzone at long range so distant targets stay centered instead of stopping 2px off-target
-    float effDeadzone = (lrAlpha > 0.0f) ? (ca.deadzone * (1.0f - 0.75f * lrAlpha)) : ca.deadzone;
+    // Shrink deadzone at long range so distant targets stay centered instead of stopping off-target
+    float effDeadzone = (lrAlpha > 0.0f) ? (ca.deadzone * (1.0f - 0.82f * lrAlpha)) : ca.deadzone;
     if (errMag > effDeadzone) {
         // Ease-out near target + initial acquisition ramp on new lock
-        float ramp = (errMag < 18.0f) ? (0.55f + 0.45f * (errMag / 18.0f)) : 1.0f;
-        if (ca.humanize && s_lockFrames <= 5) {
-            ramp *= (0.35f + 0.13f * static_cast<float>(s_lockFrames));
+        float ramp = (errMag < 16.0f) ? (0.60f + 0.40f * (errMag / 16.0f)) : 1.0f;
+        if (ca.humanize && s_lockFrames <= 4) {
+            ramp *= (0.45f + 0.14f * static_cast<float>(s_lockFrames));
         }
-        float speedJitter = ca.humanize ? (0.93f + (static_cast<float>(arc4random_uniform(141)) / 1000.0f)) : 1.0f;
-        // At long range / scoped zoom, raise effective smoothing floor and damp near-target gain to prevent overthrowing
+        float speedJitter = ca.humanize ? (0.94f + (static_cast<float>(arc4random_uniform(121)) / 1000.0f)) : 1.0f;
+        // At long range / scoped zoom, damp micro-jitter gently without making tracking sluggish
         float effSmooth = smooth;
         if (lrAlpha > 0.0f) {
-            float minLrSmooth = (pov.FOV < 22.0f) ? 6.5f : 4.5f;
-            float targetSmooth = smooth + (minLrSmooth > smooth ? (minLrSmooth - smooth) * lrAlpha : 0.0f);
-            effSmooth = targetSmooth;
-            if (errMag < 14.0f) {
-                ramp *= (0.45f + 0.55f * (errMag / 14.0f));
+            float minLrSmooth = (pov.FOV < 22.0f) ? 4.2f : 3.2f;
+            if (effSmooth < minLrSmooth) {
+                effSmooth = smooth + (minLrSmooth - smooth) * lrAlpha;
+            }
+            if (errMag < 8.0f) {
+                ramp *= (0.65f + 0.35f * (errMag / 8.0f));
             }
         }
         float sx = (dYaw * pxPerDeg / effSmooth) * ca.xSpeed * ramp * speedJitter;
         float sy = (-dPitch * pxPerDeg / effSmooth) * ca.ySpeed * ramp * speedJitter;
 
-        // Hard anti-overshoot clamp at long range: never step past 65% of remaining pixel error on either axis
+        // Hard anti-overshoot clamp at long range: never step past 75% of remaining pixel error on either axis
         if (lrAlpha > 0.0f) {
-            float maxAxisX = std::fabsf(errX) * 0.65f + 0.35f;
-            float maxAxisY = std::fabsf(errY) * 0.65f + 0.35f;
+            float maxAxisX = std::fabsf(errX) * 0.75f + 0.40f;
+            float maxAxisY = std::fabsf(errY) * 0.75f + 0.40f;
             if (std::fabsf(sx) > maxAxisX) sx = (sx > 0.0f ? maxAxisX : -maxAxisX);
             if (std::fabsf(sy) > maxAxisY) sy = (sy > 0.0f ? maxAxisY : -maxAxisY);
         }
@@ -893,7 +943,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         if (isFiring && ca.recoilPull > 0.0f) {
             sy += ca.recoilPull * (isADS ? 0.55f : 0.40f);
         }
-        float effMaxStep = (lrAlpha > 0.0f) ? fminf(ca.maxStepPx, 10.0f + (ca.maxStepPx - 10.0f) * (1.0f - 0.6f * lrAlpha)) : ca.maxStepPx;
+        float effMaxStep = (lrAlpha > 0.0f) ? fminf(ca.maxStepPx, 12.0f + (ca.maxStepPx - 12.0f) * (1.0f - 0.45f * lrAlpha)) : ca.maxStepPx;
         float mag = std::hypotf(sx, sy);
         if (mag > effMaxStep && mag > 0.001f) {
             float k = effMaxStep / mag;

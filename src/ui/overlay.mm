@@ -12,6 +12,7 @@
 #include "../core/ue4_names.h"
 #include "../features/features.h"
 #include "../features/blink.h"
+#include "../features/backtrack.h"
 #include "../features/skin_tables.h"
 #include "../../offsets.h"
 #include "../antiban/antiban.h"
@@ -209,6 +210,7 @@ static UIColor* ColBgHeader() { return [UIColor colorWithRed:14/255.f green:17/2
 static UIColor* ColAccent()   { return [UIColor colorWithRed:88/255.f green:130/255.f blue:255/255.f alpha:1.0f]; }
 static UIColor* ColAccentDim(){ return [UIColor colorWithRed:88/255.f green:130/255.f blue:255/255.f alpha:0.15f]; }
 static UIColor* ColCyan()     { return [UIColor colorWithRed:42/255.f green:212/255.f blue:224/255.f alpha:1.0f]; }
+static UIColor* ColPurple()   { return [UIColor colorWithRed:182/255.f green:108/255.f blue:255/255.f alpha:1.0f]; }
 static UIColor* ColBorder()   { return [UIColor colorWithWhite:1.0f alpha:0.08f]; }
 static UIColor* ColBorderHi() { return [UIColor colorWithRed:88/255.f green:130/255.f blue:255/255.f alpha:0.35f]; }
 static UIColor* ColTextMain() { return [UIColor colorWithRed:238/255.f green:241/255.f blue:248/255.f alpha:1.0f]; }
@@ -227,11 +229,14 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
 @property (nonatomic, strong) CAShapeLayer *espAlertLayer;
 @property (nonatomic, strong) CAShapeLayer *aimFovLayer;
 @property (nonatomic, strong) CAShapeLayer *blinkLayer;
+@property (nonatomic, strong) CAShapeLayer *backtrackLayer;
 @property (nonatomic, strong) UIView *menuPanel;
 @property (nonatomic, strong) UIButton *bubbleBtn;
 @property (nonatomic, strong) UIButton *blinkBtn;
+@property (nonatomic, strong) UIButton *btBtn;
 @property (nonatomic, strong) UILabel *enemyCountLabel;
 @property (nonatomic, assign) BOOL blinkVisualOn;
+@property (nonatomic, assign) BOOL btVisualOn;
 @property (nonatomic, strong) NSMutableArray<UIView *> *tabPages;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
 @property (nonatomic, strong) NSMutableArray<UIView *> *tabIndicators;
@@ -240,6 +245,7 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
 @property (nonatomic, assign) int activeCustomSubTab;
 @property (nonatomic, strong) UILabel *blinkMenuStatusLbl;
 @property (nonatomic, strong) UIButton *blinkMenuToggleBtn;
+@property (nonatomic, strong) UILabel *btMenuStatusLbl;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *textPool;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *skinPickBtns;
 @property (nonatomic, assign) BOOL panelVisible;
@@ -288,6 +294,7 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         _espAlertLayer.fillColor = [UIColor colorWithRed:1.0f green:0.20f blue:0.20f alpha:0.80f].CGColor;
         _aimFovLayer    = [self makeShapeLayer:[UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:0.85f].CGColor width:1.1f];
         _blinkLayer     = [self makeShapeLayer:[UIColor colorWithRed:0.15f green:0.95f blue:1.00f alpha:0.92f].CGColor width:2.0f];
+        _backtrackLayer = [self makeShapeLayer:[UIColor colorWithRed:0.74f green:0.44f blue:1.00f alpha:0.92f].CGColor width:1.5f];
 
         _textPool = [NSMutableArray array];
         for (int i = 0; i < 128; ++i) {
@@ -356,6 +363,26 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         [self addSubview:_blinkBtn];
         _blinkVisualOn = YES; // force initial OFF styling pass
         [self applyBlinkBubbleStyle:NO elapsed:0.0f];
+
+        _btBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        _btBtn.frame = CGRectMake(24.0f, 184.0f, 48.0f, 48.0f);
+        _btBtn.layer.cornerRadius = 24.0f;
+        _btBtn.layer.borderWidth = 1.8f;
+        _btBtn.layer.shadowColor = [UIColor blackColor].CGColor;
+        _btBtn.layer.shadowOpacity = 0.45f;
+        _btBtn.layer.shadowRadius = 6.0f;
+        _btBtn.layer.shadowOffset = CGSizeMake(0, 2);
+        _btBtn.titleLabel.font = [UIFont systemFontOfSize:10.0f weight:UIFontWeightBold];
+        _btBtn.titleLabel.numberOfLines = 2;
+        _btBtn.titleLabel.textAlignment = NSTextAlignmentCenter;
+        _btBtn.hidden = !Config::Get().backtrack.showBubble;
+        [_btBtn addTarget:self action:@selector(toggleBacktrackBubble) forControlEvents:UIControlEventTouchUpInside];
+        UIPanGestureRecognizer *btPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragBubble:)];
+        btPan.cancelsTouchesInView = YES;
+        [_btBtn addGestureRecognizer:btPan];
+        [self addSubview:_btBtn];
+        _btVisualOn = YES;
+        [self applyBacktrackStyle:NO holding:NO pkts:0];
 
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
         _displayLink.preferredFramesPerSecond = 60;
@@ -447,6 +474,53 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
     }
 }
 
+- (void)toggleBacktrackBubble {
+    auto& bt = Config::Get().backtrack;
+    bt.enabled = !bt.enabled;
+    if (!bt.enabled) Backtrack::FlushNow();
+    [self applyBacktrackStyle:bt.enabled holding:Backtrack::IsHolding() pkts:Backtrack::GetQueuedPacketCount()];
+}
+
+- (void)onFlushBacktrackTap {
+    Backtrack::FlushNow();
+    [self applyBacktrackStyle:Config::Get().backtrack.enabled holding:NO pkts:0];
+}
+
+- (void)applyBacktrackStyle:(BOOL)enabled holding:(BOOL)holding pkts:(int)pkts {
+    if (enabled) {
+        _btBtn.backgroundColor = holding
+            ? [UIColor colorWithRed:0.46f green:0.20f blue:0.86f alpha:0.95f]
+            : [UIColor colorWithRed:26/255.f green:22/255.f blue:44/255.f alpha:0.94f];
+        _btBtn.layer.borderColor = ColPurple().CGColor;
+        [_btBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        NSString *t = holding ? [NSString stringWithFormat:@"BT
+%dp", pkts] : @"BT
+RDY";
+        if (![[_btBtn titleForState:UIControlStateNormal] isEqualToString:t]) {
+            [_btBtn setTitle:t forState:UIControlStateNormal];
+        }
+        _btVisualOn = YES;
+    } else if (_btVisualOn) {
+        _btBtn.backgroundColor = [UIColor colorWithRed:18/255.f green:20/255.f blue:30/255.f alpha:0.92f];
+        _btBtn.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.22f].CGColor;
+        [_btBtn setTitleColor:ColTextSub() forState:UIControlStateNormal];
+        [_btBtn setTitle:@"BT
+OFF" forState:UIControlStateNormal];
+        _btVisualOn = NO;
+    }
+    if (_btMenuStatusLbl) {
+        NSString *st = !enabled
+            ? @"DISABLED  •  Incoming packets live"
+            : (holding
+                ? [NSString stringWithFormat:@"DELAYING  •  %dms window  •  %d pkts held", Backtrack::GetActiveDelayMs(), pkts]
+                : [NSString stringWithFormat:@"ARMED  •  %.0fms delay ready", Config::Get().backtrack.delayMs]);
+        if (![_btMenuStatusLbl.text isEqualToString:st]) {
+            _btMenuStatusLbl.text = st;
+            _btMenuStatusLbl.textColor = holding ? ColPurple() : (enabled ? ColTextMain() : ColTextSub());
+        }
+    }
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (_panelVisible && CGRectContainsPoint(_menuPanel.frame, point)) {
         return [super hitTest:point withEvent:event];
@@ -456,6 +530,9 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
     }
     if (!_blinkBtn.hidden && CGRectContainsPoint(_blinkBtn.frame, point)) {
         return _blinkBtn;
+    }
+    if (!_btBtn.hidden && CGRectContainsPoint(_btBtn.frame, point)) {
+        return _btBtn;
     }
     return nil;
 }
@@ -822,7 +899,7 @@ typedef void (^CycleBlock)(int idx);
     for (int i = 0; i < (int)_customSubPages.count; ++i) {
         BOOL sel = (i == idx);
         _customSubPages[i].hidden = !sel;
-        UIColor *accent = (i == 1) ? ColCyan() : ColAccent();
+        UIColor *accent = (i == 1) ? ColCyan() : ((i == 2) ? ColPurple() : ColAccent());
         _customSubButtons[i].backgroundColor = sel ? [accent colorWithAlphaComponent:0.18f] : [UIColor clearColor];
         _customSubButtons[i].layer.borderWidth = sel ? 0.9f : 0.0f;
         _customSubButtons[i].layer.borderColor = sel ? [accent colorWithAlphaComponent:0.55f].CGColor : [UIColor clearColor].CGColor;
@@ -1134,12 +1211,12 @@ typedef void (^CycleBlock)(int idx);
     subBar.layer.borderColor = ColBorder().CGColor;
     [container addSubview:subBar];
 
-    NSArray<NSString *> *subTitles = @[ @"Touch Aimbot", @"Blink  •  Net Queue" ];
+    NSArray<NSString *> *subTitles = @[ @"Touch Aimbot", @"Blink (Out)", @"Backtrack (In)" ];
     _customSubButtons = [NSMutableArray array];
     _customSubPages   = [NSMutableArray array];
 
-    CGFloat segW = (subBar.bounds.size.width - 10.0f) * 0.5f;
-    for (int i = 0; i < 2; ++i) {
+    CGFloat segW = (subBar.bounds.size.width - 14.0f) / 3.0f;
+    for (int i = 0; i < 3; ++i) {
         UIButton *sb = [UIButton buttonWithType:UIButtonTypeCustom];
         sb.frame = CGRectMake(3.0f + i * (segW + 4.0f), 3.0f, segW, 28.0f);
         sb.layer.cornerRadius = 7.0f;
@@ -1257,8 +1334,11 @@ typedef void (^CycleBlock)(int idx);
     }];
     by = [self addToggleRow:pBlink y:by title:@"Origin Anchor & Breadcrumb Trail" sub:@"Render frozen server position & path while blinking" on:bl.drawOriginMarker cb:^(BOOL v){ Config::Get().blink.drawOriginMarker = v; }];
 
-    by = [self addSectionHeader:pBlink y:by title:@"Safety & Auto-Flush" accent:ColCyan()];
-    by = [self addSliderRow:pBlink y:by title:@"Max Hold Duration" min:2.0f max:15.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = v; }];
+    by = [self addSectionHeader:pBlink y:by title:@"Anti-Rubberband & Auto-Flush" accent:ColCyan()];
+    by = [self addToggleRow:pBlink y:by title:@"Paced Packet Flush" sub:@"Drip-feed queued moves smoothly so server won't lag you back" on:bl.pacedFlush cb:^(BOOL v){ Config::Get().blink.pacedFlush = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Flush Pace Rate" min:40.0f max:240.0f val:bl.flushRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.flushRatePps = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Hold Duration" min:1.5f max:10.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:8.0f max:60.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
 
     // Compact usage note card
     UIView *tipCard = [[UIView alloc] initWithFrame:CGRectMake(12.0f, by + 2.0f, cardW, 48.0f)];
@@ -1268,7 +1348,7 @@ typedef void (^CycleBlock)(int idx);
     tipCard.layer.borderColor = ColBorder().CGColor;
     UILabel *tipLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 6.0f, cardW - 20.0f, 36.0f)];
     tipLbl.numberOfLines = 2;
-    tipLbl.text = @"Queues outgoing match UDP packets while moving locally. Turning OFF flushes packets in sequence; holding bubble (0.65s) drops queue.";
+    tipLbl.text = @"Paced flush + 28m/4s cap prevents server speed-check rubberbanding. Hold floating bubble (0.65s) to cancel & snap back.";
     tipLbl.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightRegular];
     tipLbl.textColor = ColTextSub();
     [tipCard addSubview:tipLbl];
@@ -1276,6 +1356,74 @@ typedef void (^CycleBlock)(int idx);
     by += 58.0f;
 
     pBlink.contentSize = CGSizeMake(W, by + 14.0f);
+
+    // ---- Sub-Page 2: Backtrack (LiquidBounce-Style Incoming UDP Delay) ----
+    UIScrollView *pBt = _customSubPages[2];
+    auto& bt = Config::Get().backtrack;
+    CGFloat ty = 6.0f;
+
+    ty = [self addSectionHeader:pBt y:ty title:@"LiquidBounce Backtrack (Incoming)" accent:ColPurple()];
+
+    UIView *btCard = [[UIView alloc] initWithFrame:CGRectMake(12.0f, ty, cardW, 74.0f)];
+    btCard.backgroundColor = ColBgCard();
+    btCard.layer.cornerRadius = 9.0f;
+    btCard.layer.borderWidth = 0.9f;
+    btCard.layer.borderColor = [ColPurple() colorWithAlphaComponent:0.35f].CGColor;
+    [pBt addSubview:btCard];
+
+    UILabel *btHdr = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 8.0f, cardW - 120.0f, 15.0f)];
+    btHdr.text = @"Incoming Position Delay";
+    btHdr.font = [UIFont systemFontOfSize:11.5f weight:UIFontWeightBold];
+    btHdr.textColor = ColTextMain();
+    [btCard addSubview:btHdr];
+
+    _btMenuStatusLbl = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 25.0f, cardW - 120.0f, 14.0f)];
+    _btMenuStatusLbl.text = @"DISABLED  •  Incoming packets live";
+    _btMenuStatusLbl.font = [UIFont monospacedDigitSystemFontOfSize:9.5f weight:UIFontWeightSemibold];
+    _btMenuStatusLbl.textColor = ColTextSub();
+    [btCard addSubview:_btMenuStatusLbl];
+
+    UIButton *btFlushBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btFlushBtn.frame = CGRectMake(cardW - 104.0f, 22.0f, 92.0f, 30.0f);
+    btFlushBtn.backgroundColor = [ColPurple() colorWithAlphaComponent:0.22f];
+    btFlushBtn.layer.cornerRadius = 7.0f;
+    btFlushBtn.layer.borderWidth = 0.8f;
+    btFlushBtn.layer.borderColor = [ColPurple() colorWithAlphaComponent:0.55f].CGColor;
+    [btFlushBtn setTitle:@"Flush Queue" forState:UIControlStateNormal];
+    [btFlushBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btFlushBtn.titleLabel.font = [UIFont systemFontOfSize:10.0f weight:UIFontWeightBold];
+    [btFlushBtn addTarget:self action:@selector(onFlushBacktrackTap) forControlEvents:UIControlEventTouchUpInside];
+    [btCard addSubview:btFlushBtn];
+
+    UILabel *btSubNote = [[UILabel alloc] initWithFrame:CGRectMake(12.0f, 45.0f, cardW - 124.0f, 22.0f)];
+    btSubNote.numberOfLines = 2;
+    btSubNote.text = @"Delays incoming enemy replication packets so moving targets stay hittable in their lagged hitbox.";
+    btSubNote.font = [UIFont systemFontOfSize:8.5f weight:UIFontWeightRegular];
+    btSubNote.textColor = ColTextSub();
+    [btCard addSubview:btSubNote];
+    ty += 82.0f;
+
+    ty = [self addToggleRow:pBt y:ty title:@"Enable Backtrack" sub:@"Hold incoming game UDP packets by Delay (ms)" on:bt.enabled cb:^(BOOL v){
+        Config::Get().backtrack.enabled = v;
+        if (!v) Backtrack::FlushNow();
+    }];
+    ty = [self addComboRow:pBt y:ty title:@"Trigger Mode" opts:@[@"Combat (On Fire)", @"Enemy In Range", @"Always Active"] idx:bt.mode cb:^(int i){ Config::Get().backtrack.mode = i; }];
+    ty = [self addToggleRow:pBt y:ty title:@"Trigger On ADS Too" sub:@"Also engage backtrack while scoped-in (Combat mode)" on:bt.triggerOnADS cb:^(BOOL v){ Config::Get().backtrack.triggerOnADS = v; }];
+
+    ty = [self addSectionHeader:pBt y:ty title:@"Timing & Range Window" accent:ColPurple()];
+    ty = [self addSliderRow:pBt y:ty title:@"Backtrack Delay" min:40.0f max:350.0f val:bt.delayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.delayMs = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Engage Range" min:15.0f max:200.0f val:bt.maxRangeM fmt:@"%.0fm" cb:^(float v){ Config::Get().backtrack.maxRangeM = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Combat Sustain" min:150.0f max:1500.0f val:bt.sustainMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.sustainMs = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Max Continuous Hold" min:1.0f max:6.0f val:bt.maxHoldSec fmt:@"%.1fs" cb:^(float v){ Config::Get().backtrack.maxHoldSec = v; }];
+
+    ty = [self addSectionHeader:pBt y:ty title:@"HUD & Visuals" accent:ColPurple()];
+    ty = [self addToggleRow:pBt y:ty title:@"Floating BT Bubble" sub:@"Draggable on-screen Backtrack quick toggle" on:bt.showBubble cb:^(BOOL v){
+        Config::Get().backtrack.showBubble = v;
+        weakSelf.btBtn.hidden = !v;
+    }];
+    ty = [self addToggleRow:pBt y:ty title:@"Draw Lagged Target Marker" sub:@"Purple diamond & projected real-position vector while delaying" on:bt.drawGhost cb:^(BOOL v){ Config::Get().backtrack.drawGhost = v; }];
+
+    pBt.contentSize = CGSizeMake(W, ty + 14.0f);
     [self selectCustomSubTab:0];
 }
 
@@ -1334,6 +1482,30 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     int pCnt = 0, bCnt = 0;
     bool hasWorld = UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov);
 
+    // Update LiquidBounce-style incoming Backtrack state
+    {
+        bool myDead = false;
+        bool myFiring = false;
+        bool myADS = false;
+        FVector myPos = pov.Location;
+        if (localPawn) {
+            uint8_t deadFlag = Mem::Read<uint8_t>(localPawn + Offsets::Char_bDead);
+            float hp = Mem::Read<float>(localPawn + Offsets::Char_Health);
+            myDead = ((deadFlag & 1u) != 0) || (hp <= 0.0f);
+            myFiring = (Mem::Read<uint8_t>(localPawn + Offsets::Char_bIsFiring) & 1) != 0;
+            myADS = ((Mem::Read<uint8_t>(localPawn + 0x5D4) & 1) != 0) || (Mem::Read<uint8_t>(localPawn + 0x114C) != 0);
+        }
+        float closestEnemyM = 9999.0f;
+        for (const auto& p : players) {
+            if (p.isTeammate || p.isKnocked) continue;
+            if (p.distanceMeters < closestEnemyM) closestEnemyM = p.distanceMeters;
+        }
+        Backtrack::Tick(world, localPawn, myFiring, myADS, myPos, closestEnemyM, myDead);
+    }
+    if (!_btBtn.hidden || (_panelVisible && Config::Get().activeTab == 5 && _activeCustomSubTab == 2)) {
+        [self applyBacktrackStyle:cfg.backtrack.enabled holding:Backtrack::IsHolding() pkts:Backtrack::GetQueuedPacketCount()];
+    }
+
     Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, pov, players, W, H);
     Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, g_hasRealCamTouch);
 
@@ -1355,6 +1527,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGMutablePathRef alertPath  = CGPathCreateMutable();
     CGMutablePathRef aimPath    = CGPathCreateMutable();
     CGMutablePathRef blinkPath  = CGPathCreateMutable();
+    CGMutablePathRef btPath     = CGPathCreateMutable();
 
     int lblIdx = 0;
     auto pushLabel = [&](float x, float y, float lw, float lh, NSString *text, UIColor *col) {
@@ -1524,6 +1697,33 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
     }
 
+    // Backtrack visual ghost marker: shows lagged hitbox vs estimated real server position (pos + vel * delay)
+    if (hasWorld && cfg.backtrack.enabled && cfg.backtrack.drawGhost && Backtrack::IsHolding()) {
+        float delaySec = static_cast<float>(Backtrack::GetActiveDelayMs()) * 0.001f;
+        for (const auto& p : players) {
+            if (!p.onScreen || p.isTeammate || p.isKnocked || p.distanceMeters > cfg.backtrack.maxRangeM) continue;
+            float vSq = p.velocity.X * p.velocity.X + p.velocity.Y * p.velocity.Y;
+            if (vSq < 2500.0f) continue; // only draw on moving enemies (> 0.5 m/s)
+            FVector chest = p.bones[UE4::B_CHEST];
+            FVector estReal = {
+                chest.X + p.velocity.X * delaySec,
+                chest.Y + p.velocity.Y * delaySec,
+                chest.Z + p.velocity.Z * delaySec
+            };
+            FVector2D lagScr{}, realScr{};
+            if (WorldToScreen(chest, pov, W, H, lagScr) && WorldToScreen(estReal, pov, W, H, realScr)) {
+                // Diamond around active lagged hitbox + vector line to projected real server position
+                CGPathMoveToPoint(btPath, nullptr, lagScr.X, lagScr.Y - 7.0f);
+                CGPathAddLineToPoint(btPath, nullptr, lagScr.X + 7.0f, lagScr.Y);
+                CGPathAddLineToPoint(btPath, nullptr, lagScr.X, lagScr.Y + 7.0f);
+                CGPathAddLineToPoint(btPath, nullptr, lagScr.X - 7.0f, lagScr.Y);
+                CGPathCloseSubpath(btPath);
+                AddLineSeg(btPath, lagScr.X, lagScr.Y, realScr.X, realScr.Y);
+                CGPathAddEllipseInRect(btPath, nullptr, CGRectMake(realScr.X - 3.0f, realScr.Y - 3.0f, 6.0f, 6.0f));
+            }
+        }
+    }
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (int i = lblIdx; i < _prevLblCount && i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
@@ -1537,6 +1737,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _espAlertLayer.path  = alertPath;
     _aimFovLayer.path    = aimPath;
     _blinkLayer.path     = blinkPath;
+    _backtrackLayer.path = btPath;
 
     _enemyCountLabel.hidden = !(cfg.player.enabled && cfg.player.enemyCount);
     if (!_enemyCountLabel.hidden) {
@@ -1561,6 +1762,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGPathRelease(alertPath);
     CGPathRelease(aimPath);
     CGPathRelease(blinkPath);
+    CGPathRelease(btPath);
 }
 
 @end

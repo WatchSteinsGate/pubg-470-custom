@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cmath>
 #include <unordered_map>
+#include <chrono>
 
 namespace UE4 {
 
@@ -396,7 +397,7 @@ struct ActorVisCache {
 static std::unordered_map<uintptr_t, ActorVisCache> g_visCache;
 
 struct ActorVelTrack {
-    uint32_t lastTick = 0;
+    std::chrono::steady_clock::time_point lastTime{};
     FVector lastPos{};
     FVector emaVel{};
     bool hasPrev = false;
@@ -562,12 +563,12 @@ bool CollectWorld(
                     }
                 }
             }
-            // Smoothed position-derivative velocity fallback (handles network-replicated players/vehicles whose Velocity field reads 0)
+            // Real wall-clock dt position-derivative velocity fallback (accurate at 30/60/90/120 FPS)
             auto& vt = g_velTrack[actor];
-            if (vt.hasPrev && frameTick > vt.lastTick) {
-                uint32_t dtTicks = frameTick - vt.lastTick;
-                if (dtTicks >= 1 && dtTicks <= 15) {
-                    float dt = static_cast<float>(dtTicks) / 60.0f;
+            auto nowTp = std::chrono::steady_clock::now();
+            if (vt.hasPrev) {
+                float dt = std::chrono::duration<float>(nowTp - vt.lastTime).count();
+                if (dt >= 0.005f && dt <= 0.35f) {
                     FVector inst{
                         (actorPos.X - vt.lastPos.X) / dt,
                         (actorPos.Y - vt.lastPos.Y) / dt,
@@ -575,25 +576,21 @@ bool CollectWorld(
                     };
                     float instMag = std::sqrtf(inst.X * inst.X + inst.Y * inst.Y + inst.Z * inst.Z);
                     if (instMag < 6000.0f) { // reject teleports (> 60 m/s)
-                        vt.emaVel.X = vt.emaVel.X * 0.65f + inst.X * 0.35f;
-                        vt.emaVel.Y = vt.emaVel.Y * 0.65f + inst.Y * 0.35f;
-                        vt.emaVel.Z = vt.emaVel.Z * 0.65f + inst.Z * 0.35f;
+                        vt.emaVel.X = vt.emaVel.X * 0.60f + inst.X * 0.40f;
+                        vt.emaVel.Y = vt.emaVel.Y * 0.60f + inst.Y * 0.40f;
+                        vt.emaVel.Z = vt.emaVel.Z * 0.60f + inst.Z * 0.40f;
                     }
-                } else {
+                } else if (dt > 0.35f) {
                     vt.emaVel = {};
                 }
             }
             vt.lastPos = actorPos;
-            vt.lastTick = frameTick;
+            vt.lastTime = nowTp;
             vt.hasPrev = true;
 
             if (vMagSq >= 1.0f && vMagSq < 36000000.0f) {
-                // Smooth engine velocity slightly to prevent network tick jitter at long range
-                snap.velocity = {
-                    rawVel.X * 0.75f + vt.emaVel.X * 0.25f,
-                    rawVel.Y * 0.75f + vt.emaVel.Y * 0.25f,
-                    rawVel.Z * 0.75f + vt.emaVel.Z * 0.25f
-                };
+                // Trust live UE4 engine velocity (avoids stale EMA lag during strafes/direction changes)
+                snap.velocity = rawVel;
             } else {
                 snap.velocity = vt.emaVel;
             }
@@ -602,7 +599,11 @@ bool CollectWorld(
             FVector headWorld = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 80.0f };
             float headVec[3]{};
             if (UE4Names::GetBoneWorldPos(actor, "Head", headVec)) {
-                headWorld = { headVec[0], headVec[1], headVec[2] };
+                FVector cand = { headVec[0], headVec[1], headVec[2] };
+                // Reject stale/uninitialized LOD-culled far bones (> 3.5m from actor root)
+                if (cand.DistToMeters(snap.worldPos) < 3.5f) {
+                    headWorld = cand;
+                }
             }
             bool headOk = WorldToScreen(headWorld, pov, screenW, screenH, snap.screenHead);
             bool inBounds = headOk && actorOk &&
@@ -623,9 +624,12 @@ bool CollectWorld(
                     if (!cfg.player.bone && b > B_PELVIS) break;
                     float vec[3]{};
                     if (UE4Names::GetBoneWorldPos(actor, kBoneNames[b], vec)) {
-                        snap.bones[b] = { vec[0], vec[1], vec[2] };
-                        snap.bonesScreenOk[b] = WorldToScreen(snap.bones[b], pov, screenW, screenH, snap.screenBones[b]);
-                        validCnt++;
+                        FVector bpos = { vec[0], vec[1], vec[2] };
+                        if (bpos.DistToMeters(snap.worldPos) < 3.5f) {
+                            snap.bones[b] = bpos;
+                            snap.bonesScreenOk[b] = WorldToScreen(snap.bones[b], pov, screenW, screenH, snap.screenBones[b]);
+                            validCnt++;
+                        }
                     }
                 }
                 snap.bonesValid = (validCnt >= 3);
@@ -662,9 +666,9 @@ bool CollectWorld(
                     }
                     if (usedTrace) {
                         vc.isVisible = anyBoneVis;
-                        // At long range (>180m), physics collision meshes for far cover can be culled;
-                        // gate with controller LineOfSightTo so enemies behind distant terrain/buildings stay red.
-                        if (vc.isVisible && snap.distanceMeters > 180.0f && !UE4Names::LineOfSightTo(pc, actor)) {
+                        // At long range (>160m), physics collision meshes for distant cover can be culled;
+                        // gate with controller LineOfSightTo so enemies behind distant terrain/buildings stay occluded.
+                        if (vc.isVisible && snap.distanceMeters > 160.0f && !UE4Names::LineOfSightTo(pc, actor)) {
                             vc.isVisible = false;
                             for (int b = 0; b < B_COUNT; ++b) vc.boneVisible[b] = false;
                         }
