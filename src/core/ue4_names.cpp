@@ -171,6 +171,9 @@ void WarmupNameAndObjectCaches() {
         "Function ShadowTrackerExtra.STExtraBaseCharacter.IsSameTeamWithLocal",
         "Function Gameplay.UAECharacter.GetTeamID",
         "Function Gameplay.UAECharacter.GetCampID",
+        "Function Engine.Actor.GetVelocity",
+        "Function ShadowTrackerExtra.STExtraBaseCharacter.GetCurrentVehicle",
+        "Function ShadowTrackerExtra.STExtraShootWeapon.GetBulletFireSpeedFromEntity",
         "Function Engine.KismetSystemLibrary.LineTraceSingle",
         "KismetSystemLibrary /Script/Engine.Default__KismetSystemLibrary"
     };
@@ -184,6 +187,7 @@ void WarmupNameAndObjectCaches() {
         "K2_GetActorLocation", "K2_GetPawn",
         "IsLocallyControlled", "GetController",
         "IsSameTeamWithLocal", "GetTeamID", "GetCampID",
+        "GetVelocity", "GetCurrentVehicle", "GetBulletFireSpeedFromEntity",
         "LineTraceSingle", "Default__KismetSystemLibrary"
     };
 
@@ -390,6 +394,37 @@ int32_t GetCharacterCampID(uintptr_t character) {
         if (ret[0] > 0) return ret[0];
     }
     return Mem::Read<int32_t>(character + Offsets::Char_TeamID2);
+}
+
+bool GetActorVelocity(uintptr_t actor, float outVel[3]) {
+    if (!Mem::IsValidPtr(actor) || !outVel) return false;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Actor.GetVelocity");
+    if (!s_fn) return false;
+    struct { float x, y, z; } ret{};
+    ProcessEvent(actor, s_fn, &ret);
+    outVel[0] = ret.x; outVel[1] = ret.y; outVel[2] = ret.z;
+    return true;
+}
+
+uintptr_t GetCurrentVehicle(uintptr_t character) {
+    if (!Mem::IsValidPtr(character)) return 0;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraBaseCharacter.GetCurrentVehicle");
+    if (!s_fn) return 0;
+    uintptr_t ret = 0;
+    ProcessEvent(character, s_fn, &ret);
+    return Mem::IsValidPtr(ret) ? ret : 0;
+}
+
+float GetWeaponBulletFireSpeed(uintptr_t weapon) {
+    if (!Mem::IsValidPtr(weapon)) return 0.0f;
+    static uintptr_t s_fn = 0;
+    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraShootWeapon.GetBulletFireSpeedFromEntity");
+    if (!s_fn) return 0.0f;
+    float ret[4]{};
+    ProcessEvent(weapon, s_fn, ret);
+    return ret[0];
 }
 
 namespace {

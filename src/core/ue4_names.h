@@ -35,6 +35,9 @@ uintptr_t GetPawnController(uintptr_t pawn);
 bool IsSameTeamWithLocal(uintptr_t character);
 int32_t GetCharacterTeamID(uintptr_t character);
 int32_t GetCharacterCampID(uintptr_t character);
+bool GetActorVelocity(uintptr_t actor, float outVel[3]);
+uintptr_t GetCurrentVehicle(uintptr_t character);
+float GetWeaponBulletFireSpeed(uintptr_t weapon);
 bool IsPointVisible(uintptr_t worldCtx, uintptr_t localPawn, uintptr_t targetActor,
                     const float start[3], const float end[3]);
 

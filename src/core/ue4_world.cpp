@@ -395,6 +395,14 @@ struct ActorVisCache {
 };
 static std::unordered_map<uintptr_t, ActorVisCache> g_visCache;
 
+struct ActorVelTrack {
+    uint32_t lastTick = 0;
+    FVector lastPos{};
+    FVector emaVel{};
+    bool hasPrev = false;
+};
+static std::unordered_map<uintptr_t, ActorVelTrack> g_velTrack;
+
 static void ComputeOffscreenArrow(const FVector& worldPos, const FMinimalViewInfo& pov,
     float screenW, float screenH, float radiusCfg, FVector2D& outPos, float& outYawDeg)
 {
@@ -450,10 +458,12 @@ bool CollectWorld(
         g_cachedWorldObjs.clear();
         g_teamCache.clear();
         g_visCache.clear();
+        g_velTrack.clear();
         g_lastLevel = level;
     }
     if (g_teamCache.size() > 256) g_teamCache.clear();
     if (g_visCache.size() > 256) g_visCache.clear();
+    if (g_velTrack.size() > 256) g_velTrack.clear();
 
     bool rescanSlowObjs = ((frameTick & 7u) == 0u);
     bool wantSlowScan = rescanSlowObjs && (cfg.item.drawItem || cfg.item.drawVehicles || cfg.item.drawTombBox || cfg.item.drawAirdrop || cfg.player.grenadeWarning);
@@ -531,8 +541,62 @@ bool CollectWorld(
                 if (const char* wn = LookupWeaponName(wid)) std::snprintf(snap.weaponName, sizeof(snap.weaponName), "%s", wn);
             }
 
+            FVector rawVel{};
             uintptr_t movComp = Mem::Read<uintptr_t>(actor + Offsets::Char_MovementComp);
-            if (Mem::IsValidPtr(movComp)) snap.velocity = Mem::Read<FVector>(movComp + Offsets::CharMove_Velocity);
+            if (Mem::IsValidPtr(movComp)) rawVel = Mem::Read<FVector>(movComp + Offsets::CharMove_Velocity);
+            float vMagSq = rawVel.X * rawVel.X + rawVel.Y * rawVel.Y + rawVel.Z * rawVel.Z;
+            if (vMagSq < 1.0f) {
+                float gv[3]{};
+                if (UE4Names::GetActorVelocity(actor, gv)) {
+                    rawVel = { gv[0], gv[1], gv[2] };
+                    vMagSq = rawVel.X * rawVel.X + rawVel.Y * rawVel.Y + rawVel.Z * rawVel.Z;
+                }
+            }
+            if (vMagSq < 1.0f) {
+                uintptr_t veh = UE4Names::GetCurrentVehicle(actor);
+                if (veh) {
+                    float vv[3]{};
+                    if (UE4Names::GetActorVelocity(veh, vv)) {
+                        rawVel = { vv[0], vv[1], vv[2] };
+                        vMagSq = rawVel.X * rawVel.X + rawVel.Y * rawVel.Y + rawVel.Z * rawVel.Z;
+                    }
+                }
+            }
+            // Smoothed position-derivative velocity fallback (handles network-replicated players/vehicles whose Velocity field reads 0)
+            auto& vt = g_velTrack[actor];
+            if (vt.hasPrev && frameTick > vt.lastTick) {
+                uint32_t dtTicks = frameTick - vt.lastTick;
+                if (dtTicks >= 1 && dtTicks <= 15) {
+                    float dt = static_cast<float>(dtTicks) / 60.0f;
+                    FVector inst{
+                        (actorPos.X - vt.lastPos.X) / dt,
+                        (actorPos.Y - vt.lastPos.Y) / dt,
+                        (actorPos.Z - vt.lastPos.Z) / dt
+                    };
+                    float instMag = std::sqrtf(inst.X * inst.X + inst.Y * inst.Y + inst.Z * inst.Z);
+                    if (instMag < 6000.0f) { // reject teleports (> 60 m/s)
+                        vt.emaVel.X = vt.emaVel.X * 0.65f + inst.X * 0.35f;
+                        vt.emaVel.Y = vt.emaVel.Y * 0.65f + inst.Y * 0.35f;
+                        vt.emaVel.Z = vt.emaVel.Z * 0.65f + inst.Z * 0.35f;
+                    }
+                } else {
+                    vt.emaVel = {};
+                }
+            }
+            vt.lastPos = actorPos;
+            vt.lastTick = frameTick;
+            vt.hasPrev = true;
+
+            if (vMagSq >= 1.0f && vMagSq < 36000000.0f) {
+                // Smooth engine velocity slightly to prevent network tick jitter at long range
+                snap.velocity = {
+                    rawVel.X * 0.75f + vt.emaVel.X * 0.25f,
+                    rawVel.Y * 0.75f + vt.emaVel.Y * 0.25f,
+                    rawVel.Z * 0.75f + vt.emaVel.Z * 0.25f
+                };
+            } else {
+                snap.velocity = vt.emaVel;
+            }
 
             bool actorOk = WorldToScreen(snap.worldPos, pov, screenW, screenH, snap.screenFeet);
             FVector headWorld = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 80.0f };

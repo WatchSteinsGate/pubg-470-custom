@@ -409,6 +409,11 @@ static float GetWeaponBulletSpeedCm(uintptr_t localPawn) {
     uintptr_t wMgr = Mem::IsValidPtr(localPawn) ? Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr) : 0;
     uintptr_t currWpn = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
     if (Mem::IsValidPtr(currWpn)) {
+        // 1) Authoritative UE4 UFunction: STExtraShootWeapon.GetBulletFireSpeedFromEntity()
+        float fnSpd = UE4Names::GetWeaponBulletFireSpeed(currWpn);
+        if (fnSpd >= 15000.0f && fnSpd <= 200000.0f) return fnSpd;
+
+        // 2) Direct ShootWeaponEntity + 0x570 (BulletFireSpeed)
         uintptr_t se = 0;
         uintptr_t wpn0 = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
         if (Mem::IsValidPtr(wpn0)) {
@@ -417,9 +422,39 @@ static float GetWeaponBulletSpeedCm(uintptr_t localPawn) {
         }
         if (!Mem::IsValidPtr(se)) se = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
         float spd = Mem::IsValidPtr(se) ? Mem::Read<float>(se + Offsets::Bullet_FireSpeed) : 0.0f;
-        if (spd > 100.0f) spdCm = spd;
+        if (spd >= 15000.0f && spd <= 200000.0f) spdCm = spd;
     }
     return spdCm;
+}
+
+// Two-pass ballistic intercept solver (accounts for target movement changing flight distance,
+// PUBG aerodynamic slowdown over distance, and gravity drop 0.5*g*t^2).
+static FVector SolveBallisticIntercept(
+    const FVector& origin, const FVector& targetPos, const FVector& targetVel,
+    float bulletSpeedCm, float leadScale, float dropScale)
+{
+    if (bulletSpeedCm < 15000.0f) bulletSpeedCm = 80000.0f;
+    FVector aim = targetPos;
+    float t = 0.0f;
+    for (int iter = 0; iter < 2; ++iter) {
+        float dx = aim.X - origin.X;
+        float dy = aim.Y - origin.Y;
+        float dz = aim.Z - origin.Z;
+        float distCm = std::sqrtf(dx * dx + dy * dy + dz * dz);
+        float distM = distCm * 0.01f;
+        // PUBG Mobile bullet drag slightly increases flight time beyond ~100m
+        float dragFactor = 1.0f + (distM > 60.0f ? (distM - 60.0f) * 0.00085f : 0.0f);
+        t = (distCm / bulletSpeedCm) * dragFactor;
+        float leadT = t * leadScale;
+        aim.X = targetPos.X + targetVel.X * leadT;
+        aim.Y = targetPos.Y + targetVel.Y * leadT;
+        aim.Z = targetPos.Z + targetVel.Z * leadT;
+    }
+    // Gravity drop compensation (UE4 Z-up, g = 980 cm/s^2; PUBG zeroing handles < 50m)
+    if (dropScale > 0.0f && t > 0.05f) {
+        aim.Z += 0.5f * 980.0f * t * t * dropScale;
+    }
+    return aim;
 }
 
 static FVector PickSmartBone3D(const UE4::PlayerSnapshot& p, int boneMode, bool checkVis,
@@ -513,13 +548,8 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     if (!bestP) return out;
 
     float spdCm = GetWeaponBulletSpeedCm(localPawn);
-    float distCm = bestP->distanceMeters * 100.0f;
-    float leadTime = distCm / spdCm;
-    FVector predWorld{
-        bestBone3D.X + bestP->velocity.X * leadTime,
-        bestBone3D.Y + bestP->velocity.Y * leadTime,
-        bestBone3D.Z + bestP->velocity.Z * leadTime
-    };
+    float dropAlpha = (bestP->distanceMeters > 50.0f) ? fminf(1.0f, (bestP->distanceMeters - 50.0f) / 60.0f) : 0.0f;
+    FVector predWorld = SolveBallisticIntercept(pov.Location, bestBone3D, bestP->velocity, spdCm, 1.0f, dropAlpha);
     if (aim.distRecoilComp && isFiring) {
         predWorld.Z -= bestP->distanceMeters * aim.recoilValue;
     }
@@ -697,28 +727,23 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     if (!target) return out;
 
     float spdCm = GetWeaponBulletSpeedCm(localPawn);
-    float distCm = target->distanceMeters * 100.0f;
-    float flightTime = distCm / spdCm;
     // Blend from 0.0 (<=45m) to 1.0 (>=100m) when Long-Range Auto-Adjust is enabled
     float lrAlpha = 0.0f;
     if (ca.longRangeAssist && target->distanceMeters > 45.0f) {
         lrAlpha = (target->distanceMeters - 45.0f) / 55.0f;
         if (lrAlpha > 1.0f) lrAlpha = 1.0f;
     }
-    // Scale lead toward full 1.0x ballistic flight time at long range, plus gravity drop (0.5 * g * t^2, g = 980 cm/s^2)
+    // Scale lead toward full 1.0x ballistic flight time at long range, plus gravity drop & aerodynamic drag
     float leadMult = ca.predScale;
     if (lrAlpha > 0.0f && leadMult < 1.0f) {
         leadMult = leadMult + (1.0f - leadMult) * lrAlpha;
     }
-    float leadTime = flightTime * leadMult;
-    float dropCompCm = (lrAlpha > 0.0f) ? (0.5f * 980.0f * flightTime * flightTime * lrAlpha) : 0.0f;
+    FVector predWorld = SolveBallisticIntercept(pov.Location, targetBone3D, target->velocity, spdCm, leadMult, lrAlpha);
     // Attenuate random scatter at long range so shots don't miss a tiny distant hitbox
     float scatterScale = ca.humanize ? (1.0f - 0.85f * lrAlpha) : 0.0f;
-    FVector predWorld{
-        targetBone3D.X + target->velocity.X * leadTime + s_scatterX * scatterScale,
-        targetBone3D.Y + target->velocity.Y * leadTime + s_scatterY * scatterScale,
-        targetBone3D.Z + target->velocity.Z * leadTime + dropCompCm + s_scatterZ * scatterScale
-    };
+    predWorld.X += s_scatterX * scatterScale;
+    predWorld.Y += s_scatterY * scatterScale;
+    predWorld.Z += s_scatterZ * scatterScale;
     FVector2D predScreen = targetPt;
     WorldToScreen(predWorld, pov, screenW, screenH, predScreen);
     out.hasTarget = true;
