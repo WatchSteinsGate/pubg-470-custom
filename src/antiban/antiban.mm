@@ -275,6 +275,57 @@ static IMP g_orig_window_subviews = nullptr;
 static IMP g_orig_view_gestures = nullptr;
 static IMP g_orig_window_gestures = nullptr;
 
+static bool IsCallerAnogs(const void* retAddr) {
+    if (!retAddr) return false;
+    static uintptr_t s_anogsStart = 0;
+    static uintptr_t s_anogsEnd = 0;
+    static uintptr_t s_mainStart = 0;
+    static uintptr_t s_mainEnd = 0;
+    static std::once_flag s_rangeOnce;
+    std::call_once(s_rangeOnce, []() {
+        auto cacheImg = [](const struct mach_header* mh, uintptr_t& outStart, uintptr_t& outEnd) {
+            if (!mh || mh->magic != MH_MAGIC_64) return;
+            const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+            intptr_t slide = 0;
+            uintptr_t minAddr = UINTPTR_MAX;
+            uintptr_t maxAddr = 0;
+            for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+                const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+                    if (strcmp(seg->segname, "__TEXT") == 0) {
+                        slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(seg->vmaddr);
+                    }
+                    if (strcmp(seg->segname, "__PAGEZERO") != 0 && seg->vmsize > 0) {
+                        if (seg->vmaddr < minAddr) minAddr = seg->vmaddr;
+                        if (seg->vmaddr + seg->vmsize > maxAddr) maxAddr = seg->vmaddr + seg->vmsize;
+                    }
+                }
+                ptr += lc->cmdsize;
+            }
+            if (minAddr < maxAddr) {
+                outStart = static_cast<uintptr_t>(static_cast<intptr_t>(minAddr) + slide);
+                outEnd   = static_cast<uintptr_t>(static_cast<intptr_t>(maxAddr) + slide);
+            }
+        };
+        uint32_t cnt = Mem::RawDyldImageCount();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const char* nm = Mem::RawDyldGetImageName(i);
+            if (!nm) continue;
+            if (!s_anogsStart && strstr(nm, "anogs") != nullptr) {
+                cacheImg(Mem::RawDyldGetImageHeader(i), s_anogsStart, s_anogsEnd);
+            } else if (!s_mainStart && strstr(nm, "ShadowTrackerExtra") != nullptr && !strstr(nm, ".dylib")) {
+                cacheImg(Mem::RawDyldGetImageHeader(i), s_mainStart, s_mainEnd);
+            }
+        }
+    });
+    uintptr_t pc = reinterpret_cast<uintptr_t>(retAddr);
+    if (s_anogsStart && pc >= s_anogsStart && pc < s_anogsEnd) return true;
+    if (s_mainStart && pc >= s_mainStart && pc < s_mainEnd) return true;
+    return false;
+}
+
 static bool IsOurOverlayClassName(const char* name) {
     if (!name) return false;
     return strstr(name, "UISceneOverlayHostView") != nullptr ||
@@ -304,18 +355,21 @@ static NSArray* FilterOverlayItems(NSArray* orig) {
 static NSArray* HookWindowSubviews(id self, SEL _cmd) {
     using Fn = NSArray*(*)(id, SEL);
     NSArray* orig = g_orig_window_subviews ? reinterpret_cast<Fn>(g_orig_window_subviews)(self, _cmd) : nil;
+    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
     return FilterOverlayItems(orig);
 }
 
 static NSArray* HookViewGestureRecognizers(id self, SEL _cmd) {
     using Fn = NSArray*(*)(id, SEL);
     NSArray* orig = g_orig_view_gestures ? reinterpret_cast<Fn>(g_orig_view_gestures)(self, _cmd) : nil;
+    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
     return FilterOverlayItems(orig);
 }
 
 static NSArray* HookWindowGestureRecognizers(id self, SEL _cmd) {
     using Fn = NSArray*(*)(id, SEL);
     NSArray* orig = g_orig_window_gestures ? reinterpret_cast<Fn>(g_orig_window_gestures)(self, _cmd) : nil;
+    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
     return FilterOverlayItems(orig);
 }
 
