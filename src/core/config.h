@@ -146,10 +146,10 @@ struct BlinkConfig {
     bool cancelOnDamage = false;   // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
     int  mode = 0;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain)
     float maxDurationSec = 0.0f;   // Classic Hold: 0.0s = Unlimited (manual toggle whenever/however long); >0 = optional user timer
-    float maxDistanceM = 12.0f;    // Pulse/Stutter distance cap (meters); ignored in Classic mode
-    float pulseIntervalMs = 520.0f;// Pulse mode: hold duration per micro-blink before auto-bursting (ms)
-    float pulseGapMs = 160.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
-    float drainRatePps = 180.0f;   // Stutter mode: strictly ordered FIFO drain rate (packets/sec)
+    float maxDistanceM = 8.0f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
+    float pulseIntervalMs = 420.0f;// Pulse mode: hold duration per micro-blink before auto-bursting (ms)
+    float pulseGapMs = 200.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
+    float drainRatePps = 150.0f;   // Stutter mode: strictly ordered FIFO drain rate (packets/sec)
 };
 
 struct BacktrackConfig {

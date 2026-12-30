@@ -660,6 +660,11 @@ static bool IsBlockedReportRpcName(const std::string& name) {
         "ServerReportProtection",
         "ServerReportExceptionData",
         "ServerReportOpPanelExceptionData",
+        "RPC_SrvSyncTimeLine",
+        "OnTimeInspectorColdMove_Own",
+        "OnTimeInspectorColdMove_Vehicle",
+        "CheckReportSecAttackFlow",
+        "CheckReportSecAttackFlowWithAttackFlow",
     };
     for (const char* b : kBlockedNames) {
         if (name == b) return true;

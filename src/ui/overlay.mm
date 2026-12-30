@@ -1406,7 +1406,7 @@ typedef void (^CycleBlock)(int idx);
     tipCard.layer.borderColor = ColBorder().CGColor;
     UILabel *tipLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 5.0f, cardW - 20.0f, 44.0f)];
     tipLbl.numberOfLines = 3;
-    tipLbl.text = @"Pulse mode auto-cycles short 850ms micro-blinks with 140ms server sync gaps + strict FIFO ordering so PUBG never snaps you back. Hold bubble (0.65s) to cancel.";
+    tipLbl.text = @"Pulse mode auto-cycles short 420ms micro-blinks with 200ms server sync gaps + strict FIFO ordering so PUBG never snaps you back. Hold bubble (0.65s) to cancel.";
     tipLbl.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightRegular];
     tipLbl.textColor = ColTextSub();
     [tipCard addSubview:tipLbl];
