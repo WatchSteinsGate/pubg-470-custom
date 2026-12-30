@@ -593,6 +593,12 @@ static std::unordered_map<uintptr_t, bool> g_peDropCache;
 
 static bool IsBlockedReportRpcName(const std::string& name) {
     if (name.empty()) return false;
+    if (name.rfind("RPC_Server_Report", 0) == 0 ||
+        name.rfind("Server_Report", 0) == 0 ||
+        name.rfind("RPC_Server_SyncClientNet", 0) == 0 ||
+        name.rfind("RPC_Server_SyncClientPkgLoss", 0) == 0) {
+        return true;
+    }
     static const char* const kBlockedNames[] = {
         "RPC_Server_ReportClientNetInfo",
         "Server_ReportClientNetInfo",
@@ -632,6 +638,25 @@ static bool IsBlockedReportRpcName(const std::string& name) {
         "RPC_Server_ReportFloatArrayUnreliable",
         "Server_ReportFloatArrayReliable",
         "Server_ReportFloatArrayUnreliable",
+        "ReportNetworkData",
+        "ReportNetContinuousSaturate",
+        "ReportSimulateDrag",
+        "ReportSimulateCharacterLocation",
+        "ReportCharacterStateData",
+        "ReportPeerVisualFieldActorList",
+        "ReportExceptionOnVehicle",
+        "ReportAutonomousMoveSpeedParam",
+        "MoveAntiShootVerifyMiss",
+        "ReportDSPlayerDieCircleFlow",
+        "ReportClientParachuteData",
+        "ReportVehicleMoveFlow",
+        "ReportHostView",
+        "ReportHostAnchor",
+        "ReportReconcile",
+        "ReportCheat",
+        "ReportProtection",
+        "ReportAvatarException",
+        "ReportPVSException",
         "ServerReportProtection",
         "ServerReportExceptionData",
         "ServerReportOpPanelExceptionData",
