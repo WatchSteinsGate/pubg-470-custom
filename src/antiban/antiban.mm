@@ -587,28 +587,24 @@ struct HookedVtableEntry {
 };
 
 static std::mutex g_peMtx;
-static HookedVtableEntry g_peVtables[64] = {};
+static HookedVtableEntry g_peVtables[256] = {};
 static size_t g_peVtableCnt = 0;
 static std::unordered_map<uintptr_t, bool> g_peDropCache;
 
 static bool IsBlockedReportRpcName(const std::string& name) {
     if (name.empty()) return false;
+    if (name.rfind("RPC_Server_Report", 0) == 0 ||
+        name.rfind("Server_Report", 0) == 0 ||
+        name.rfind("RPC_Server_SyncClientNet", 0) == 0 ||
+        name.rfind("RPC_Server_SyncClientPkgLoss", 0) == 0) {
+        return true;
+    }
     static const char* const kBlockedNames[] = {
-        "RPC_Server_ReportClientNetInfo",
-        "Server_ReportClientNetInfo",
-        "RPC_Server_SyncClientNetInfo",
-        "RPC_Server_SyncClientPkgLossArrayInfo",
         "ReportAntiCheat",
         "ReportAntiCheatInfo",
         "ReportAntiCheatDetailData",
         "ServerAntiCheat",
         "PushWeaponAntiData",
-        "RPC_Server_ReportCharacterStateData",
-        "Server_ReportCharacterStateData",
-        "RPC_Server_ReportPeerVisualFieldActorList",
-        "Server_ReportPeerVisualFieldActorList",
-        "RPC_Server_ReportSimulateCharacterLocation",
-        "Server_ReportSimulateCharacterLocation",
         "ReportMrpcsFlow",
         "ReportMrpcsInCircleFlow",
         "ReportMrpcsInPartCircleFlow",
@@ -620,18 +616,25 @@ static bool IsBlockedReportRpcName(const std::string& name) {
         "ReportPlayerKillFlow",
         "ReportHurtFlow",
         "ReportPlayerPositionFlow",
-        "RPC_Server_ReportUInt8ArrayReliable",
-        "RPC_Server_ReportUInt8ArrayUnreliable",
-        "Server_ReportUInt8ArrayReliable",
-        "Server_ReportUInt8ArrayUnreliable",
-        "RPC_Server_ReportIntArrayReliable",
-        "RPC_Server_ReportIntArrayUnreliable",
-        "Server_ReportIntArrayReliable",
-        "Server_ReportIntArrayUnreliable",
-        "RPC_Server_ReportFloatArrayReliable",
-        "RPC_Server_ReportFloatArrayUnreliable",
-        "Server_ReportFloatArrayReliable",
-        "Server_ReportFloatArrayUnreliable",
+        "ReportNetworkData",
+        "ReportNetContinuousSaturate",
+        "ReportSimulateDrag",
+        "ReportSimulateCharacterLocation",
+        "ReportCharacterStateData",
+        "ReportPeerVisualFieldActorList",
+        "ReportExceptionOnVehicle",
+        "ReportAutonomousMoveSpeedParam",
+        "MoveAntiShootVerifyMiss",
+        "ReportDSPlayerDieCircleFlow",
+        "ReportClientParachuteData",
+        "ReportVehicleMoveFlow",
+        "ReportHostView",
+        "ReportHostAnchor",
+        "ReportReconcile",
+        "ReportCheat",
+        "ReportProtection",
+        "ReportAvatarException",
+        "ReportPVSException",
         "ServerReportProtection",
         "ServerReportExceptionData",
         "ServerReportOpPanelExceptionData",
@@ -689,7 +692,7 @@ static void HookVtableProcessEvent(uintptr_t obj) {
             return;
         }
     }
-    if (g_peVtableCnt >= 64) return;
+    if (g_peVtableCnt >= 256) return;
 
     vm_address_t page = slotAddr & ~(vm_page_size - 1);
     if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
@@ -712,7 +715,7 @@ static void ScanAndHookUE4ReportVtablesChunked() {
 
     static int32_t s_cursor = 0;
     if (s_cursor >= count) s_cursor = 0;
-    int32_t end = s_cursor + 2000;
+    int32_t end = s_cursor + 8000;
     if (end > count) end = count;
 
     for (int32_t i = s_cursor; i < end; ++i) {
@@ -721,7 +724,17 @@ static void ScanAndHookUE4ReportVtablesChunked() {
         if (IsComponentClassMatch(obj, "NetworkReportActor") ||
             IsComponentClassMatch(obj, "PlayerAntiCheatManager") ||
             IsComponentClassMatch(obj, "SecuryInfoComponent") ||
-            IsComponentClassMatch(obj, "ClientReplayDataReporter")) {
+            IsComponentClassMatch(obj, "ClientReplayDataReporter") ||
+            IsComponentClassMatch(obj, "PlayerSecurityInfoCollector") ||
+            IsComponentClassMatch(obj, "TimeWatchDogComponent") ||
+            IsComponentClassMatch(obj, "SecurityLogWeaponCollector") ||
+            IsComponentClassMatch(obj, "EntityAntiCheatComponent") ||
+            IsComponentClassMatch(obj, "DefaultAntiCheatComponent") ||
+            IsComponentClassMatch(obj, "NetworkExceptionHandleSubsystem") ||
+            IsComponentClassMatch(obj, "EventReportComponent") ||
+            IsComponentClassMatch(obj, "GameState") ||
+            IsComponentClassMatch(obj, "PlayerState") ||
+            IsComponentClassMatch(obj, "NetConnection")) {
             HookVtableProcessEvent(obj);
         }
     }
@@ -748,6 +761,7 @@ void TickUE4AntiCheat(uintptr_t world, uintptr_t localPC, uintptr_t localPawn) {
         HookVtableProcessEvent(localPC);
     }
     if (world) {
+        HookVtableProcessEvent(Mem::Read<uintptr_t>(world + Offsets::UWorld_GameState));
         ScanAndHookUE4ReportVtablesChunked();
     }
 }

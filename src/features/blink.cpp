@@ -137,6 +137,19 @@ static inline bool IsLocalFiringNow() {
 
 static void StartStrictFifoFlush(bool pacedStutter);
 
+static inline bool IsFSocketBSDSendToCaller(uintptr_t lr) {
+    static uintptr_t s_start = 0;
+    static uintptr_t s_end   = 0;
+    if (s_start == 0) {
+        uintptr_t base = Mem::GetImageBase("ShadowTrackerExtra", true);
+        if (base) {
+            s_start = base + 0x5621C10; // FSocketBSD::SendTo start
+            s_end   = base + 0x5621DA0; // FSocketBSD::SendTo end
+        }
+    }
+    return s_start != 0 && lr >= s_start && lr < s_end;
+}
+
 static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
                           const struct sockaddr* dest_addr, socklen_t addrlen) {
     SendToFn orig = g_orig_sendto ? g_orig_sendto : &sendto;
@@ -146,7 +159,9 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
         return orig(sockfd, buf, len, flags, dest_addr, addrlen);
     }
 
-    if (!IsGameUdpSocket(sockfd, dest_addr)) {
+    // Only hold UE4 FSocketBSD::SendTo packets so Apollo / GRomeLink / TConnd / anogs UDP sockets never freeze.
+    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (!IsFSocketBSDSendToCaller(lr) || !IsGameUdpSocket(sockfd, dest_addr)) {
         return orig(sockfd, buf, len, flags, dest_addr, addrlen);
     }
 
@@ -184,75 +199,11 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
 
 static ssize_t HookSend(int sockfd, const void* buf, size_t len, int flags) {
     SendFn orig = g_orig_send ? g_orig_send : &send;
-    if ((!g_capturing.load(std::memory_order_acquire) &&
-         !g_draining.load(std::memory_order_acquire)) ||
-        !buf || len == 0 || len > 65536) {
-        return orig(sockfd, buf, len, flags);
-    }
-
-    if (!IsGameUdpSocket(sockfd, nullptr)) {
-        return orig(sockfd, buf, len, flags);
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_queueMtx);
-        if (g_capturing.load(std::memory_order_acquire) ||
-            g_draining.load(std::memory_order_acquire)) {
-            QueuedPacket pkt;
-            pkt.kind = QueuedPacket::Kind::Send;
-            pkt.sockfd = sockfd;
-            pkt.flags = flags;
-            pkt.payload.assign(static_cast<const uint8_t*>(buf),
-                               static_cast<const uint8_t*>(buf) + len);
-            if (TryEnqueueLocked(std::move(pkt))) {
-                return static_cast<ssize_t>(len);
-            }
-        }
-    }
-
     return orig(sockfd, buf, len, flags);
 }
 
 static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
     SendMsgFn orig = g_orig_sendmsg ? g_orig_sendmsg : &sendmsg;
-    if ((!g_capturing.load(std::memory_order_acquire) &&
-         !g_draining.load(std::memory_order_acquire)) ||
-        !msg || msg->msg_iovlen <= 0 || !msg->msg_iov) {
-        return orig(sockfd, msg, flags);
-    }
-
-    const struct sockaddr* sa = static_cast<const struct sockaddr*>(msg->msg_name);
-    if (!IsGameUdpSocket(sockfd, sa)) {
-        return orig(sockfd, msg, flags);
-    }
-
-    size_t total = 0;
-    for (int i = 0; i < msg->msg_iovlen; ++i) total += msg->msg_iov[i].iov_len;
-    if (total == 0 || total > 65536) return orig(sockfd, msg, flags);
-
-    {
-        std::lock_guard<std::mutex> lk(g_queueMtx);
-        if (g_capturing.load(std::memory_order_acquire) ||
-            g_draining.load(std::memory_order_acquire)) {
-            QueuedPacket pkt;
-            pkt.kind = (sa && msg->msg_namelen > 0) ? QueuedPacket::Kind::SendTo : QueuedPacket::Kind::Send;
-            pkt.sockfd = sockfd;
-            pkt.flags = flags;
-            pkt.payload.reserve(total);
-            for (int i = 0; i < msg->msg_iovlen; ++i) {
-                const auto* base = static_cast<const uint8_t*>(msg->msg_iov[i].iov_base);
-                pkt.payload.insert(pkt.payload.end(), base, base + msg->msg_iov[i].iov_len);
-            }
-            if (sa && msg->msg_namelen > 0 && msg->msg_namelen <= sizeof(pkt.destAddr)) {
-                std::memcpy(&pkt.destAddr, sa, msg->msg_namelen);
-                pkt.destLen = msg->msg_namelen;
-            }
-            if (TryEnqueueLocked(std::move(pkt))) {
-                return static_cast<ssize_t>(total);
-            }
-        }
-    }
-
     return orig(sockfd, msg, flags);
 }
 
@@ -268,10 +219,10 @@ static void StartStrictFifoFlush(bool pacedStutter) {
     float pps = Config::Get().blink.drainRatePps;
     if (pps < 90.0f) pps = 90.0f;
     if (pps > 360.0f) pps = 360.0f;
-    // Pace delay per 2-packet micro-burst in Stutter mode; 0 in Instant/Pulse burst mode
-    uint64_t burstDelayNs = pacedStutter
-        ? static_cast<uint64_t>((2.0 / static_cast<double>(pps)) * 1e9)
-        : 0ULL;
+    // Pace delay per 2-packet micro-burst in Stutter mode; cap Pulse/Classic burst at ~360 pps
+    // so queued ServerMove packets don't land in a single 0.2ms flood and trip movement anti-cheat.
+    double effectivePps = pacedStutter ? static_cast<double>(pps) : 360.0;
+    uint64_t burstDelayNs = static_cast<uint64_t>((2.0 / effectivePps) * 1e9);
 
     {
         std::lock_guard<std::mutex> lk(g_queueMtx);
@@ -311,7 +262,7 @@ static void StartStrictFifoFlush(bool pacedStutter) {
 
             TransmitPacket(pkt);
 
-            if (pacedStutter && burstDelayNs > 0 && ++sentInBurst >= 2) {
+            if (burstDelayNs > 0 && ++sentInBurst >= 2) {
                 sentInBurst = 0;
                 struct timespec ts;
                 ts.tv_sec = static_cast<time_t>(burstDelayNs / 1000000000ULL);
