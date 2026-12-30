@@ -11,6 +11,8 @@
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -79,7 +81,10 @@ static CFDictionaryRef (*g_orig_cfnet_proxy)(void) = nullptr;
 static int (*g_orig_stat)(const char*, struct stat*) = &stat;
 static int (*g_orig_lstat)(const char*, struct stat*) = &lstat;
 static int (*g_orig_open)(const char*, int, ...) = &open;
+static int (*g_orig_openat)(int, const char*, int, ...) = &openat;
 static FILE* (*g_orig_fopen)(const char*, const char*) = &fopen;
+static int (*g_orig_statfs)(const char*, struct statfs*) = &statfs;
+static DIR* (*g_orig_opendir)(const char*) = &opendir;
 
 struct AddrRange { uintptr_t start; uintptr_t end; };
 static AddrRange g_hiddenRanges[16] = {};
@@ -256,6 +261,38 @@ static FILE* HookFopen(const char* path, const char* mode) {
         return nullptr;
     }
     return g_orig_fopen ? g_orig_fopen(path, mode) : fopen(path, mode);
+}
+
+static int HookOpenAt(int fd, const char* path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    auto fn = g_orig_openat ? g_orig_openat : &openat;
+    return (oflag & O_CREAT) ? fn(fd, path, oflag, mode) : fn(fd, path, oflag);
+}
+
+static int HookStatfs(const char* path, struct statfs* buf) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_orig_statfs ? g_orig_statfs(path, buf) : statfs(path, buf);
+}
+
+static DIR* HookOpendir(const char* name) {
+    if (IsBlockedPath(name)) {
+        errno = ENOENT;
+        return nullptr;
+    }
+    return g_orig_opendir ? g_orig_opendir(name) : opendir(name);
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -505,7 +542,10 @@ static void* HookDlsym(void* handle, const char* symbol) {
         if (strcmp(symbol, "stat") == 0) return reinterpret_cast<void*>(&HookStat);
         if (strcmp(symbol, "lstat") == 0) return reinterpret_cast<void*>(&HookLstat);
         if (strcmp(symbol, "open") == 0) return reinterpret_cast<void*>(&HookOpen);
+        if (strcmp(symbol, "openat") == 0) return reinterpret_cast<void*>(&HookOpenAt);
         if (strcmp(symbol, "fopen") == 0) return reinterpret_cast<void*>(&HookFopen);
+        if (strcmp(symbol, "statfs") == 0) return reinterpret_cast<void*>(&HookStatfs);
+        if (strcmp(symbol, "opendir") == 0) return reinterpret_cast<void*>(&HookOpendir);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -557,7 +597,10 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "stat",                          reinterpret_cast<void*>(&HookStat),                     reinterpret_cast<void**>(&g_orig_stat) },
         { "lstat",                         reinterpret_cast<void*>(&HookLstat),                    reinterpret_cast<void**>(&g_orig_lstat) },
         { "open",                          reinterpret_cast<void*>(&HookOpen),                     reinterpret_cast<void**>(&g_orig_open) },
+        { "openat",                        reinterpret_cast<void*>(&HookOpenAt),                   reinterpret_cast<void**>(&g_orig_openat) },
         { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
+        { "statfs",                        reinterpret_cast<void*>(&HookStatfs),                   reinterpret_cast<void**>(&g_orig_statfs) },
+        { "opendir",                       reinterpret_cast<void*>(&HookOpendir),                  reinterpret_cast<void**>(&g_orig_opendir) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },

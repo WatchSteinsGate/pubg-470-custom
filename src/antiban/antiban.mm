@@ -372,14 +372,46 @@ static bool IsComponentClassMatch(uintptr_t comp, const char* expectedSubstr) {
 
 void ZeroUE4AntiCheat(uintptr_t localPawn) {
     if (!Mem::IsValidPtr(localPawn)) return;
-    // Safely clear MoveAntiCheatComponent (+0x1870) violation flag bit (exact PxExtObjc match).
-    // Never touch BulletHitInfoUploadComponent (+0xFA0) or WeaponAntiCheatComp (+0xCC0).
+
+    // 1. MoveAntiCheatComponent (+0x1870): clear violation flag bit 0
     uintptr_t moveAc = Mem::Read<uintptr_t>(localPawn + 0x1870);
     if (IsComponentClassMatch(moveAc, "MoveAntiCheatComponent")) {
         uint8_t fl = Mem::Read<uint8_t>(moveAc + 0x178);
         if (fl & 1u) {
             Mem::Write<uint8_t>(moveAc + 0x178, static_cast<uint8_t>(fl & ~1u));
         }
+    }
+
+    // 2. LagCompensationComponentBase (+0x1878): clear lag/rewind discrepancy counters (matches PxExtObjc 0x27367d8)
+    uintptr_t lagComp = Mem::Read<uintptr_t>(localPawn + 0x1878);
+    if (IsComponentClassMatch(lagComp, "LagCompensationComponentBase")) {
+        if (Mem::Read<uint16_t>(lagComp + 0x178) != 0) Mem::Write<uint16_t>(lagComp + 0x178, 0);
+        if (Mem::Read<uint8_t>(lagComp + 0x17A) != 0)  Mem::Write<uint8_t>(lagComp + 0x17A, 0);
+        if (Mem::Read<uint8_t>(lagComp + 0x194) != 0)  Mem::Write<uint8_t>(lagComp + 0x194, 0);
+        if (Mem::Read<uint64_t>(lagComp + 0x184) != 0) Mem::Write<uint64_t>(lagComp + 0x184, 0);
+        if (Mem::Read<uint64_t>(lagComp + 0x18C) != 0) Mem::Write<uint64_t>(lagComp + 0x18C, 0);
+    }
+
+    // 3. WeaponManagerComponent -> CurrentWeapon -> BulletHitInfoUploadComponent (+0xFA0) & WeaponAntiCheatComp (+0xCC0)
+    uintptr_t wpnMgr = Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr);
+    if (!IsComponentClassMatch(wpnMgr, "WeaponManagerComponent")) return;
+    uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
+    if (!IsComponentClassMatch(currWpn, "STExtraShootWeapon")) return;
+
+    uintptr_t bulletUpload = Mem::Read<uintptr_t>(currWpn + 0xFA0);
+    if (IsComponentClassMatch(bulletUpload, "BulletHitInfoUploadComponent")) {
+        if (Mem::Read<uint8_t>(bulletUpload + 0x1E8) != 1) {
+            Mem::Write<uint8_t>(bulletUpload + 0x1E8, 1);
+        }
+        if (Mem::Read<uint32_t>(bulletUpload + 0x1E4) != 0x1000000u) {
+            Mem::Write<uint32_t>(bulletUpload + 0x1E4, 0x1000000u);
+        }
+    }
+
+    uintptr_t wpnAc = Mem::Read<uintptr_t>(currWpn + 0xCC0);
+    if (IsComponentClassMatch(wpnAc, "WeaponAntiCheatComp")) {
+        if (Mem::Read<uint8_t>(wpnAc + 0x284) != 0) Mem::Write<uint8_t>(wpnAc + 0x284, 0);
+        if (Mem::Read<uint8_t>(wpnAc + 0x294) != 0) Mem::Write<uint8_t>(wpnAc + 0x294, 0);
     }
 }
 
