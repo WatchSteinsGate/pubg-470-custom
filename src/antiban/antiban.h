@@ -13,4 +13,7 @@ bool ApplySafeAnogsPatches();
 // Zero UE4 AntiCheat components safely with class validation.
 void ZeroUE4AntiCheat(uintptr_t localPawn);
 
+// Tick UE4-side anti-cheat & ProcessEvent RPC hooks (called from main render loop).
+void TickUE4AntiCheat(uintptr_t world, uintptr_t localPC, uintptr_t localPawn);
+
 } // namespace Antiban

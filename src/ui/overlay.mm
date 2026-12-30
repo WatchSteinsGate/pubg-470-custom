@@ -1565,8 +1565,10 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     }
 
     if (localPawn) {
-        Antiban::ZeroUE4AntiCheat(localPawn);
+        Antiban::TickUE4AntiCheat(world, pc, localPawn);
         Features::ApplyMemoryFeatures(world, pc, localPawn);
+    } else if (world || pc) {
+        Antiban::TickUE4AntiCheat(world, pc, 0);
     }
     if ((_frameTick & 15u) == 0u) {
         Features::ApplySkinMod(world, pc, localPawn);

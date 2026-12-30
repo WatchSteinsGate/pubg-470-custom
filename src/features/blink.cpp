@@ -40,6 +40,7 @@ static std::atomic<bool> g_capturing{false};
 static std::atomic<bool> g_draining{false};
 static std::atomic<bool> g_inPulseGap{false};
 static std::atomic<int>  g_queuedCount{0};
+static std::atomic<uintptr_t> g_localPawn{0};
 
 static std::mutex g_queueMtx;
 static std::deque<QueuedPacket> g_queue;
@@ -127,6 +128,15 @@ static bool TryEnqueueLocked(QueuedPacket&& pkt) {
     return true;
 }
 
+static inline bool IsLocalFiringNow() {
+    uintptr_t pawn = g_localPawn.load(std::memory_order_acquire);
+    if (!Mem::IsValidPtr(pawn)) return false;
+    uint8_t isFiring = 0;
+    return Mem::SafeRead(pawn + Offsets::Char_bIsFiring, &isFiring, sizeof(isFiring)) && isFiring != 0;
+}
+
+static void StartStrictFifoFlush(bool pacedStutter);
+
 static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
                           const struct sockaddr* dest_addr, socklen_t addrlen) {
     SendToFn orig = g_orig_sendto ? g_orig_sendto : &sendto;
@@ -138,6 +148,15 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
 
     if (!IsGameUdpSocket(sockfd, dest_addr)) {
         return orig(sockfd, buf, len, flags, dest_addr, addrlen);
+    }
+
+    // GameThread immediate auto-flush if firing starts between UI frames
+    if (g_capturing.load(std::memory_order_acquire) &&
+        !g_inPulseGap.load(std::memory_order_acquire) &&
+        IsLocalFiringNow()) {
+        g_active.store(false, std::memory_order_release);
+        g_capturing.store(false, std::memory_order_release);
+        StartStrictFifoFlush(Config::Get().blink.mode == 2);
     }
 
     {
@@ -467,6 +486,7 @@ void Cancel() {
 }
 
 void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, float currentHp, bool isDead) {
+    g_localPawn.store((world && !isDead) ? localPawn : 0, std::memory_order_release);
     if (!g_active.load(std::memory_order_relaxed)) return;
 
     // Flush immediately if we left the match or died

@@ -485,6 +485,10 @@ static kern_return_t HookMachTimebaseInfo(mach_timebase_info_t info) {
     return g_orig_mach_timebase_info ? g_orig_mach_timebase_info(info) : KERN_SUCCESS;
 }
 
+static int HookStubZero() {
+    return 0;
+}
+
 static struct tm* HookGmtime(const time_t* timer) {
     return g_orig_gmtime ? g_orig_gmtime(timer) : nullptr;
 }
@@ -788,6 +792,12 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "mach_vm_region_recurse",        reinterpret_cast<void*>(&HookMachVmRegionRecurse),      reinterpret_cast<void**>(&g_orig_mach_vm_region_recurse) },
         { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                 reinterpret_cast<void**>(&g_orig_task_info) },
         { "CFNetworkCopySystemProxySettings", reinterpret_cast<void*>(&HookCFNetworkCopySystemProxySettings), reinterpret_cast<void**>(&g_orig_cfnet_proxy) },
+        { "_ZN6GCloud10CrashSight21CrashSightMobileAgent11ReportStuckEiilPKcS3_S3_iS3_", reinterpret_cast<void*>(&HookStubZero), nullptr },
+        { "_ZN6GCloud10CrashSight21CrashSightMobileAgent13ReportLogInfoEPKcS3_",           reinterpret_cast<void*>(&HookStubZero), nullptr },
+        { "_ZN6GCloud10CrashSight21CrashSightMobileAgent19ReportExceptionJsonEiPKcS3_S3_S3_iS3_", reinterpret_cast<void*>(&HookStubZero), nullptr },
+        { "QAPMReportSenceCustomPref",     reinterpret_cast<void*>(&HookStubZero),                 nullptr },
+        { "QAPMReportSenceEI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
+        { "QAPMReportSencePI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
     };
 
     for (size_t s = 0; s < nDataSegs; ++s) {

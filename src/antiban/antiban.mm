@@ -88,12 +88,13 @@ static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t 
             ret = 0;
         }
     }
-    if (cmd == 0x12 && outBuf && outLen) {
+    if (Mem::IsValidPtr(outBuf) && outLen >= 4 && outLen <= 0x10000) {
         static const char* kScrub[] = {
             "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
             "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
             "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
-            "Support7ha", "Utility8z53", "Utilityyrq"
+            "Support7ha", "Utility8z53", "Utilityyrq",
+            "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
         };
         for (const char* s : kScrub) {
             ScrubStr(outBuf, outLen, s);
@@ -431,7 +432,11 @@ static void StartDocumentsCleaner() {
             "/Documents/unzipmrpcs.data",
             "/Documents/mrpcs_abort.dat",
             "/Documents/iedsafe",
-            "/Documents/ios.crashsight"
+            "/Documents/ios.crashsight",
+            "/Documents/bmc.dat",
+            "/Library/Caches/unzipmrpcs.data",
+            "/Library/Caches/mrpcs_abort.dat",
+            "/Library/Caches/ios.crashsight"
         };
         char path[512];
         for (const char* t : targets) {
@@ -567,6 +572,179 @@ void ZeroUE4AntiCheat(uintptr_t localPawn) {
                     CleanShootWeaponAntiCheat(wpn);
                 }
             }
+        }
+    }
+}
+
+// ============================================================================
+// UE4 ProcessEvent Vtable Hooks (zero __TEXT modification)
+// ============================================================================
+using ProcessEventFn = void(*)(uintptr_t, uintptr_t, void*);
+
+struct HookedVtableEntry {
+    uintptr_t vtable;
+    ProcessEventFn origFn;
+};
+
+static std::mutex g_peMtx;
+static HookedVtableEntry g_peVtables[32] = {};
+static size_t g_peVtableCnt = 0;
+static std::unordered_map<uintptr_t, bool> g_peDropCache;
+
+static bool IsBlockedReportRpcName(const std::string& name) {
+    if (name.empty()) return false;
+    static const char* const kBlockedNames[] = {
+        "RPC_Server_ReportClientNetInfo",
+        "Server_ReportClientNetInfo",
+        "RPC_Server_SyncClientNetInfo",
+        "RPC_Server_SyncClientPkgLossArrayInfo",
+        "ReportAntiCheat",
+        "ReportAntiCheatInfo",
+        "ReportAntiCheatDetailData",
+        "ServerAntiCheat",
+        "PushWeaponAntiData",
+        "RPC_Server_ReportCharacterStateData",
+        "Server_ReportCharacterStateData",
+        "RPC_Server_ReportPeerVisualFieldActorList",
+        "Server_ReportPeerVisualFieldActorList",
+        "RPC_Server_ReportSimulateCharacterLocation",
+        "Server_ReportSimulateCharacterLocation",
+        "ReportMrpcsFlow",
+        "ReportMrpcsInCircleFlow",
+        "ReportMrpcsInPartCircleFlow",
+        "ReportSecAttackFlow",
+        "ReportSecAttackFlowWithAttackFlow",
+        "ReportVerifyInfoFlow",
+        "ReportAimFlow",
+        "ReportAttackFlow",
+        "ReportPlayerKillFlow",
+        "ReportHurtFlow",
+        "ReportPlayerPositionFlow",
+        "RPC_Server_ReportUInt8ArrayReliable",
+        "RPC_Server_ReportUInt8ArrayUnreliable",
+        "Server_ReportUInt8ArrayReliable",
+        "Server_ReportUInt8ArrayUnreliable",
+        "RPC_Server_ReportIntArrayReliable",
+        "RPC_Server_ReportIntArrayUnreliable",
+        "Server_ReportIntArrayReliable",
+        "Server_ReportIntArrayUnreliable",
+        "RPC_Server_ReportFloatArrayReliable",
+        "RPC_Server_ReportFloatArrayUnreliable",
+        "Server_ReportFloatArrayReliable",
+        "Server_ReportFloatArrayUnreliable",
+        "ServerReportProtection",
+        "ServerReportExceptionData",
+        "ServerReportOpPanelExceptionData",
+    };
+    for (const char* b : kBlockedNames) {
+        if (name == b) return true;
+    }
+    return false;
+}
+
+static void HookUE4ProcessEvent(uintptr_t obj, uintptr_t func, void* params) {
+    if (!Mem::IsValidPtr(obj) || !Mem::IsValidPtr(func)) return;
+
+    ProcessEventFn origFn = nullptr;
+    uintptr_t vtable = Mem::Read<uintptr_t>(obj);
+    bool shouldDrop = false;
+
+    {
+        std::lock_guard<std::mutex> lk(g_peMtx);
+        for (size_t i = 0; i < g_peVtableCnt; ++i) {
+            if (g_peVtables[i].vtable == vtable) {
+                origFn = g_peVtables[i].origFn;
+                break;
+            }
+        }
+        auto it = g_peDropCache.find(func);
+        if (it != g_peDropCache.end()) {
+            shouldDrop = it->second;
+        } else {
+            std::string fname = UE4Names::GetObjectName(func);
+            shouldDrop = IsBlockedReportRpcName(fname);
+            if (g_peDropCache.size() > 4096) g_peDropCache.clear();
+            g_peDropCache.emplace(func, shouldDrop);
+        }
+    }
+
+    if (shouldDrop) return;
+    if (origFn) {
+        origFn(obj, func, params);
+    }
+}
+
+static void HookVtableProcessEvent(uintptr_t obj) {
+    if (!Mem::IsValidPtr(obj)) return;
+    uintptr_t vtable = Mem::Read<uintptr_t>(obj);
+    if (!Mem::IsValidPtr(vtable)) return;
+    uintptr_t slotAddr = vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t);
+    uintptr_t curFn = Mem::Read<uintptr_t>(slotAddr);
+    if (!Mem::IsValidPtr(curFn)) return;
+    if (curFn == reinterpret_cast<uintptr_t>(&HookUE4ProcessEvent)) return;
+
+    std::lock_guard<std::mutex> lk(g_peMtx);
+    for (size_t i = 0; i < g_peVtableCnt; ++i) {
+        if (g_peVtables[i].vtable == vtable) {
+            return;
+        }
+    }
+    if (g_peVtableCnt >= 32) return;
+
+    vm_address_t page = slotAddr & ~(vm_page_size - 1);
+    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+        return;
+    }
+    g_peVtables[g_peVtableCnt++] = { vtable, reinterpret_cast<ProcessEventFn>(curFn) };
+    *reinterpret_cast<uintptr_t*>(slotAddr) = reinterpret_cast<uintptr_t>(&HookUE4ProcessEvent);
+    vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
+}
+
+static void ScanAndHookUE4ReportVtables() {
+    uintptr_t base = Mem::GetImageBase("ShadowTrackerExtra", true);
+    if (!base) return;
+    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
+    if (!Mem::IsValidPtr(objArrayPtr)) return;
+
+    uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
+    int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
+    if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return;
+
+    for (int32_t i = 0; i < count; ++i) {
+        uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
+        if (!Mem::IsValidPtr(obj)) continue;
+        if (IsComponentClassMatch(obj, "NetworkReportActor") ||
+            IsComponentClassMatch(obj, "PlayerAntiCheatManager") ||
+            IsComponentClassMatch(obj, "SecuryInfoComponent") ||
+            IsComponentClassMatch(obj, "ClientReplayDataReporter")) {
+            HookVtableProcessEvent(obj);
+        }
+    }
+}
+
+void TickUE4AntiCheat(uintptr_t world, uintptr_t localPC, uintptr_t localPawn) {
+    if (localPawn) {
+        ZeroUE4AntiCheat(localPawn);
+        HookVtableProcessEvent(localPawn);
+        HookVtableProcessEvent(Mem::Read<uintptr_t>(localPawn + 0x1870)); // MoveAntiCheatComponent
+        HookVtableProcessEvent(Mem::Read<uintptr_t>(localPawn + 0x1878)); // LagCompensationComponentBase
+
+        uintptr_t wpnMgr = Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr);
+        if (IsComponentClassMatch(wpnMgr, "WeaponManagerComponent")) {
+            uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
+            if (IsComponentClassMatch(currWpn, "STExtraShootWeapon")) {
+                HookVtableProcessEvent(Mem::Read<uintptr_t>(currWpn + 0xFA0)); // BulletHitInfoUploadComponent
+                HookVtableProcessEvent(Mem::Read<uintptr_t>(currWpn + 0xCC0)); // WeaponAntiCheatComp
+            }
+        }
+    }
+    if (localPC) {
+        HookVtableProcessEvent(localPC);
+    }
+    if (world) {
+        static uint32_t s_scanTick = 0;
+        if ((s_scanTick++ % 180u) == 0u) {
+            ScanAndHookUE4ReportVtables();
         }
     }
 }
