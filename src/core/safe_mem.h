@@ -6,6 +6,11 @@
 
 namespace Mem {
 
+uint32_t RawDyldImageCount() noexcept;
+const char* RawDyldGetImageName(uint32_t idx) noexcept;
+const struct mach_header* RawDyldGetImageHeader(uint32_t idx) noexcept;
+intptr_t RawDyldGetImageSlide(uint32_t idx) noexcept;
+
 inline bool IsValidPtr(uintptr_t ptr) {
     return ptr >= 0x100000000ULL && ptr < 0x8000000000ULL;
 }
@@ -87,13 +92,13 @@ inline bool Write(uintptr_t addr, const T& val) {
     return kr == KERN_SUCCESS;
 }
 
-inline uintptr_t GetImageBase(const char* imageName) {
-    uint32_t count = _dyld_image_count();
+inline uintptr_t GetImageBase(const char* imageName, bool excludeDylib = false) {
+    uint32_t count = RawDyldImageCount();
     for (uint32_t i = 0; i < count; ++i) {
-        const char* name = _dyld_get_image_name(i);
-        if (name && strstr(name, imageName)) {
-            return reinterpret_cast<uintptr_t>(_dyld_get_image_header(i));
-        }
+        const char* name = RawDyldGetImageName(i);
+        if (!name || !strstr(name, imageName)) continue;
+        if (excludeDylib && strstr(name, ".dylib")) continue;
+        return reinterpret_cast<uintptr_t>(RawDyldGetImageHeader(i));
     }
     return 0;
 }

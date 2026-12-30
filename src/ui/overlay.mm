@@ -90,17 +90,53 @@ static int g_synthIdleFrames = 0;
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self updateFromEvent:event]; }
 @end
 
+static UIView* FindIOSViewRecursive(UIView *v, Class iosViewCls);
+
+static bool IsUsableGameWindow(UIWindow *w) {
+    if (!w || w.hidden || w.alpha < 0.01f) return false;
+    if (w.bounds.size.width < 100.0f || w.bounds.size.height < 100.0f) return false;
+    NSString *clsName = NSStringFromClass([w class]);
+    if (clsName && ([clsName containsString:@"TextEffects"] || [clsName containsString:@"RemoteKeyboard"] || [clsName containsString:@"StatusBar"])) {
+        return false;
+    }
+    return true;
+}
+
 static UIWindow* FindActiveKeyWindow() {
     UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return nil;
+
+    // 1) Prefer window directly hosting UE4's FIOSView (guaranteed live game window!)
+    Class iosViewCls = NSClassFromString(@"FIOSView");
+    UIWindow *bestKey = nil;
+    UIWindow *bestFallback = nil;
+
     for (UIScene *scene in app.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
+        bool activeScene = (ws.activationState == UISceneActivationStateForegroundActive ||
+                            ws.activationState == UISceneActivationStateForegroundInactive);
         for (UIWindow *w in ws.windows) {
-            if (w.isKeyWindow) return w;
+            if (!IsUsableGameWindow(w)) continue;
+            if (iosViewCls && FindIOSViewRecursive(w, iosViewCls)) return w;
+            if (w.isKeyWindow && (activeScene || !bestKey)) bestKey = w;
+            if (!bestFallback && activeScene && w.rootViewController) bestFallback = w;
+            else if (!bestFallback) bestFallback = w;
         }
-        if (ws.windows.firstObject) return ws.windows.firstObject;
     }
-    return nil;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIWindow *w in app.windows) {
+        if (!IsUsableGameWindow(w)) continue;
+        if (iosViewCls && FindIOSViewRecursive(w, iosViewCls)) return w;
+        if (w.isKeyWindow && !bestKey) bestKey = w;
+        if (!bestFallback) bestFallback = w;
+    }
+    if (!bestKey && IsUsableGameWindow(app.keyWindow)) bestKey = app.keyWindow;
+#pragma clang diagnostic pop
+
+    return bestKey ?: bestFallback;
 }
 
 static UIView* FindIOSViewRecursive(UIView *v, Class iosViewCls) {
@@ -1358,7 +1394,7 @@ typedef void (^CycleBlock)(int idx);
     by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:350.0f max:1800.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Sync Gap" min:80.0f max:400.0f val:bl.pulseGapMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseGapMs = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Hold (Classic/Stutter)" min:0.6f max:5.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Unlimited)" min:0.0f max:30.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.25f) ? 0.0f : v; }];
     by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:6.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Stutter Drain Rate" min:100.0f max:320.0f val:bl.drainRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.drainRatePps = v; }];
 
@@ -1470,10 +1506,38 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     }
 }
 
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = self.bounds;
+    _hideRecContainer.frame = b;
+    _espCanvas.frame = b;
+    _espBoxLayer.frame = b;
+    _espBoxOccLayer.frame = b;
+    _espLineLayer.frame = b;
+    _espBoneLayer.frame = b;
+    _espBoneOccLayer.frame = b;
+    _espHealthLayer.frame = b;
+    _espAlertLayer.frame = b;
+    _aimFovLayer.frame = b;
+    _blinkLayer.frame = b;
+    _backtrackLayer.frame = b;
+    _enemyCountLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 16.0f, 210.0f, 22.0f);
+    if (_menuPanel) {
+        CGFloat hw = _menuPanel.bounds.size.width * 0.5f;
+        CGFloat hh = _menuPanel.bounds.size.height * 0.5f;
+        CGFloat nx = fmax(hw, fmin(b.size.width - hw, _menuPanel.center.x));
+        CGFloat ny = fmax(hh, fmin(b.size.height - hh, _menuPanel.center.y));
+        _menuPanel.center = CGPointMake(nx, ny);
+    }
+}
+
 - (void)onFrame {
     Mem::BeginFrame();
     const auto& cfg = Config::Get();
     _frameTick++;
+    if (self.superview && !CGRectEqualToRect(self.frame, self.superview.bounds)) {
+        self.frame = self.superview.bounds;
+    }
     float W = self.bounds.size.width;
     float H = self.bounds.size.height;
 
@@ -1816,16 +1880,50 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
 
 @end
 
+static UISceneOverlayHostView *g_overlayView = nil;
+static __weak UIWindow *g_attachedWindow = nil;
+static CADisplayTouchObserver *g_touchObserver = nil;
+
+static void EnsureOverlayAttached() {
+    UIWindow *win = FindActiveKeyWindow();
+    if (!win) return;
+
+    if (!g_overlayView) {
+        g_overlayView = [[UISceneOverlayHostView alloc] initWithFrame:win.bounds];
+        g_overlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+
+    if (g_attachedWindow != win || g_overlayView.superview != win) {
+        if (g_attachedWindow && g_touchObserver) {
+            [g_attachedWindow removeGestureRecognizer:g_touchObserver];
+        }
+        g_touchObserver = [[CADisplayTouchObserver alloc] init];
+        [win addGestureRecognizer:g_touchObserver];
+        g_overlayView.frame = win.bounds;
+        [win addSubview:g_overlayView];
+        g_attachedWindow = win;
+    } else if (win.subviews.lastObject != g_overlayView) {
+        [win bringSubviewToFront:g_overlayView];
+    }
+
+    if (!CGRectEqualToRect(g_overlayView.frame, win.bounds)) {
+        g_overlayView.frame = win.bounds;
+    }
+}
+
 static void AttachOverlayWhenReady() {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIWindow *win = FindActiveKeyWindow();
-        if (!win) { AttachOverlayWhenReady(); return; }
-        CADisplayTouchObserver *obs = [[CADisplayTouchObserver alloc] init];
-        [win addGestureRecognizer:obs];
-        UISceneOverlayHostView *ov = [[UISceneOverlayHostView alloc] initWithFrame:win.bounds];
-        ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [win addSubview:ov];
+    static dispatch_source_t s_attachTimer = nullptr;
+    if (s_attachTimer) return;
+    s_attachTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!s_attachTimer) return;
+    dispatch_source_set_timer(s_attachTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                              (uint64_t)(1.5 * NSEC_PER_SEC),
+                              (uint64_t)(0.2 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(s_attachTimer, ^{
+        EnsureOverlayAttached();
     });
+    dispatch_resume(s_attachTimer);
 }
 
 __attribute__((constructor))

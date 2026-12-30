@@ -643,3 +643,18 @@ void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
 }
 
 } // namespace Antiban
+
+namespace Mem {
+uint32_t RawDyldImageCount() noexcept {
+    return Antiban::g_orig_dyld_image_count ? Antiban::g_orig_dyld_image_count() : _dyld_image_count();
+}
+const char* RawDyldGetImageName(uint32_t idx) noexcept {
+    return Antiban::g_orig_dyld_get_image_name ? Antiban::g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
+}
+const struct mach_header* RawDyldGetImageHeader(uint32_t idx) noexcept {
+    return Antiban::g_orig_dyld_get_image_header ? Antiban::g_orig_dyld_get_image_header(idx) : _dyld_get_image_header(idx);
+}
+intptr_t RawDyldGetImageSlide(uint32_t idx) noexcept {
+    return Antiban::g_orig_dyld_get_image_vmaddr_slide ? Antiban::g_orig_dyld_get_image_vmaddr_slide(idx) : _dyld_get_image_vmaddr_slide(idx);
+}
+} // namespace Mem

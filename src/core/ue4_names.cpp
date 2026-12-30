@@ -207,15 +207,24 @@ void WarmupNameAndObjectCaches() {
             }
         }
     }
+
+    // If UE4 was still booting during early splash (count too small or core functions/bones not yet loaded),
+    // allow warmup to retry on a later frame once the game finishes initializing.
+    if (g_fnameCache["Head"] == 0 ||
+        g_funcCache.find("Function ShadowTrackerExtra.STExtraPlayerCharacter.GetBonePos") == g_funcCache.end() ||
+        g_funcCache.find("Function Engine.Actor.K2_GetActorLocation") == g_funcCache.end()) {
+        g_warmedUp = false;
+        g_fnameCache.clear();
+    }
 }
 
 uintptr_t GetCachedFunction(const char* fullName) {
     if (!fullName) return 0;
     WarmupNameAndObjectCaches();
     auto it = g_funcCache.find(fullName);
-    if (it != g_funcCache.end()) return it->second;
+    if (it != g_funcCache.end() && it->second != 0) return it->second;
     uintptr_t fn = FindObject(fullName);
-    g_funcCache[fullName] = fn;
+    if (fn != 0) g_funcCache[fullName] = fn;
     return fn;
 }
 
@@ -268,7 +277,6 @@ static uint64_t FindFNameByString(const char* str) {
             }
         }
     }
-    g_fnameCache[str] = 0;
     return 0;
 }
 

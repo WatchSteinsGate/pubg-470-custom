@@ -38,14 +38,7 @@ static void     StubRetVoid() {}
 static const char* StubRetTag() { return "ETLKTHSMRZ"; }
 
 static uintptr_t FindMainImageBase() {
-    uint32_t cnt = _dyld_image_count();
-    for (uint32_t i = 0; i < cnt; ++i) {
-        const char* name = _dyld_get_image_name(i);
-        if (name && strstr(name, "ShadowTrackerExtra")) {
-            return reinterpret_cast<uintptr_t>(_dyld_get_image_header(i));
-        }
-    }
-    return 0;
+    return Mem::GetImageBase("ShadowTrackerExtra", true);
 }
 
 static uint64_t HookCheckImgA(uintptr_t arg0) {

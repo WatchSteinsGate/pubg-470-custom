@@ -21,7 +21,7 @@ static const char* kBoneNames[B_COUNT] = {
 };
 
 uintptr_t GetGameBase() {
-    if (!g_gameBase) g_gameBase = Mem::GetImageBase("ShadowTrackerExtra");
+    if (!g_gameBase) g_gameBase = Mem::GetImageBase("ShadowTrackerExtra", true);
     return g_gameBase;
 }
 

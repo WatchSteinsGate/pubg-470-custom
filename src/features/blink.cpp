@@ -1,5 +1,6 @@
 #include "blink.h"
 #include "../core/config.h"
+#include "../core/safe_mem.h"
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -391,13 +392,13 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
 void InitHooks() {
     bool expected = false;
     if (!g_hooksInstalled.compare_exchange_strong(expected, true)) return;
-    uint32_t cnt = _dyld_image_count();
+    uint32_t cnt = Mem::RawDyldImageCount();
     for (uint32_t i = 0; i < cnt; ++i) {
-        const char* name = _dyld_get_image_name(i);
+        const char* name = Mem::RawDyldGetImageName(i);
         if (!name) continue;
         // Hook ShadowTrackerExtra main binary (where UE4 UNetDriver / FSocketBSD calls sendto/send)
         if (std::strstr(name, "ShadowTrackerExtra") && !std::strstr(name, ".dylib")) {
-            RebindInImage(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+            RebindInImage(Mem::RawDyldGetImageHeader(i), Mem::RawDyldGetImageSlide(i));
         }
     }
 }
@@ -567,7 +568,15 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     }
 
     // Mode 1 (Classic Hold) & Mode 2 (Stutter Drain): auto-flush on maxDurationSec or maxDistanceM
-    // Hard safety ceiling at 1.15s to prevent UE4 MovementTimeDiscrepancy / ServerCheckClientError temp-ban strike
+    if (cfg.mode == 1) {
+        // Classic Hold: user-controlled duration (only auto-flush at configured maxDurationSec; no forced 1.15s / distance cutoff)
+        if (cfg.maxDurationSec > 0.25f && elapsed >= cfg.maxDurationSec) {
+            SetActive(false, currentWorldPos);
+        }
+        return;
+    }
+
+    // Mode 2 (Stutter Drain): auto-flush on maxDurationSec or maxDistanceM
     float safeMaxDur = cfg.maxDurationSec;
     if (safeMaxDur > 1.15f) safeMaxDur = 1.15f;
     if (safeMaxDur > 0.25f && elapsed >= safeMaxDur) {

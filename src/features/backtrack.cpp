@@ -455,12 +455,12 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
 void InitHooks() {
     bool expected = false;
     if (!g_hooksInstalled.compare_exchange_strong(expected, true)) return;
-    uint32_t cnt = _dyld_image_count();
+    uint32_t cnt = Mem::RawDyldImageCount();
     for (uint32_t i = 0; i < cnt; ++i) {
-        const char* name = _dyld_get_image_name(i);
+        const char* name = Mem::RawDyldGetImageName(i);
         if (!name) continue;
         if (std::strstr(name, "ShadowTrackerExtra") && !std::strstr(name, ".dylib")) {
-            RebindInImage(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
+            RebindInImage(Mem::RawDyldGetImageHeader(i), Mem::RawDyldGetImageSlide(i));
         }
     }
 }
