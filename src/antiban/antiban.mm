@@ -88,7 +88,7 @@ static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t 
             ret = 0;
         }
     }
-    if (Mem::IsValidPtr(outBuf) && outLen >= 4 && outLen <= 0x10000) {
+    if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen >= 4 && outLen <= 0x10000) {
         static const char* kScrub[] = {
             "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
             "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
