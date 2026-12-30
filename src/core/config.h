@@ -149,7 +149,7 @@ struct BlinkConfig {
     float maxDistanceM = 8.0f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
     float pulseIntervalMs = 420.0f;// Pulse mode: hold duration per micro-blink before auto-bursting (ms)
     float pulseGapMs = 200.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
-    float drainRatePps = 150.0f;   // Stutter mode: strictly ordered FIFO drain rate (packets/sec)
+    float drainRatePps = 80.0f;    // Stutter mode: strictly ordered FIFO drain rate (packets/sec)
 };
 
 struct BacktrackConfig {

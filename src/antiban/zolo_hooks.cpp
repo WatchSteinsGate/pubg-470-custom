@@ -720,6 +720,8 @@ static void* HookDlsym(void* handle, const char* symbol) {
 }
 
 static uintptr_t g_orig_shadow_anosdk_ioctl = 0;
+static uintptr_t g_orig_shadow_anosdk_ioctl_old = 0;
+static uintptr_t g_orig_shadow_anosdk_get_report = 0;
 static uintptr_t g_orig_shadow_anosdk_get_report2 = 0;
 
 static void ScrubAnoBuffer(char* buf, size_t len) {
@@ -756,10 +758,39 @@ static uint64_t HookShadowAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, s
     return ret;
 }
 
+static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
+    if (!g_orig_shadow_anosdk_ioctl_old) return 0;
+    using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
+    uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
+    if (cmd <= 0x3A) {
+        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
+        if ((kZeroMask >> cmd) & 1ULL) {
+            ret = 0;
+        }
+    }
+    ScrubAnoBuffer(outBuf, outLen);
+    return ret;
+}
+
+static void* HookShadowAnoSDKGetReportData() {
+    if (!g_orig_shadow_anosdk_get_report) return nullptr;
+    using Fn = void*(*)();
+    void* res = reinterpret_cast<Fn>(g_orig_shadow_anosdk_get_report)();
+    if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(res))) {
+        uint16_t len = *reinterpret_cast<uint16_t*>(res);
+        if (len >= 4 && len <= 0x4000) {
+            ScrubAnoBuffer(reinterpret_cast<char*>(res) + 2, len);
+        }
+    }
+    return res;
+}
+
 static void* HookShadowAnoSDKGetReportData2(void* a0, void* a1, void* a2) {
     uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     uintptr_t mainBase = Mem::GetImageBase("ShadowTrackerExtra", true);
-    if (mainBase && lr >= mainBase + 0x33A0F70 && lr < mainBase + 0x33A1040) {
+    if (mainBase &&
+        ((lr >= mainBase + 0x33A0F70 && lr < mainBase + 0x33A1040) ||
+         (lr >= mainBase + 0x459B400 && lr < mainBase + 0x459B5A0))) {
         return nullptr;
     }
     if (!g_orig_shadow_anosdk_get_report2) return nullptr;
@@ -854,6 +885,8 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "QAPMReportSenceEI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
         { "QAPMReportSencePI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
         { "AnoSDKIoctl",                   reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
+        { "AnoSDKIoctlOld",                reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },
+        { "AnoSDKGetReportData",           reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData),  reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report) },
         { "AnoSDKGetReportData2",          reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData2), reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report2) },
     };
 

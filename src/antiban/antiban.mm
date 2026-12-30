@@ -463,7 +463,7 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         }
         RebindHooksInImage(mh, slide);
         if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
-            if (Blink::IsActive()) Blink::RebindInImage(mh, slide);
+            Blink::RebindInImage(mh, slide);
             if (Config::Get().backtrack.enabled && Config::Get().backtrack.style == 1) {
                 Backtrack::RebindInImage(mh, slide);
             }
@@ -475,6 +475,7 @@ void InitOnLoad() {
     static std::once_flag once;
     std::call_once(once, []() {
         ApplySafeAnogsPatches();
+        Blink::InitHooks();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         InstallObjCSpoofers();
         StartDocumentsCleaner();
@@ -587,7 +588,7 @@ struct HookedVtableEntry {
 };
 
 static std::mutex g_peMtx;
-static HookedVtableEntry g_peVtables[64] = {};
+static HookedVtableEntry g_peVtables[128] = {};
 static size_t g_peVtableCnt = 0;
 static std::unordered_map<uintptr_t, bool> g_peDropCache;
 
@@ -719,7 +720,7 @@ static void HookVtableProcessEvent(uintptr_t obj) {
             return;
         }
     }
-    if (g_peVtableCnt >= 64) return;
+    if (g_peVtableCnt >= 128) return;
 
     vm_address_t page = slotAddr & ~(vm_page_size - 1);
     if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
@@ -742,7 +743,7 @@ static void ScanAndHookUE4ReportVtablesChunked() {
 
     static int32_t s_cursor = 0;
     if (s_cursor >= count) s_cursor = 0;
-    int32_t end = s_cursor + 2000;
+    int32_t end = s_cursor + 6000;
     if (end > count) end = count;
 
     for (int32_t i = s_cursor; i < end; ++i) {
@@ -751,7 +752,10 @@ static void ScanAndHookUE4ReportVtablesChunked() {
         if (IsComponentClassMatch(obj, "NetworkReportActor") ||
             IsComponentClassMatch(obj, "PlayerAntiCheatManager") ||
             IsComponentClassMatch(obj, "SecuryInfoComponent") ||
-            IsComponentClassMatch(obj, "ClientReplayDataReporter")) {
+            IsComponentClassMatch(obj, "ClientReplayDataReporter") ||
+            IsComponentClassMatch(obj, "TimeWatchDogComponent") ||
+            IsComponentClassMatch(obj, "SecurityLogWeaponCollector") ||
+            IsComponentClassMatch(obj, "PlayerSecurityInfoCollector")) {
             HookVtableProcessEvent(obj);
         }
     }

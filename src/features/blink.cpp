@@ -205,11 +205,11 @@ static void StartStrictFifoFlush(bool pacedStutter) {
     }
 
     float pps = Config::Get().blink.drainRatePps;
-    if (pps < 90.0f) pps = 90.0f;
-    if (pps > 360.0f) pps = 360.0f;
-    // Pace delay per 2-packet micro-burst in Stutter mode; cap Pulse/Classic burst at ~150 pps
-    // so queued ServerMove packets don't trip ServerCheckClientError / ClientErrorUpdateRateLimit.
-    double effectivePps = pacedStutter ? static_cast<double>(pps) : 150.0;
+    if (pps < 60.0f) pps = 60.0f;
+    if (pps > 180.0f) pps = 180.0f;
+    // Pace delay per 2-packet micro-burst in Stutter mode; cap Pulse/Classic burst at ~80 pps
+    // so queued ServerMove packets stay within normal tick jitter and avoid ServerCheckClientError.
+    double effectivePps = pacedStutter ? static_cast<double>(pps) : 80.0;
     uint64_t burstDelayNs = static_cast<uint64_t>((2.0 / effectivePps) * 1e9);
 
     {
