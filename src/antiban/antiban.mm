@@ -55,6 +55,8 @@ static uint64_t HookCheckImgA(uintptr_t arg0) {
     }
     uintptr_t mainBase = FindMainImageBase();
     if (mainBase && arg0 == mainBase) return 1;
+    uintptr_t selfBase = Mem::GetImageBase("CoreAudioKitSupport");
+    if (selfBase && arg0 == selfBase) return 1;
     return origRet;
 }
 
@@ -65,6 +67,8 @@ static uint64_t HookCheckImgB(uintptr_t arg0) {
     }
     uintptr_t mainBase = FindMainImageBase();
     if (mainBase && arg0 == mainBase) return 1;
+    uintptr_t selfBase = Mem::GetImageBase("CoreAudioKitSupport");
+    if (selfBase && arg0 == selfBase) return 1;
     return origRet;
 }
 
@@ -311,6 +315,7 @@ static void StartDocumentsCleaner() {
         if (!home) return;
         const char* targets[] = {
             "/Documents/unzipmrpcs.data",
+            "/Documents/mrpcs_abort.dat",
             "/Documents/iedsafe",
             "/Documents/ios.crashsight"
         };
@@ -327,7 +332,11 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
     Dl_info info{};
     if (dladdr(mh, &info) && info.dli_fname) {
         if (strstr(info.dli_fname, "CustomCheat") || strstr(info.dli_fname, "CoreAudioKitSupport")) return;
-        if (strstr(info.dli_fname, "anogs")) {
+        const bool isAnogs = (strstr(info.dli_fname, "anogs") != nullptr);
+        const bool isAppImg = isAnogs || (strstr(info.dli_fname, ".app/") != nullptr) ||
+                              (strstr(info.dli_fname, "ShadowTrackerExtra") != nullptr);
+        if (!isAppImg) return;
+        if (isAnogs) {
             uintptr_t base = reinterpret_cast<uintptr_t>(mh);
             ActivateZoloHookData(base);
             PatchAnogsWritableDataTables(base);

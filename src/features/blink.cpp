@@ -58,9 +58,9 @@ using SendToFn  = ssize_t (*)(int, const void*, size_t, int, const struct sockad
 using SendFn    = ssize_t (*)(int, const void*, size_t, int);
 using SendMsgFn = ssize_t (*)(int, const struct msghdr*, int);
 
-static SendToFn  g_orig_sendto  = nullptr;
-static SendFn    g_orig_send    = nullptr;
-static SendMsgFn g_orig_sendmsg = nullptr;
+static SendToFn  g_orig_sendto  = &sendto;
+static SendFn    g_orig_send    = &send;
+static SendMsgFn g_orig_sendmsg = &sendmsg;
 static std::atomic<bool> g_hooksInstalled{false};
 static dispatch_queue_t  g_drainSerialQ = nullptr;
 
@@ -346,6 +346,7 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
     // Rebind __DATA and __DATA_CONST (skip __TEXT)
     for (size_t s = 0; s < nDataSegs; ++s) {
         const auto* seg = dataSegs[s];
+        const bool isConstSeg = (std::strcmp(seg->segname, "__DATA_CONST") == 0);
         const auto* sects = reinterpret_cast<const struct section_64*>(seg + 1);
         for (uint32_t j = 0; j < seg->nsects; ++j) {
             uint32_t type = sects[j].flags & SECTION_TYPE;
@@ -355,8 +356,7 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
             void** table = reinterpret_cast<void**>(static_cast<uintptr_t>(slide) + sects[j].addr);
             vm_address_t pageStart = reinterpret_cast<vm_address_t>(table) & ~(vm_page_size - 1);
             vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
-            vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
-                       VM_PROT_READ | VM_PROT_WRITE);
+            bool unlocked = false;
             for (size_t k = 0; k < cnt; ++k) {
                 uint32_t symIdx = indSyms[indOff + k];
                 if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||
@@ -366,13 +366,23 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
                 const char* bare = symName + 1;
                 for (const auto& rb : rebinds) {
                     if (std::strcmp(bare, rb.name) == 0) {
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
+                        if (!unlocked) {
+                            if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                           VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+                                break;
+                            }
+                            unlocked = true;
+                        }
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
                             *rb.orig = table[k];
                         }
                         table[k] = rb.rep;
                         break;
                     }
                 }
+            }
+            if (unlocked && isConstSeg) {
+                vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE, VM_PROT_READ);
             }
         }
     }

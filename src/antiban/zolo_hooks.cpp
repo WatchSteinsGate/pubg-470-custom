@@ -2,7 +2,10 @@
 #include "../core/safe_mem.h"
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/vm_map.h>
+#include <mach/task_info.h>
 #include <mach-o/dyld.h>
+#include <mach-o/dyld_images.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <sys/sysctl.h>
@@ -20,6 +23,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <cstring>
 #include <cctype>
+#include <mutex>
 #include <vector>
 
 namespace Antiban {
@@ -52,19 +56,83 @@ static bool IsSuspiciousImage(const char* name) {
     return false;
 }
 
-static int (*g_orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = nullptr;
-static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = nullptr;
-static int (*g_orig_uname)(struct utsname*) = nullptr;
-static int (*g_orig_access)(const char*, int) = nullptr;
+static int (*g_orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = &sysctl;
+static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = &sysctlbyname;
+static int (*g_orig_uname)(struct utsname*) = &uname;
+static int (*g_orig_access)(const char*, int) = &access;
 static int (*g_orig_proc_regionfilename)(int, uint64_t, void*, uint32_t) = nullptr;
-static uint32_t (*g_orig_dyld_image_count)(void) = nullptr;
-static const struct mach_header* (*g_orig_dyld_get_image_header)(uint32_t) = nullptr;
-static intptr_t (*g_orig_dyld_get_image_vmaddr_slide)(uint32_t) = nullptr;
-static const char* (*g_orig_dyld_get_image_name)(uint32_t) = nullptr;
-static void* (*g_orig_dlsym)(void*, const char*) = nullptr;
-static OSStatus (*g_orig_sec_item_copy_matching)(CFDictionaryRef, CFTypeRef*) = nullptr;
-static kern_return_t (*g_orig_mach_timebase_info)(mach_timebase_info_t) = nullptr;
-static struct tm* (*g_orig_gmtime)(const time_t*) = nullptr;
+static uint32_t (*g_orig_dyld_image_count)(void) = &_dyld_image_count;
+static const struct mach_header* (*g_orig_dyld_get_image_header)(uint32_t) = &_dyld_get_image_header;
+static intptr_t (*g_orig_dyld_get_image_vmaddr_slide)(uint32_t) = &_dyld_get_image_vmaddr_slide;
+static const char* (*g_orig_dyld_get_image_name)(uint32_t) = &_dyld_get_image_name;
+static void* (*g_orig_dlsym)(void*, const char*) = &dlsym;
+static OSStatus (*g_orig_sec_item_copy_matching)(CFDictionaryRef, CFTypeRef*) = &SecItemCopyMatching;
+static kern_return_t (*g_orig_mach_timebase_info)(mach_timebase_info_t) = &mach_timebase_info;
+static struct tm* (*g_orig_gmtime)(const time_t*) = &gmtime;
+static int (*g_orig_dladdr)(const void*, Dl_info*) = &dladdr;
+static kern_return_t (*g_orig_vm_region_64)(vm_map_t, vm_address_t*, vm_size_t*, vm_region_flavor_t, vm_region_info_t, mach_msg_type_number_t*, mach_port_t*) = &vm_region_64;
+static kern_return_t (*g_orig_vm_region_recurse_64)(vm_map_t, vm_address_t*, vm_size_t*, natural_t*, vm_region_recurse_info_t, mach_msg_type_number_t*) = &vm_region_recurse_64;
+using MachVmRegionRecurseFn = kern_return_t (*)(vm_map_t, uint64_t*, uint64_t*, natural_t*, vm_region_recurse_info_t, mach_msg_type_number_t*);
+static MachVmRegionRecurseFn g_orig_mach_vm_region_recurse = nullptr;
+static kern_return_t (*g_orig_task_info)(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t*) = &task_info;
+static CFDictionaryRef (*g_orig_cfnet_proxy)(void) = nullptr;
+static int (*g_orig_stat)(const char*, struct stat*) = &stat;
+static int (*g_orig_lstat)(const char*, struct stat*) = &lstat;
+static int (*g_orig_open)(const char*, int, ...) = &open;
+static FILE* (*g_orig_fopen)(const char*, const char*) = &fopen;
+
+struct AddrRange { uintptr_t start; uintptr_t end; };
+static AddrRange g_hiddenRanges[16] = {};
+static size_t    g_hiddenRangeCnt = 0;
+static std::once_flag g_hiddenRangesOnce;
+
+static void RefreshHiddenImageRanges() {
+    std::call_once(g_hiddenRangesOnce, []() {
+        uint32_t cnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
+        for (uint32_t i = 0; i < cnt && g_hiddenRangeCnt < 16; ++i) {
+            const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+            if (!IsSuspiciousImage(nm)) continue;
+            const auto* mh = reinterpret_cast<const struct mach_header_64*>(
+                g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i));
+            intptr_t slide = g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
+            if (!mh || mh->magic != MH_MAGIC_64) continue;
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(mh + 1);
+            for (uint32_t c = 0; c < mh->ncmds && g_hiddenRangeCnt < 16; ++c) {
+                const auto* lc = reinterpret_cast<const struct load_command*>(p);
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+                    if (seg->vmsize > 0 && strcmp(seg->segname, "__PAGEZERO") != 0) {
+                        uintptr_t s = static_cast<uintptr_t>(slide) + seg->vmaddr;
+                        g_hiddenRanges[g_hiddenRangeCnt++] = { s, s + seg->vmsize };
+                    }
+                }
+                p += lc->cmdsize;
+            }
+        }
+    });
+}
+
+static bool IsInsideHiddenRange(uintptr_t addr) {
+    RefreshHiddenImageRanges();
+    for (size_t i = 0; i < g_hiddenRangeCnt; ++i) {
+        if (addr >= g_hiddenRanges[i].start && addr < g_hiddenRanges[i].end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool OverlapsHiddenRange(uintptr_t addr, uintptr_t size, uintptr_t& outSkipTo) {
+    RefreshHiddenImageRanges();
+    uintptr_t end = (size > 0) ? (addr + size) : (addr + 1);
+    for (size_t i = 0; i < g_hiddenRangeCnt; ++i) {
+        if (addr < g_hiddenRanges[i].end && end > g_hiddenRanges[i].start) {
+            outSkipTo = g_hiddenRanges[i].end;
+            return true;
+        }
+    }
+    return false;
+}
 
 // Map filtered logical dyld index -> real dyld index (hides our dylib & any tweak dylibs completely)
 static uint32_t MapVisibleDyldIndex(uint32_t logicalIdx) {
@@ -139,12 +207,55 @@ static int HookUname(struct utsname* buf) {
 
 static bool IsBlockedPath(const char* path) {
     if (!path) return false;
-    return strstr(path, "unzipmrpcs.data") || strstr(path, "iedsafe") ||
-           strstr(path, "ios.crashsight") || strstr(path, "CoreAudioKitSupport") ||
-           strstr(path, "CustomCheat") || strstr(path, "PxExtObjc") ||
-           strstr(path, "Cydia") || strstr(path, "MobileSubstrate") ||
-           strstr(path, "ellekit") || strstr(path, "libhooker") ||
-           strstr(path, "frida");
+    return strstr(path, "unzipmrpcs.data") || strstr(path, "mrpcs_abort.dat") ||
+           strstr(path, "iedsafe") || strstr(path, "ios.crashsight") ||
+           strstr(path, "CoreAudioKitSupport") || strstr(path, "CustomCheat") ||
+           strstr(path, "PxExtObjc") || strstr(path, "Cydia") ||
+           strstr(path, "MobileSubstrate") || strstr(path, "ellekit") ||
+           strstr(path, "libhooker") || strstr(path, "substitute") ||
+           strstr(path, "frida") || strstr(path, "Frida") ||
+           strstr(path, "jbroot") || strstr(path, "/var/jb") ||
+           strstr(path, "Sileo") || strstr(path, "Zebra");
+}
+
+static int HookStat(const char* path, struct stat* buf) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_orig_stat ? g_orig_stat(path, buf) : stat(path, buf);
+}
+
+static int HookLstat(const char* path, struct stat* buf) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_orig_lstat ? g_orig_lstat(path, buf) : lstat(path, buf);
+}
+
+static int HookOpen(const char* path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = static_cast<mode_t>(va_arg(ap, int));
+        va_end(ap);
+    }
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    auto fn = g_orig_open ? g_orig_open : &open;
+    return (oflag & O_CREAT) ? fn(path, oflag, mode) : fn(path, oflag);
+}
+
+static FILE* HookFopen(const char* path, const char* mode) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return nullptr;
+    }
+    return g_orig_fopen ? g_orig_fopen(path, mode) : fopen(path, mode);
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -184,6 +295,10 @@ static struct tm* HookGmtime(const time_t* timer) {
 }
 
 static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bufsize) {
+    if (!g_orig_proc_regionfilename) {
+        g_orig_proc_regionfilename = reinterpret_cast<int(*)(int, uint64_t, void*, uint32_t)>(
+            dlsym(RTLD_DEFAULT, "proc_regionfilename"));
+    }
     int ret = g_orig_proc_regionfilename ? g_orig_proc_regionfilename(pid, addr, buf, bufsize) : 0;
     if (buf && ret > 0 && IsSuspiciousImage(static_cast<const char*>(buf))) {
         const char* spoof = "/usr/lib/libobjc.A.dylib";
@@ -207,13 +322,154 @@ static const char* HookDyldGetImageName(uint32_t idx) {
 }
 
 static int HookDladdr(const void* addr, Dl_info* info) {
-    int ret = dladdr(addr, info);
+    int ret = g_orig_dladdr ? g_orig_dladdr(addr, info) : dladdr(addr, info);
     if (ret != 0 && info && IsSuspiciousImage(info->dli_fname)) {
         info->dli_fname = "/usr/lib/libobjc.A.dylib";
+        uint32_t cnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
+            if (nm && strstr(nm, "libobjc.A.dylib")) {
+                info->dli_fbase = const_cast<void*>(reinterpret_cast<const void*>(
+                    g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i)));
+                break;
+            }
+        }
         info->dli_sname = nullptr;
         info->dli_saddr = nullptr;
     }
     return ret;
+}
+
+// Hide injected dylib segments from Mach VM region walkers (anogs+0x181658 / 0x207A28 / 0x159148)
+// while preserving containment invariants (*address <= queryAddr < *address + *size) on point-queries
+// such as anogs+0xE92C / 0x3B434 (which verify pointer permissions via vm_region_64).
+static kern_return_t HookVmRegion64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
+                                    vm_region_flavor_t flavor, vm_region_info_t info,
+                                    mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
+    auto fn = g_orig_vm_region_64 ? g_orig_vm_region_64 : &vm_region_64;
+    if (!address || !size || !infoCnt) return fn(target_task, address, size, flavor, info, infoCnt, object_name);
+    uintptr_t queryAddr = static_cast<uintptr_t>(*address);
+    if (IsInsideHiddenRange(queryAddr)) {
+        // Direct point-query onto one of our hook/stub functions: let kernel report authentic RX/RO segment info
+        // so *address <= queryAddr < *address + *size holds (dladdr/proc_regionfilename already spoof the path).
+        return fn(target_task, address, size, flavor, info, infoCnt, object_name);
+    }
+    mach_msg_type_number_t savedCnt = *infoCnt;
+    for (int guard = 0; guard < 8; ++guard) {
+        *infoCnt = savedCnt;
+        kern_return_t kr = fn(target_task, address, size, flavor, info, infoCnt, object_name);
+        if (kr != KERN_SUCCESS) return kr;
+        uintptr_t skipTo = 0;
+        if (!OverlapsHiddenRange(static_cast<uintptr_t>(*address), static_cast<uintptr_t>(*size), skipTo)) {
+            return KERN_SUCCESS;
+        }
+        *address = static_cast<vm_address_t>(skipTo);
+    }
+    return fn(target_task, address, size, flavor, info, infoCnt, object_name);
+}
+
+static kern_return_t HookVmRegionRecurse64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
+                                           natural_t* nesting_depth, vm_region_recurse_info_t info,
+                                           mach_msg_type_number_t* infoCnt) {
+    auto fn = g_orig_vm_region_recurse_64 ? g_orig_vm_region_recurse_64 : &vm_region_recurse_64;
+    if (!address || !size || !nesting_depth || !infoCnt) {
+        return fn(target_task, address, size, nesting_depth, info, infoCnt);
+    }
+    uintptr_t queryAddr = static_cast<uintptr_t>(*address);
+    if (IsInsideHiddenRange(queryAddr)) {
+        return fn(target_task, address, size, nesting_depth, info, infoCnt);
+    }
+    natural_t savedDepth = *nesting_depth;
+    mach_msg_type_number_t savedCnt = *infoCnt;
+    for (int guard = 0; guard < 8; ++guard) {
+        *nesting_depth = savedDepth;
+        *infoCnt = savedCnt;
+        kern_return_t kr = fn(target_task, address, size, nesting_depth, info, infoCnt);
+        if (kr != KERN_SUCCESS) return kr;
+        uintptr_t skipTo = 0;
+        if (!OverlapsHiddenRange(static_cast<uintptr_t>(*address), static_cast<uintptr_t>(*size), skipTo)) {
+            return KERN_SUCCESS;
+        }
+        *address = static_cast<vm_address_t>(skipTo);
+    }
+    return fn(target_task, address, size, nesting_depth, info, infoCnt);
+}
+
+static kern_return_t HookMachVmRegionRecurse(vm_map_t target_task, uint64_t* address, uint64_t* size,
+                                             natural_t* nesting_depth, vm_region_recurse_info_t info,
+                                             mach_msg_type_number_t* infoCnt) {
+    if (!g_orig_mach_vm_region_recurse) {
+        g_orig_mach_vm_region_recurse = reinterpret_cast<MachVmRegionRecurseFn>(
+            (g_orig_dlsym ? g_orig_dlsym : &dlsym)(RTLD_DEFAULT, "mach_vm_region_recurse"));
+    }
+    if (!g_orig_mach_vm_region_recurse) return KERN_FAILURE;
+    if (!address || !size || !nesting_depth || !infoCnt) {
+        return g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
+    }
+    uintptr_t queryAddr = static_cast<uintptr_t>(*address);
+    if (IsInsideHiddenRange(queryAddr)) {
+        return g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
+    }
+    natural_t savedDepth = *nesting_depth;
+    mach_msg_type_number_t savedCnt = *infoCnt;
+    for (int guard = 0; guard < 8; ++guard) {
+        *nesting_depth = savedDepth;
+        *infoCnt = savedCnt;
+        kern_return_t kr = g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
+        if (kr != KERN_SUCCESS) return kr;
+        uintptr_t skipTo = 0;
+        if (!OverlapsHiddenRange(static_cast<uintptr_t>(*address), static_cast<uintptr_t>(*size), skipTo)) {
+            return KERN_SUCCESS;
+        }
+        *address = static_cast<uint64_t>(skipTo);
+    }
+    return g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
+}
+
+// Zero external modification counters (TASK_EXTMOD_INFO = 19 @ anogs+0x945C)
+// and provide thread-safe filtered dyld_all_image_infos copy if TASK_DYLD_INFO (17) is queried
+static std::mutex g_taskDyldMtx;
+static dyld_all_image_infos g_spoofedAllInfos{};
+static dyld_image_info g_spoofedImgArr[2048] = {};
+
+static kern_return_t HookTaskInfo(task_name_t target_task, task_flavor_t flavor,
+                                  task_info_t task_info_out, mach_msg_type_number_t* task_info_outCnt) {
+    auto fn = g_orig_task_info ? g_orig_task_info : &task_info;
+    kern_return_t kr = fn(target_task, flavor, task_info_out, task_info_outCnt);
+    if (kr != KERN_SUCCESS || !task_info_out || !task_info_outCnt) return kr;
+
+    if (flavor == TASK_EXTMOD_INFO && *task_info_outCnt >= TASK_EXTMOD_INFO_COUNT) {
+        auto* ext = reinterpret_cast<task_extmod_info_data_t*>(task_info_out);
+        memset(&ext->extmod_statistics, 0, sizeof(ext->extmod_statistics));
+    } else if (flavor == TASK_DYLD_INFO && *task_info_outCnt >= TASK_DYLD_INFO_COUNT) {
+        auto* di = reinterpret_cast<task_dyld_info_data_t*>(task_info_out);
+        if (di->all_image_info_addr != 0) {
+            std::lock_guard<std::mutex> lk(g_taskDyldMtx);
+            const auto* realInfos = reinterpret_cast<const dyld_all_image_infos*>(
+                static_cast<uintptr_t>(di->all_image_info_addr));
+            if (realInfos && realInfos->infoArray && realInfos->infoArrayCount > 0 &&
+                realInfos->infoArrayCount < 2048) {
+                uint32_t outCnt = 0;
+                for (uint32_t i = 0; i < realInfos->infoArrayCount && outCnt < 2048; ++i) {
+                    const auto& ent = realInfos->infoArray[i];
+                    if (!IsSuspiciousImage(ent.imageFilePath)) {
+                        g_spoofedImgArr[outCnt++] = ent;
+                    }
+                }
+                g_spoofedAllInfos = *realInfos;
+                g_spoofedAllInfos.infoArray = g_spoofedImgArr;
+                g_spoofedAllInfos.infoArrayCount = outCnt;
+                di->all_image_info_addr = reinterpret_cast<mach_vm_address_t>(&g_spoofedAllInfos);
+            }
+        }
+    }
+    return kr;
+}
+
+// Mask VPN / HTTP proxy telemetry check in anogs+0x39B6C
+static CFDictionaryRef HookCFNetworkCopySystemProxySettings(void) {
+    return CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0,
+                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
 static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result) {
@@ -241,6 +497,15 @@ static void* HookDlsym(void* handle, const char* symbol) {
         if (strcmp(symbol, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
         if (strcmp(symbol, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
         if (strcmp(symbol, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
+        if (strcmp(symbol, "vm_region_64") == 0) return reinterpret_cast<void*>(&HookVmRegion64);
+        if (strcmp(symbol, "vm_region_recurse_64") == 0) return reinterpret_cast<void*>(&HookVmRegionRecurse64);
+        if (strcmp(symbol, "mach_vm_region_recurse") == 0) return reinterpret_cast<void*>(&HookMachVmRegionRecurse);
+        if (strcmp(symbol, "task_info") == 0) return reinterpret_cast<void*>(&HookTaskInfo);
+        if (strcmp(symbol, "proc_regionfilename") == 0) return reinterpret_cast<void*>(&HookProcRegionFilename);
+        if (strcmp(symbol, "stat") == 0) return reinterpret_cast<void*>(&HookStat);
+        if (strcmp(symbol, "lstat") == 0) return reinterpret_cast<void*>(&HookLstat);
+        if (strcmp(symbol, "open") == 0) return reinterpret_cast<void*>(&HookOpen);
+        if (strcmp(symbol, "fopen") == 0) return reinterpret_cast<void*>(&HookFopen);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -289,6 +554,10 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "uname",                         reinterpret_cast<void*>(&HookUname),                    reinterpret_cast<void**>(&g_orig_uname) },
         { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),      reinterpret_cast<void**>(&g_orig_sec_item_copy_matching) },
         { "access",                        reinterpret_cast<void*>(&HookAccess),                   reinterpret_cast<void**>(&g_orig_access) },
+        { "stat",                          reinterpret_cast<void*>(&HookStat),                     reinterpret_cast<void**>(&g_orig_stat) },
+        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                    reinterpret_cast<void**>(&g_orig_lstat) },
+        { "open",                          reinterpret_cast<void*>(&HookOpen),                     reinterpret_cast<void**>(&g_orig_open) },
+        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
@@ -297,12 +566,18 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),       reinterpret_cast<void**>(&g_orig_dyld_get_image_header) },
         { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),  reinterpret_cast<void**>(&g_orig_dyld_get_image_vmaddr_slide) },
         { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
-        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   nullptr },
+        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   reinterpret_cast<void**>(&g_orig_dladdr) },
         { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
+        { "vm_region_64",                  reinterpret_cast<void*>(&HookVmRegion64),               reinterpret_cast<void**>(&g_orig_vm_region_64) },
+        { "vm_region_recurse_64",          reinterpret_cast<void*>(&HookVmRegionRecurse64),        reinterpret_cast<void**>(&g_orig_vm_region_recurse_64) },
+        { "mach_vm_region_recurse",        reinterpret_cast<void*>(&HookMachVmRegionRecurse),      reinterpret_cast<void**>(&g_orig_mach_vm_region_recurse) },
+        { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                 reinterpret_cast<void**>(&g_orig_task_info) },
+        { "CFNetworkCopySystemProxySettings", reinterpret_cast<void*>(&HookCFNetworkCopySystemProxySettings), reinterpret_cast<void**>(&g_orig_cfnet_proxy) },
     };
 
     for (size_t s = 0; s < nDataSegs; ++s) {
         const auto* seg = dataSegs[s];
+        const bool isConstSeg = (strcmp(seg->segname, "__DATA_CONST") == 0);
         const auto* sects = reinterpret_cast<const struct section_64*>(seg + 1);
         for (uint32_t j = 0; j < seg->nsects; ++j) {
             uint32_t type = sects[j].flags & SECTION_TYPE;
@@ -312,8 +587,7 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
             void** table = reinterpret_cast<void**>(static_cast<uintptr_t>(slide) + sects[j].addr);
             vm_address_t pageStart = reinterpret_cast<vm_address_t>(table) & ~(vm_page_size - 1);
             vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
-            vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
-                       VM_PROT_READ | VM_PROT_WRITE);
+            bool unlocked = false;
             for (size_t k = 0; k < cnt; ++k) {
                 uint32_t symIdx = indSyms[indOff + k];
                 if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||
@@ -323,7 +597,14 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
                 const char* bare = symName + 1;
                 for (const auto& rb : rebinds) {
                     if (strcmp(bare, rb.name) == 0) {
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
+                        if (!unlocked) {
+                            if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                           VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+                                break;
+                            }
+                            unlocked = true;
+                        }
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
                             *rb.orig = table[k];
                         }
                         table[k] = rb.rep;
@@ -331,8 +612,19 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
                     }
                 }
             }
+            if (unlocked && isConstSeg) {
+                vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE, VM_PROT_READ);
+            }
         }
     }
+}
+
+static bool IsTargetAppImage(const char* name) {
+    if (!name || IsSuspiciousImage(name)) return false;
+    // Only rebind inside the app bundle images (ShadowTrackerExtra, anogs.framework, and app Frameworks),
+    // leaving all 400+ Apple dyld_shared_cache system frameworks untouched and in pristine clean state.
+    return strstr(name, ".app/") != nullptr || strstr(name, "ShadowTrackerExtra") != nullptr ||
+           strstr(name, "anogs") != nullptr;
 }
 
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {
@@ -344,7 +636,7 @@ void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
     for (uint32_t i = 0; i < cnt; ++i) {
         const struct mach_header* mh = g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i);
         const char* name = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-        if (!name || IsSuspiciousImage(name)) continue;
+        if (!IsTargetAppImage(name)) continue;
         intptr_t slide = g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
         RebindInImage(mh, slide);
     }

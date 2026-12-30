@@ -87,11 +87,11 @@ using RecvMsgFn  = ssize_t (*)(int, struct msghdr*, int);
 using SelectFn   = int     (*)(int, fd_set*, fd_set*, fd_set*, struct timeval*);
 using PollFn     = int     (*)(struct pollfd*, nfds_t, int);
 
-static RecvFromFn g_orig_recvfrom = nullptr;
-static RecvFn     g_orig_recv     = nullptr;
-static RecvMsgFn  g_orig_recvmsg  = nullptr;
-static SelectFn   g_orig_select   = nullptr;
-static PollFn     g_orig_poll     = nullptr;
+static RecvFromFn g_orig_recvfrom = &recvfrom;
+static RecvFn     g_orig_recv     = &recv;
+static RecvMsgFn  g_orig_recvmsg  = &recvmsg;
+static SelectFn   g_orig_select   = &select;
+static PollFn     g_orig_poll     = &poll;
 
 static inline bool IsGameUdpSocket(int sockfd, const struct sockaddr* addr) {
     int sockType = 0;
@@ -410,6 +410,7 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
 
     for (size_t s = 0; s < nDataSegs; ++s) {
         const auto* seg = dataSegs[s];
+        const bool isConstSeg = (std::strcmp(seg->segname, "__DATA_CONST") == 0);
         const auto* sects = reinterpret_cast<const struct section_64*>(seg + 1);
         for (uint32_t j = 0; j < seg->nsects; ++j) {
             uint32_t type = sects[j].flags & SECTION_TYPE;
@@ -419,8 +420,7 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
             void** table = reinterpret_cast<void**>(static_cast<uintptr_t>(slide) + sects[j].addr);
             vm_address_t pageStart = reinterpret_cast<vm_address_t>(table) & ~(vm_page_size - 1);
             vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
-            vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
-                       VM_PROT_READ | VM_PROT_WRITE);
+            bool unlocked = false;
             for (size_t k = 0; k < cnt; ++k) {
                 uint32_t symIdx = indSyms[indOff + k];
                 if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||
@@ -430,13 +430,23 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
                 const char* bare = symName + 1;
                 for (const auto& rb : rebinds) {
                     if (std::strcmp(bare, rb.name) == 0) {
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
+                        if (!unlocked) {
+                            if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                           VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+                                break;
+                            }
+                            unlocked = true;
+                        }
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
                             *rb.orig = table[k];
                         }
                         table[k] = rb.rep;
                         break;
                     }
                 }
+            }
+            if (unlocked && isConstSeg) {
+                vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE, VM_PROT_READ);
             }
         }
     }
