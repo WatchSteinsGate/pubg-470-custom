@@ -585,9 +585,28 @@ void Tick(uintptr_t world, uintptr_t localPawn,
         return;
     }
 
+    // Cap effective delay to stay inside UE4 server lag-compensation window (~200ms) when occluded/shooting
     int clampDelay = static_cast<int>(bt.delayMs);
     if (clampDelay < 30) clampDelay = 30;
     if (clampDelay > 420) clampDelay = 420;
+    if (bt.style == 1 && isFiring && clampDelay > 190) {
+        bool anyVisibleNearCrosshair = false;
+        float hcx = screenW * 0.5f;
+        float hcy = screenH * 0.5f;
+        for (const auto& p : players) {
+            if (!p.isVisible || p.isTeammate || p.isKnocked || p.distanceMeters > bt.maxRangeM) continue;
+            FVector2D scr{};
+            if (WorldToScreen(p.bones[UE4::B_CHEST], pov, screenW, screenH, scr)) {
+                if (std::hypotf(scr.X - hcx, scr.Y - hcy) < 220.0f) {
+                    anyVisibleNearCrosshair = true;
+                    break;
+                }
+            }
+        }
+        if (!anyVisibleNearCrosshair) {
+            clampDelay = 190;
+        }
+    }
     g_activeDelayMs.store(clampDelay, std::memory_order_relaxed);
 
     // ========================================================================
@@ -691,10 +710,17 @@ void Tick(uintptr_t world, uintptr_t localPawn,
                 float ageMs = std::chrono::duration<float, std::milli>(now - smp.ts).count();
                 if (ageMs < 25.0f || ageMs > maxWindowMs) continue;
                 // Must have actually moved at least 25cm from live pos to be worth rewinding
-                if (smp.worldPos.DistToMeters(h.lastLivePos) < 0.25f) continue;
+                float rewindDistM = smp.worldPos.DistToMeters(h.lastLivePos);
+                if (rewindDistM < 0.25f) continue;
 
-                // Cover-peek magic: if enemy is currently behind cover, strongly prefer a sample where they WERE visible!
-                if (!p.isVisible && !smp.visible) continue;
+                // Server Lag-Comp LoS / Wall-Bang Guard:
+                // When an enemy is occluded behind cover (!p.isVisible), keep rewind strictly inside
+                // UE4's valid server lag-compensation envelope (<= 190ms and <= 1.8m corner displacement)
+                // so ServerNotifyHit never logs a shoot-through-wall / wallhack violation.
+                if (!p.isVisible) {
+                    if (!smp.visible) continue;
+                    if (ageMs > 190.0f || rewindDistM > 1.8f) continue;
+                }
 
                 FVector2D scr{};
                 if (!WorldToScreen(smp.chestPos, pov, screenW, screenH, scr)) continue;

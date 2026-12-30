@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #include "antiban.h"
 #include "zolo_hooks.h"
 #include "../../offsets.h"
@@ -188,20 +189,22 @@ static void HookScreenShotNoop(id /*self*/, SEL /*_cmd*/, id /*arg*/) {
     // Blind anogs report-time ScreenShot capture
 }
 
+static void SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
+    if (!cls || !sel || !newImp) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP orig = method_setImplementation(m, newImp);
+    if (orig && orig != newImp) {
+        RegisterSwizzledMethod(m, cls, sel, orig);
+    }
+}
+
 static void InstallAnogsScreenShotBlinder() {
     if (Class ssCls = objc_getClass("ScreenShot")) {
-        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("takeScreenShotEx:"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotNoop));
-        }
-        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("screenshotOfView:"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotReturnNil));
-        }
-        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("getAppWindowsForScreen:"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotReturnNil));
-        }
-        if (Method m = class_getInstanceMethod(ssCls, sel_registerName("getBufFromImage:"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookScreenShotReturnNullPtr));
-        }
+        SafeSwizzleMethod(ssCls, sel_registerName("takeScreenShotEx:"), reinterpret_cast<IMP>(&HookScreenShotNoop));
+        SafeSwizzleMethod(ssCls, sel_registerName("screenshotOfView:"), reinterpret_cast<IMP>(&HookScreenShotReturnNil));
+        SafeSwizzleMethod(ssCls, sel_registerName("getAppWindowsForScreen:"), reinterpret_cast<IMP>(&HookScreenShotReturnNil));
+        SafeSwizzleMethod(ssCls, sel_registerName("getBufFromImage:"), reinterpret_cast<IMP>(&HookScreenShotReturnNullPtr));
     }
 }
 
@@ -268,29 +271,93 @@ static NSOperatingSystemVersion HookOSVersion(id /*self*/, SEL /*_cmd*/) {
     return NSOperatingSystemVersion{ os.major, os.minor, os.patch };
 }
 
+static IMP g_orig_window_subviews = nullptr;
+static IMP g_orig_view_gestures = nullptr;
+static IMP g_orig_window_gestures = nullptr;
+
+static bool IsOurOverlayClassName(const char* name) {
+    if (!name) return false;
+    return strstr(name, "UISceneOverlayHostView") != nullptr ||
+           strstr(name, "CADisplayTouchObserver") != nullptr ||
+           strstr(name, "FloatingMenu") != nullptr;
+}
+
+static NSArray* FilterOverlayItems(NSArray* orig) {
+    if (!orig || orig.count == 0) return orig;
+    bool hasOurs = false;
+    for (id obj in orig) {
+        if (IsOurOverlayClassName(object_getClassName(obj))) {
+            hasOurs = true;
+            break;
+        }
+    }
+    if (!hasOurs) return orig;
+    NSMutableArray* filtered = [NSMutableArray arrayWithCapacity:orig.count];
+    for (id obj in orig) {
+        if (!IsOurOverlayClassName(object_getClassName(obj))) {
+            [filtered addObject:obj];
+        }
+    }
+    return filtered;
+}
+
+static NSArray* HookWindowSubviews(id self, SEL _cmd) {
+    using Fn = NSArray*(*)(id, SEL);
+    NSArray* orig = g_orig_window_subviews ? reinterpret_cast<Fn>(g_orig_window_subviews)(self, _cmd) : nil;
+    return FilterOverlayItems(orig);
+}
+
+static NSArray* HookViewGestureRecognizers(id self, SEL _cmd) {
+    using Fn = NSArray*(*)(id, SEL);
+    NSArray* orig = g_orig_view_gestures ? reinterpret_cast<Fn>(g_orig_view_gestures)(self, _cmd) : nil;
+    return FilterOverlayItems(orig);
+}
+
+static NSArray* HookWindowGestureRecognizers(id self, SEL _cmd) {
+    using Fn = NSArray*(*)(id, SEL);
+    NSArray* orig = g_orig_window_gestures ? reinterpret_cast<Fn>(g_orig_window_gestures)(self, _cmd) : nil;
+    return FilterOverlayItems(orig);
+}
+
 static void InstallObjCSpoofers() {
     if (Class devCls = objc_getClass("UIDevice")) {
-        if (Method m = class_getInstanceMethod(devCls, sel_registerName("identifierForVendor"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookIdentifierForVendor));
-        }
-        if (Method m = class_getInstanceMethod(devCls, sel_registerName("advertisingIdentifier"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
-        }
-        if (Method m = class_getInstanceMethod(devCls, sel_registerName("systemVersion"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookSystemVersion));
-        }
+        SafeSwizzleMethod(devCls, sel_registerName("identifierForVendor"), reinterpret_cast<IMP>(&HookIdentifierForVendor));
+        SafeSwizzleMethod(devCls, sel_registerName("advertisingIdentifier"), reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
+        SafeSwizzleMethod(devCls, sel_registerName("systemVersion"), reinterpret_cast<IMP>(&HookSystemVersion));
     }
     if (Class idMgr = objc_getClass("ASIdentifierManager")) {
-        if (Method m = class_getInstanceMethod(idMgr, sel_registerName("advertisingIdentifier"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
-        }
+        SafeSwizzleMethod(idMgr, sel_registerName("advertisingIdentifier"), reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
     }
     if (Class procCls = objc_getClass("NSProcessInfo")) {
-        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersionString"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookOSVersionString));
+        SafeSwizzleMethod(procCls, sel_registerName("operatingSystemVersionString"), reinterpret_cast<IMP>(&HookOSVersionString));
+        SafeSwizzleMethod(procCls, sel_registerName("operatingSystemVersion"), reinterpret_cast<IMP>(&HookOSVersion));
+    }
+    if (Class winCls = objc_getClass("UIWindow")) {
+        SEL svSel = sel_registerName("subviews");
+        if (Method m = class_getInstanceMethod(winCls, svSel)) {
+            IMP orig = method_setImplementation(m, reinterpret_cast<IMP>(&HookWindowSubviews));
+            if (orig && orig != reinterpret_cast<IMP>(&HookWindowSubviews)) {
+                g_orig_window_subviews = orig;
+                RegisterSwizzledMethod(m, winCls, svSel, orig);
+            }
         }
-        if (Method m = class_getInstanceMethod(procCls, sel_registerName("operatingSystemVersion"))) {
-            method_setImplementation(m, reinterpret_cast<IMP>(&HookOSVersion));
+        SEL grSel = sel_registerName("gestureRecognizers");
+        if (Method m = class_getInstanceMethod(winCls, grSel)) {
+            IMP orig = method_setImplementation(m, reinterpret_cast<IMP>(&HookWindowGestureRecognizers));
+            if (orig && orig != reinterpret_cast<IMP>(&HookWindowGestureRecognizers)) {
+                g_orig_window_gestures = orig;
+                RegisterSwizzledMethod(m, winCls, grSel, orig);
+            }
+        }
+    }
+    if (Class viewCls = objc_getClass("UIView")) {
+        SEL grSel = sel_registerName("gestureRecognizers");
+        if (Method m = class_getInstanceMethod(viewCls, grSel)) {
+            IMP orig = method_setImplementation(m, reinterpret_cast<IMP>(&HookViewGestureRecognizers));
+            if (orig && orig != reinterpret_cast<IMP>(&HookViewGestureRecognizers)) {
+                g_orig_view_gestures = orig;
+                RegisterSwizzledMethod(m, viewCls, grSel, orig);
+            }
         }
     }
 }
@@ -370,6 +437,26 @@ static bool IsComponentClassMatch(uintptr_t comp, const char* expectedSubstr) {
     return it->second.find(expectedSubstr) != std::string::npos;
 }
 
+static void CleanShootWeaponAntiCheat(uintptr_t wpn) {
+    if (!IsComponentClassMatch(wpn, "STExtraShootWeapon")) return;
+
+    uintptr_t bulletUpload = Mem::Read<uintptr_t>(wpn + 0xFA0);
+    if (IsComponentClassMatch(bulletUpload, "BulletHitInfoUploadComponent")) {
+        if (Mem::Read<uint8_t>(bulletUpload + 0x1E8) != 1) {
+            Mem::Write<uint8_t>(bulletUpload + 0x1E8, 1);
+        }
+        if (Mem::Read<uint32_t>(bulletUpload + 0x1E4) != 0x1000000u) {
+            Mem::Write<uint32_t>(bulletUpload + 0x1E4, 0x1000000u);
+        }
+    }
+
+    uintptr_t wpnAc = Mem::Read<uintptr_t>(wpn + 0xCC0);
+    if (IsComponentClassMatch(wpnAc, "WeaponAntiCheatComp")) {
+        if (Mem::Read<uint8_t>(wpnAc + 0x284) != 0) Mem::Write<uint8_t>(wpnAc + 0x284, 0);
+        if (Mem::Read<uint8_t>(wpnAc + 0x294) != 0) Mem::Write<uint8_t>(wpnAc + 0x294, 0);
+    }
+}
+
 void ZeroUE4AntiCheat(uintptr_t localPawn) {
     if (!Mem::IsValidPtr(localPawn)) return;
 
@@ -392,26 +479,41 @@ void ZeroUE4AntiCheat(uintptr_t localPawn) {
         if (Mem::Read<uint64_t>(lagComp + 0x18C) != 0) Mem::Write<uint64_t>(lagComp + 0x18C, 0);
     }
 
-    // 3. WeaponManagerComponent -> CurrentWeapon -> BulletHitInfoUploadComponent (+0xFA0) & WeaponAntiCheatComp (+0xCC0)
+    // 3. WeaponManagerComponent -> CurrentWeapon + all equipped weapon slots
     uintptr_t wpnMgr = Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr);
     if (!IsComponentClassMatch(wpnMgr, "WeaponManagerComponent")) return;
-    uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
-    if (!IsComponentClassMatch(currWpn, "STExtraShootWeapon")) return;
 
-    uintptr_t bulletUpload = Mem::Read<uintptr_t>(currWpn + 0xFA0);
-    if (IsComponentClassMatch(bulletUpload, "BulletHitInfoUploadComponent")) {
-        if (Mem::Read<uint8_t>(bulletUpload + 0x1E8) != 1) {
-            Mem::Write<uint8_t>(bulletUpload + 0x1E8, 1);
-        }
-        if (Mem::Read<uint32_t>(bulletUpload + 0x1E4) != 0x1000000u) {
-            Mem::Write<uint32_t>(bulletUpload + 0x1E4, 0x1000000u);
+    uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
+    CleanShootWeaponAntiCheat(currWpn);
+
+    // Scan equipped weapon slots array in WeaponManagerComponent (typical TArray<ASTExtraWeapon*> around +0x4E8..+0x5D8)
+    // and clean any holstered/secondary STExtraShootWeapon instances too.
+    static uintptr_t s_cachedSlotsOff = 0;
+    if (s_cachedSlotsOff == 0) {
+        for (uintptr_t off = 0x4C0; off <= 0x620; off += 8) {
+            if (off == Offsets::WeaponMgr_CurrWeapon) continue;
+            uintptr_t arrData = Mem::Read<uintptr_t>(wpnMgr + off);
+            int32_t arrCnt = Mem::Read<int32_t>(wpnMgr + off + 8);
+            int32_t arrMax = Mem::Read<int32_t>(wpnMgr + off + 12);
+            if (!Mem::IsValidPtr(arrData) || arrCnt <= 0 || arrCnt > 8 || arrMax < arrCnt || arrMax > 16) continue;
+            uintptr_t elem0 = Mem::Read<uintptr_t>(arrData);
+            if (IsComponentClassMatch(elem0, "STExtraWeapon") || IsComponentClassMatch(elem0, "STExtraShootWeapon")) {
+                s_cachedSlotsOff = off;
+                break;
+            }
         }
     }
-
-    uintptr_t wpnAc = Mem::Read<uintptr_t>(currWpn + 0xCC0);
-    if (IsComponentClassMatch(wpnAc, "WeaponAntiCheatComp")) {
-        if (Mem::Read<uint8_t>(wpnAc + 0x284) != 0) Mem::Write<uint8_t>(wpnAc + 0x284, 0);
-        if (Mem::Read<uint8_t>(wpnAc + 0x294) != 0) Mem::Write<uint8_t>(wpnAc + 0x294, 0);
+    if (s_cachedSlotsOff != 0) {
+        uintptr_t arrData = Mem::Read<uintptr_t>(wpnMgr + s_cachedSlotsOff);
+        int32_t arrCnt = Mem::Read<int32_t>(wpnMgr + s_cachedSlotsOff + 8);
+        if (Mem::IsValidPtr(arrData) && arrCnt > 0 && arrCnt <= 8) {
+            for (int32_t i = 0; i < arrCnt; ++i) {
+                uintptr_t wpn = Mem::Read<uintptr_t>(arrData + static_cast<uintptr_t>(i) * sizeof(uintptr_t));
+                if (wpn && wpn != currWpn) {
+                    CleanShootWeaponAntiCheat(wpn);
+                }
+            }
+        }
     }
 }
 

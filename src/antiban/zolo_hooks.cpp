@@ -15,6 +15,9 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/syscall.h>
+#include <sys/mman.h>
+#include <sys/param.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -85,6 +88,22 @@ static int (*g_orig_openat)(int, const char*, int, ...) = &openat;
 static FILE* (*g_orig_fopen)(const char*, const char*) = &fopen;
 static int (*g_orig_statfs)(const char*, struct statfs*) = &statfs;
 static DIR* (*g_orig_opendir)(const char*) = &opendir;
+static struct dirent* (*g_orig_readdir)(DIR*) = &readdir;
+static int (*g_orig_readdir_r)(DIR*, struct dirent*, struct dirent**) = &readdir_r;
+static ssize_t (*g_orig_readlink)(const char*, char*, size_t) = &readlink;
+static void* (*g_orig_dlopen)(const char*, int) = &dlopen;
+static int (*g_orig_syscall)(int, ...) = nullptr;
+static IMP (*g_orig_method_get_imp)(Method) = &method_getImplementation;
+static IMP (*g_orig_class_get_method_imp)(Class, SEL) = &class_getMethodImplementation;
+
+struct SwizzledMethodEntry {
+    Method m;
+    Class cls;
+    SEL sel;
+    IMP origImp;
+};
+static std::mutex g_swizzleMtx;
+static std::vector<SwizzledMethodEntry> g_swizzledMethods;
 
 struct AddrRange { uintptr_t start; uintptr_t end; };
 static AddrRange g_hiddenRanges[16] = {};
@@ -293,6 +312,145 @@ static DIR* HookOpendir(const char* name) {
         return nullptr;
     }
     return g_orig_opendir ? g_orig_opendir(name) : opendir(name);
+}
+
+static struct dirent* HookReaddir(DIR* dirp) {
+    auto fn = g_orig_readdir ? g_orig_readdir : &readdir;
+    if (!dirp) return fn(dirp);
+    for (int guard = 0; guard < 128; ++guard) {
+        struct dirent* ent = fn(dirp);
+        if (!ent) return nullptr;
+        if (!IsSuspiciousImage(ent->d_name) && !IsBlockedPath(ent->d_name)) {
+            return ent;
+        }
+    }
+    return nullptr;
+}
+
+static int HookReaddirR(DIR* dirp, struct dirent* entry, struct dirent** result) {
+    auto fn = g_orig_readdir_r ? g_orig_readdir_r : &readdir_r;
+    if (!dirp || !entry || !result) return fn(dirp, entry, result);
+    for (int guard = 0; guard < 128; ++guard) {
+        int rc = fn(dirp, entry, result);
+        if (rc != 0 || !*result) return rc;
+        if (!IsSuspiciousImage((*result)->d_name) && !IsBlockedPath((*result)->d_name)) {
+            return 0;
+        }
+    }
+    *result = nullptr;
+    return 0;
+}
+
+static ssize_t HookReadlink(const char* path, char* buf, size_t bufsiz) {
+    if (IsBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    ssize_t n = g_orig_readlink ? g_orig_readlink(path, buf, bufsiz) : readlink(path, buf, bufsiz);
+    if (n > 0 && buf) {
+        char tmp[PATH_MAX + 1]{};
+        size_t copyLen = (static_cast<size_t>(n) < PATH_MAX) ? static_cast<size_t>(n) : PATH_MAX;
+        memcpy(tmp, buf, copyLen);
+        tmp[copyLen] = '\0';
+        if (IsBlockedPath(tmp) || IsSuspiciousImage(tmp)) {
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    return n;
+}
+
+static void* HookDlopen(const char* path, int mode) {
+    if (path && (IsBlockedPath(path) || IsSuspiciousImage(path))) {
+        return nullptr;
+    }
+    return g_orig_dlopen ? g_orig_dlopen(path, mode) : dlopen(path, mode);
+}
+
+static int HookSyscall(int number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    uintptr_t a0 = va_arg(ap, uintptr_t);
+    uintptr_t a1 = va_arg(ap, uintptr_t);
+    uintptr_t a2 = va_arg(ap, uintptr_t);
+    uintptr_t a3 = va_arg(ap, uintptr_t);
+    uintptr_t a4 = va_arg(ap, uintptr_t);
+    uintptr_t a5 = va_arg(ap, uintptr_t);
+    va_end(ap);
+
+    // Filter direct path-based syscalls (open/access/stat/lstat/statfs/readlink/openat/fstatat)
+    switch (number) {
+        case SYS_open:
+        case SYS_access:
+        case SYS_stat:
+        case SYS_lstat:
+        case SYS_statfs:
+        case SYS_readlink:
+#ifdef SYS_stat64
+        case SYS_stat64:
+#endif
+#ifdef SYS_lstat64
+        case SYS_lstat64:
+#endif
+#ifdef SYS_statfs64
+        case SYS_statfs64:
+#endif
+        {
+            const char* p = reinterpret_cast<const char*>(a0);
+            if (IsBlockedPath(p)) {
+                errno = ENOENT;
+                return -1;
+            }
+            break;
+        }
+        case SYS_openat:
+#ifdef SYS_fstatat
+        case SYS_fstatat:
+#endif
+#ifdef SYS_fstatat64
+        case SYS_fstatat64:
+#endif
+        {
+            const char* p = reinterpret_cast<const char*>(a1);
+            if (IsBlockedPath(p)) {
+                errno = ENOENT;
+                return -1;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+
+    if (!g_orig_syscall) {
+        g_orig_syscall = reinterpret_cast<int(*)(int, ...)>(
+            (g_orig_dlsym ? g_orig_dlsym : &dlsym)(RTLD_DEFAULT, "syscall"));
+    }
+    if (!g_orig_syscall) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return g_orig_syscall(number, a0, a1, a2, a3, a4, a5);
+}
+
+static IMP HookMethodGetImplementation(Method m) {
+    if (m) {
+        std::lock_guard<std::mutex> lk(g_swizzleMtx);
+        for (const auto& e : g_swizzledMethods) {
+            if (e.m == m && e.origImp) return e.origImp;
+        }
+    }
+    return g_orig_method_get_imp ? g_orig_method_get_imp(m) : method_getImplementation(m);
+}
+
+static IMP HookClassGetMethodImplementation(Class cls, SEL sel) {
+    if (cls && sel) {
+        std::lock_guard<std::mutex> lk(g_swizzleMtx);
+        for (const auto& e : g_swizzledMethods) {
+            if (e.cls == cls && e.sel == sel && e.origImp) return e.origImp;
+        }
+    }
+    return g_orig_class_get_method_imp ? g_orig_class_get_method_imp(cls, sel) : class_getMethodImplementation(cls, sel);
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -546,6 +704,13 @@ static void* HookDlsym(void* handle, const char* symbol) {
         if (strcmp(symbol, "fopen") == 0) return reinterpret_cast<void*>(&HookFopen);
         if (strcmp(symbol, "statfs") == 0) return reinterpret_cast<void*>(&HookStatfs);
         if (strcmp(symbol, "opendir") == 0) return reinterpret_cast<void*>(&HookOpendir);
+        if (strcmp(symbol, "readdir") == 0) return reinterpret_cast<void*>(&HookReaddir);
+        if (strcmp(symbol, "readdir_r") == 0) return reinterpret_cast<void*>(&HookReaddirR);
+        if (strcmp(symbol, "readlink") == 0) return reinterpret_cast<void*>(&HookReadlink);
+        if (strcmp(symbol, "dlopen") == 0) return reinterpret_cast<void*>(&HookDlopen);
+        if (strcmp(symbol, "syscall") == 0) return reinterpret_cast<void*>(&HookSyscall);
+        if (strcmp(symbol, "method_getImplementation") == 0) return reinterpret_cast<void*>(&HookMethodGetImplementation);
+        if (strcmp(symbol, "class_getMethodImplementation") == 0) return reinterpret_cast<void*>(&HookClassGetMethodImplementation);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -601,6 +766,13 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
         { "statfs",                        reinterpret_cast<void*>(&HookStatfs),                   reinterpret_cast<void**>(&g_orig_statfs) },
         { "opendir",                       reinterpret_cast<void*>(&HookOpendir),                  reinterpret_cast<void**>(&g_orig_opendir) },
+        { "readdir",                       reinterpret_cast<void*>(&HookReaddir),                  reinterpret_cast<void**>(&g_orig_readdir) },
+        { "readdir_r",                     reinterpret_cast<void*>(&HookReaddirR),                 reinterpret_cast<void**>(&g_orig_readdir_r) },
+        { "readlink",                      reinterpret_cast<void*>(&HookReadlink),                 reinterpret_cast<void**>(&g_orig_readlink) },
+        { "dlopen",                        reinterpret_cast<void*>(&HookDlopen),                   reinterpret_cast<void**>(&g_orig_dlopen) },
+        { "syscall",                       reinterpret_cast<void*>(&HookSyscall),                  reinterpret_cast<void**>(&g_orig_syscall) },
+        { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),  reinterpret_cast<void**>(&g_orig_method_get_imp) },
+        { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation), reinterpret_cast<void**>(&g_orig_class_get_method_imp) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
@@ -672,6 +844,18 @@ static bool IsTargetAppImage(const char* name) {
 
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {
     RebindInImage(mh, slide);
+}
+
+void RegisterSwizzledMethod(Method m, Class cls, SEL sel, IMP origImp) {
+    if (!m || !origImp) return;
+    std::lock_guard<std::mutex> lk(g_swizzleMtx);
+    for (auto& e : g_swizzledMethods) {
+        if (e.m == m) {
+            e.origImp = origImp;
+            return;
+        }
+    }
+    g_swizzledMethods.push_back({ m, cls, sel, origImp });
 }
 
 void InstallZoloCHooks(uintptr_t /*anogsBase*/) {

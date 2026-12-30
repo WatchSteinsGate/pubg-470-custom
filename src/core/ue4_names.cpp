@@ -103,13 +103,9 @@ void ProcessEvent(uintptr_t obj, uintptr_t func, void* params) {
     uintptr_t fnPtr = Mem::Read<uintptr_t>(vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t));
     if (!Mem::IsValidPtr(fnPtr)) return;
 
-    // Only set FUNC_Native (0x400) if not already set; avoid needless UFunction flag writes every frame
-    uint32_t origFlags = Mem::Read<uint32_t>(func + Offsets::UFunction_FuncFlags);
-    bool needFlag = (origFlags & 0x400u) == 0;
-    if (needFlag) Mem::Write<uint32_t>(func + Offsets::UFunction_FuncFlags, origFlags | 0x400u);
+    // Never mutate UFunction::FunctionFlags (+0x70); all called UE4 functions are native.
     using ProcessEventFn = void(*)(uintptr_t, uintptr_t, void*);
     reinterpret_cast<ProcessEventFn>(fnPtr)(obj, func, params);
-    if (needFlag) Mem::Write<uint32_t>(func + Offsets::UFunction_FuncFlags, origFlags);
 }
 
 void WarmupNameAndObjectCaches() {

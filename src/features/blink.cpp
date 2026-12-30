@@ -1,6 +1,7 @@
 #include "blink.h"
 #include "../core/config.h"
 #include "../core/safe_mem.h"
+#include "../../offsets.h"
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -475,6 +476,16 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     }
 
     const auto& cfg = Config::Get().blink;
+
+    // Auto-flush immediately if the local player fires a shot while Blink is holding packets
+    // so ServerFire / ServerNotifyHit never transmit with stale Blink timestamps.
+    uint8_t isFiring = 0;
+    if (Mem::SafeRead(localPawn + Offsets::Char_bIsFiring, &isFiring, sizeof(isFiring)) && isFiring != 0) {
+        if (!g_inPulseGap.load(std::memory_order_acquire)) {
+            SetActive(false, currentWorldPos, currentHp);
+            return;
+        }
+    }
 
     // Auto-cancel on damage: if local HP dropped since Blink started, drop queued packets & snap back
     if (cfg.cancelOnDamage && currentHp >= 0.0f) {
