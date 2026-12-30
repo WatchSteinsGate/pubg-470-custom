@@ -587,7 +587,7 @@ struct HookedVtableEntry {
 };
 
 static std::mutex g_peMtx;
-static HookedVtableEntry g_peVtables[32] = {};
+static HookedVtableEntry g_peVtables[64] = {};
 static size_t g_peVtableCnt = 0;
 static std::unordered_map<uintptr_t, bool> g_peDropCache;
 
@@ -689,7 +689,7 @@ static void HookVtableProcessEvent(uintptr_t obj) {
             return;
         }
     }
-    if (g_peVtableCnt >= 32) return;
+    if (g_peVtableCnt >= 64) return;
 
     vm_address_t page = slotAddr & ~(vm_page_size - 1);
     if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
@@ -697,10 +697,10 @@ static void HookVtableProcessEvent(uintptr_t obj) {
     }
     g_peVtables[g_peVtableCnt++] = { vtable, reinterpret_cast<ProcessEventFn>(curFn) };
     *reinterpret_cast<uintptr_t*>(slotAddr) = reinterpret_cast<uintptr_t>(&HookUE4ProcessEvent);
-    vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
+    // Keep __DATA page writable so co-located globals/data on the same 16KB page never fault.
 }
 
-static void ScanAndHookUE4ReportVtables() {
+static void ScanAndHookUE4ReportVtablesChunked() {
     uintptr_t base = Mem::GetImageBase("ShadowTrackerExtra", true);
     if (!base) return;
     uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
@@ -710,7 +710,12 @@ static void ScanAndHookUE4ReportVtables() {
     int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
     if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return;
 
-    for (int32_t i = 0; i < count; ++i) {
+    static int32_t s_cursor = 0;
+    if (s_cursor >= count) s_cursor = 0;
+    int32_t end = s_cursor + 2000;
+    if (end > count) end = count;
+
+    for (int32_t i = s_cursor; i < end; ++i) {
         uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
         if (!Mem::IsValidPtr(obj)) continue;
         if (IsComponentClassMatch(obj, "NetworkReportActor") ||
@@ -720,6 +725,7 @@ static void ScanAndHookUE4ReportVtables() {
             HookVtableProcessEvent(obj);
         }
     }
+    s_cursor = (end >= count) ? 0 : end;
 }
 
 void TickUE4AntiCheat(uintptr_t world, uintptr_t localPC, uintptr_t localPawn) {
@@ -742,10 +748,7 @@ void TickUE4AntiCheat(uintptr_t world, uintptr_t localPC, uintptr_t localPawn) {
         HookVtableProcessEvent(localPC);
     }
     if (world) {
-        static uint32_t s_scanTick = 0;
-        if ((s_scanTick++ % 180u) == 0u) {
-            ScanAndHookUE4ReportVtables();
-        }
+        ScanAndHookUE4ReportVtablesChunked();
     }
 }
 
