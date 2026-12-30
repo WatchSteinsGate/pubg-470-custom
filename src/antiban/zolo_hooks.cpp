@@ -719,61 +719,6 @@ static void* HookDlsym(void* handle, const char* symbol) {
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
 
-static uintptr_t g_orig_shadow_anosdk_ioctl = 0;
-static uintptr_t g_orig_shadow_anosdk_get_report2 = 0;
-
-static void ScrubAnoBuffer(char* buf, size_t len) {
-    if (!Mem::IsValidPtr(reinterpret_cast<uintptr_t>(buf)) || len < 4 || len > 0x10000) return;
-    static const char* kScrub[] = {
-        "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
-        "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
-        "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
-        "Support7ha", "Utility8z53", "Utilityyrq",
-        "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
-    };
-    for (const char* s : kScrub) {
-        size_t nlen = strlen(s);
-        if (nlen == 0 || nlen > len) continue;
-        for (size_t i = 0; i <= len - nlen; ++i) {
-            if (memcmp(buf + i, s, nlen) == 0) {
-                memset(buf + i, ' ', nlen);
-            }
-        }
-    }
-}
-
-static uint64_t HookShadowAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
-    if (!g_orig_shadow_anosdk_ioctl) return 0;
-    using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
-    uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, a1, outBuf, outLen, a4);
-    if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
-        if ((kZeroMask >> cmd) & 1ULL) {
-            ret = 0;
-        }
-    }
-    ScrubAnoBuffer(outBuf, outLen);
-    return ret;
-}
-
-static void* HookShadowAnoSDKGetReportData2(void* a0, void* a1, void* a2) {
-    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    uintptr_t mainBase = Mem::GetImageBase("ShadowTrackerExtra", true);
-    if (mainBase && lr >= mainBase + 0x33A0F70 && lr < mainBase + 0x33A1040) {
-        return nullptr;
-    }
-    if (!g_orig_shadow_anosdk_get_report2) return nullptr;
-    using Fn = void*(*)(void*, void*, void*);
-    void* res = reinterpret_cast<Fn>(g_orig_shadow_anosdk_get_report2)(a0, a1, a2);
-    if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(res))) {
-        uint16_t len = *reinterpret_cast<uint16_t*>(res);
-        if (len >= 4 && len <= 0x4000) {
-            ScrubAnoBuffer(reinterpret_cast<char*>(res) + 2, len);
-        }
-    }
-    return res;
-}
-
 // Minimal Mach-O lazy/non-lazy symbol pointer rebinding (fishhook-style) on a single image
 static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
     if (!mh || mh->magic != MH_MAGIC_64) return;
@@ -853,8 +798,6 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "QAPMReportSenceCustomPref",     reinterpret_cast<void*>(&HookStubZero),                 nullptr },
         { "QAPMReportSenceEI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
         { "QAPMReportSencePI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
-        { "AnoSDKIoctl",                   reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
-        { "AnoSDKGetReportData2",          reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData2), reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report2) },
     };
 
     for (size_t s = 0; s < nDataSegs; ++s) {
