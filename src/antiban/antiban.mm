@@ -703,6 +703,43 @@ static void HookVtableProcessEvent(uintptr_t obj) {
     // Keep __DATA page writable so co-located globals/data on the same 16KB page never fault.
 }
 
+static bool IsReportClass(uintptr_t obj) {
+    if (!Mem::IsValidPtr(obj)) return false;
+    uintptr_t cls = Mem::Read<uintptr_t>(obj + Offsets::UObject_ClassPrivate);
+    if (!Mem::IsValidPtr(cls)) return false;
+
+    static std::unordered_map<uintptr_t, bool> s_reportClsCache;
+    auto it = s_reportClsCache.find(cls);
+    if (it != s_reportClsCache.end()) {
+        return it->second;
+    }
+
+    std::string name = UE4Names::GetObjectName(cls);
+    static const char* const kReportClasses[] = {
+        "NetworkReportActor",
+        "PlayerAntiCheatManager",
+        "SecuryInfoComponent",
+        "ClientReplayDataReporter",
+        "PlayerSecurityInfoCollector",
+        "TimeWatchDogComponent",
+        "SecurityLogWeaponCollector",
+        "EntityAntiCheatComponent",
+        "DefaultAntiCheatComponent",
+        "NetworkExceptionHandleSubsystem",
+        "EventReportComponent",
+    };
+    bool match = false;
+    for (const char* rc : kReportClasses) {
+        if (name.find(rc) != std::string::npos) {
+            match = true;
+            break;
+        }
+    }
+    if (s_reportClsCache.size() > 8192) s_reportClsCache.clear();
+    s_reportClsCache.emplace(cls, match);
+    return match;
+}
+
 static void ScanAndHookUE4ReportVtablesChunked() {
     uintptr_t base = Mem::GetImageBase("ShadowTrackerExtra", true);
     if (!base) return;
@@ -715,26 +752,13 @@ static void ScanAndHookUE4ReportVtablesChunked() {
 
     static int32_t s_cursor = 0;
     if (s_cursor >= count) s_cursor = 0;
-    int32_t end = s_cursor + 8000;
+    int32_t end = s_cursor + 2000;
     if (end > count) end = count;
 
     for (int32_t i = s_cursor; i < end; ++i) {
         uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
         if (!Mem::IsValidPtr(obj)) continue;
-        if (IsComponentClassMatch(obj, "NetworkReportActor") ||
-            IsComponentClassMatch(obj, "PlayerAntiCheatManager") ||
-            IsComponentClassMatch(obj, "SecuryInfoComponent") ||
-            IsComponentClassMatch(obj, "ClientReplayDataReporter") ||
-            IsComponentClassMatch(obj, "PlayerSecurityInfoCollector") ||
-            IsComponentClassMatch(obj, "TimeWatchDogComponent") ||
-            IsComponentClassMatch(obj, "SecurityLogWeaponCollector") ||
-            IsComponentClassMatch(obj, "EntityAntiCheatComponent") ||
-            IsComponentClassMatch(obj, "DefaultAntiCheatComponent") ||
-            IsComponentClassMatch(obj, "NetworkExceptionHandleSubsystem") ||
-            IsComponentClassMatch(obj, "EventReportComponent") ||
-            IsComponentClassMatch(obj, "GameState") ||
-            IsComponentClassMatch(obj, "PlayerState") ||
-            IsComponentClassMatch(obj, "NetConnection")) {
+        if (IsReportClass(obj)) {
             HookVtableProcessEvent(obj);
         }
     }
@@ -761,7 +785,6 @@ void TickUE4AntiCheat(uintptr_t world, uintptr_t localPC, uintptr_t localPawn) {
         HookVtableProcessEvent(localPC);
     }
     if (world) {
-        HookVtableProcessEvent(Mem::Read<uintptr_t>(world + Offsets::UWorld_GameState));
         ScanAndHookUE4ReportVtablesChunked();
     }
 }
