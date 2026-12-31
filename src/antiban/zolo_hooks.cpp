@@ -778,8 +778,10 @@ static void* HookShadowAnoSDKGetReportData() {
     void* res = reinterpret_cast<Fn>(g_orig_shadow_anosdk_get_report)();
     if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(res))) {
         uint16_t len = *reinterpret_cast<uint16_t*>(res);
-        if (len >= 4 && len <= 0x4000) {
-            ScrubAnoBuffer(reinterpret_cast<char*>(res) + 2, len);
+        char* payload = nullptr;
+        memcpy(&payload, reinterpret_cast<const uint8_t*>(res) + 2, sizeof(payload));
+        if (len >= 4 && len <= 0x4000 && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(payload))) {
+            ScrubAnoBuffer(payload, len);
         }
     }
     return res;
@@ -791,8 +793,10 @@ static void* HookShadowAnoSDKGetReportData2(void* a0, void* a1, void* a2) {
     void* res = reinterpret_cast<Fn>(g_orig_shadow_anosdk_get_report2)(a0, a1, a2);
     if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(res))) {
         uint16_t len = *reinterpret_cast<uint16_t*>(res);
-        if (len >= 4 && len <= 0x4000) {
-            ScrubAnoBuffer(reinterpret_cast<char*>(res) + 2, len);
+        char* payload = nullptr;
+        memcpy(&payload, reinterpret_cast<const uint8_t*>(res) + 2, sizeof(payload));
+        if (len >= 4 && len <= 0x4000 && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(payload))) {
+            ScrubAnoBuffer(payload, len);
         }
     }
     return res;
@@ -929,8 +933,8 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
 
 static bool IsTargetAppImage(const char* name) {
     if (!name || IsSuspiciousImage(name)) return false;
-    // Scope GOT rebinding to anogs.framework only so ShadowTrackerExtra's own GOT stays pristine.
-    return strstr(name, "anogs") != nullptr;
+    return strstr(name, "anogs") != nullptr ||
+           (strstr(name, "ShadowTrackerExtra") != nullptr && strstr(name, ".dylib") == nullptr);
 }
 
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {

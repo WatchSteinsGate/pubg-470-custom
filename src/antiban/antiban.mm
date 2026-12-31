@@ -32,11 +32,52 @@ namespace Antiban {
 static uint64_t g_orig_ioctl = 0;
 static uint64_t g_orig_chk_a = 0;
 static uint64_t g_orig_chk_b = 0;
+static uint64_t g_orig_feat_enabled = 0;
 
 static uint64_t StubRetZero() { return 0; }
 static uint32_t StubRetOne()  { return 1; }
 static void     StubRetVoid() {}
 static const char* StubRetTag() { return "ETLKTHSMRZ"; }
+
+// Selective filter for anogs IsFeatureEnabled(mgr, name, def1, def2) @ 0xAEA24 (slot 37):
+// In anogs.__HOOK_TEXT, 0x2D8D74 is a bare `ret` (no `mov w0, #0`), so w0 retains the
+// non-zero config-manager pointer and `cbz w0, skip_scanner` NEVER skips!
+// Return 0 for security/scanner/telemetry feature flags while forwarding network/QoS flags.
+static uint32_t HookAnogsFeatureEnabled(uintptr_t mgr, const char* name, uint32_t def1, uint32_t def2) {
+    if (name && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(name))) {
+        static const char* const kDisabledSecurityFeatures[] = {
+            "black_module_macho",
+            "bmc",
+            "ts2_mod",
+            "ts2_iih",
+            "sc_protect",
+            "screenshot",
+            "enable_ios_aac",
+            "tcj_protect",
+            "pub_tcj",
+            "mrpcs_lib",
+            "shell_report",
+            "tdm_report",
+            "tdm_dev_info",
+            "time_sc",
+            "sc_idle",
+            "sc_dlp",
+            "amci2",
+            "afci2",
+            "ac_dc",
+        };
+        for (const char* f : kDisabledSecurityFeatures) {
+            if (strcmp(name, f) == 0) {
+                return 0;
+            }
+        }
+    }
+    if (g_orig_feat_enabled) {
+        using Fn = uint32_t(*)(uintptr_t, const char*, uint32_t, uint32_t);
+        return reinterpret_cast<Fn>(g_orig_feat_enabled)(mgr, name, def1, def2);
+    }
+    return 0;
+}
 
 static uintptr_t FindMainImageBase() {
     return Mem::GetImageBase("ShadowTrackerExtra", true);
@@ -153,6 +194,9 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
         if (rva == 0x291A4) {
             g_orig_ioctl = anogs + origTrampRva;
             handler = reinterpret_cast<uint64_t>(&HookAnoSDKIoctl);
+        } else if (rva == 0xAEA24) {
+            g_orig_feat_enabled = anogs + origTrampRva;
+            handler = reinterpret_cast<uint64_t>(&HookAnogsFeatureEnabled);
         } else if (rva == 0xE980) {
             g_orig_chk_a = anogs + origTrampRva;
             handler = reinterpret_cast<uint64_t>(&HookCheckImgA);
@@ -213,14 +257,26 @@ static void InstallAnogsScreenShotBlinder() {
 // (touches ONLY RW __DATA pages — zero __TEXT modification, zero CODESIGNING SIGKILL!)
 static void PatchAnogsWritableDataTables(uintptr_t anogs) {
     if (!Mem::IsValidPtr(anogs)) return;
-    // Only neutralize enable_ios_aac (UIApplication sendEvent: touch audit) via its RW __DATA slot;
-    // keep scan_engine_objvm / jailbroken_check / DoRiskFileTCJTask untouched so anogs internal state stays valid.
-    uintptr_t slotAddr = anogs + 0x2AF1E8;
-    if (Mem::IsValidPtr(slotAddr)) {
+    // Neutralize direct RW __DATA function pointers for scanners/checks (zero __TEXT modification):
+    //   0x2AF1E8 -> 0x83A70  (enable_ios_aac / UIApplication sendEvent: touch audit)
+    //   0x2B0D20 -> 0xC1C30  (jailbroken_check)
+    //   0x2BCB38 -> 0x880A4  (DoRiskFileTCJTask+4)
+    struct DataSlotPatch {
+        uintptr_t slotRva;
+        uintptr_t expectedRva;
+    };
+    static const DataSlotPatch kDataPatches[] = {
+        { 0x2AF1E8, 0x83A70 },
+        { 0x2B0D20, 0xC1C30 },
+        { 0x2BCB38, 0x880A4 },
+    };
+    for (const auto& p : kDataPatches) {
+        uintptr_t slotAddr = anogs + p.slotRva;
+        if (!Mem::IsValidPtr(slotAddr)) continue;
         vm_address_t page = slotAddr & ~(vm_page_size - 1);
         vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
         uint64_t cur = *reinterpret_cast<uint64_t*>(slotAddr);
-        if (cur == (anogs + 0x83A70) || cur == 0x83A70) {
+        if (cur == (anogs + p.expectedRva) || cur == p.expectedRva) {
             *reinterpret_cast<uint64_t*>(slotAddr) = reinterpret_cast<uint64_t>(&StubRetZero);
         }
     }
@@ -461,8 +517,8 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
             PatchAnogsWritableDataTables(base);
             InstallZoloCHooks(base);
             RebindHooksInImage(mh, slide);
-        }
-        if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
+        } else if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
+            RebindHooksInImage(mh, slide);
             Blink::RebindInImage(mh, slide);
             if (Config::Get().backtrack.enabled && Config::Get().backtrack.style == 1) {
                 Backtrack::RebindInImage(mh, slide);
@@ -546,33 +602,17 @@ void ZeroUE4AntiCheat(uintptr_t localPawn) {
     uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
     CleanShootWeaponAntiCheat(currWpn);
 
-    // Scan equipped weapon slots array in WeaponManagerComponent (typical TArray<ASTExtraWeapon*> around +0x4E8..+0x5D8)
-    // and clean any holstered/secondary STExtraShootWeapon instances too.
-    static uintptr_t s_cachedSlotsOff = 0;
-    if (s_cachedSlotsOff == 0) {
-        for (uintptr_t off = 0x4C0; off <= 0x620; off += 8) {
-            if (off == Offsets::WeaponMgr_CurrWeapon) continue;
-            uintptr_t arrData = Mem::Read<uintptr_t>(wpnMgr + off);
-            int32_t arrCnt = Mem::Read<int32_t>(wpnMgr + off + 8);
-            int32_t arrMax = Mem::Read<int32_t>(wpnMgr + off + 12);
-            if (!Mem::IsValidPtr(arrData) || arrCnt <= 0 || arrCnt > 8 || arrMax < arrCnt || arrMax > 16) continue;
-            uintptr_t elem0 = Mem::Read<uintptr_t>(arrData);
-            if (IsComponentClassMatch(elem0, "STExtraWeapon") || IsComponentClassMatch(elem0, "STExtraShootWeapon")) {
-                s_cachedSlotsOff = off;
-                break;
-            }
-        }
-    }
-    if (s_cachedSlotsOff != 0) {
-        uintptr_t arrData = Mem::Read<uintptr_t>(wpnMgr + s_cachedSlotsOff);
-        int32_t arrCnt = Mem::Read<int32_t>(wpnMgr + s_cachedSlotsOff + 8);
-        if (Mem::IsValidPtr(arrData) && arrCnt > 0 && arrCnt <= 8) {
-            for (int32_t i = 0; i < arrCnt; ++i) {
-                uintptr_t wpn = Mem::Read<uintptr_t>(arrData + static_cast<uintptr_t>(i) * sizeof(uintptr_t));
-                if (wpn && wpn != currWpn) {
-                    CleanShootWeaponAntiCheat(wpn);
-                }
-            }
+    // Clear WeaponAntiCheatComp & BulletHitInfoUploadComponent on secondary/holstered weapons (+0x4D8/+0x4E8/+0x5E8)
+    // Check common weapon slot pointers directly without scanning arbitrary offsets.
+    uintptr_t wpnSlots[4] = {
+        Mem::Read<uintptr_t>(wpnMgr + 0x5E8),
+        Mem::Read<uintptr_t>(wpnMgr + 0x5F0),
+        Mem::Read<uintptr_t>(wpnMgr + 0x5F8),
+        Mem::Read<uintptr_t>(wpnMgr + 0x600),
+    };
+    for (uintptr_t wpn : wpnSlots) {
+        if (wpn && wpn != currWpn) {
+            CleanShootWeaponAntiCheat(wpn);
         }
     }
 }
