@@ -511,7 +511,7 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
             InstallZoloCHooks(base);
             RebindHooksInImage(mh, slide);
         } else if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
-            if (Blink::IsActive() || Config::Get().blink.enabled) {
+            if (Blink::IsActive()) {
                 Blink::RebindInImage(mh, slide);
             }
             if (Config::Get().backtrack.enabled && Config::Get().backtrack.style == 1) {
