@@ -2030,6 +2030,10 @@ __attribute__((constructor))
 static void InitCheatDylib() {
     // Apply anogs hooks, C/sysctl/uname/dyld hooks, and ObjC spoofers at dyld load.
     // No UIApplication/UITouch method swizzles are installed.
+    // Marker files inside the .app bundle disable layers for isolation testing:
+    //   antiban_off, antiban_no_slots, antiban_no_rebind, antiban_no_objc, overlay_off
     Antiban::InitOnLoad();
-    AttachOverlayWhenReady();
+    if (!Antiban::HasBundleMarker("overlay_off")) {
+        AttachOverlayWhenReady();
+    }
 }

@@ -17,6 +17,9 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <libgen.h>
+#include <limits.h>
+#include <sys/stat.h>
 #include <cstring>
 #include <cctype>
 #include <cstdio>
@@ -27,6 +30,23 @@
 #include <string>
 
 namespace Antiban {
+
+static bool g_antibanOff = false;
+static bool g_skipAnogsSlots = false;
+static bool g_skipRebinds = false;
+static bool g_skipObjc = false;
+
+bool HasBundleMarker(const char* name) {
+    if (!name || !*name) return false;
+    char exePath[PATH_MAX] = {};
+    uint32_t size = sizeof(exePath);
+    if (_NSGetExecutablePath(exePath, &size) != 0) return false;
+    char* dir = dirname(exePath);
+    char marker[PATH_MAX];
+    snprintf(marker, sizeof(marker), "%s/%s", dir, name);
+    struct stat st{};
+    return stat(marker, &st) == 0;
+}
 
 // ============================================================================
 // Zolo 112 anogs.__HOOK_DATA slot handlers
@@ -436,13 +456,15 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         if (!isAppImg) return;
         if (isAnogs) {
             uintptr_t base = reinterpret_cast<uintptr_t>(mh);
-            ActivateZoloHookData(base);
-            PatchAnogsWritableDataTables(base);
-            InstallZoloCHooks(base);
+            if (!g_skipAnogsSlots) {
+                ActivateZoloHookData(base);
+                PatchAnogsWritableDataTables(base);
+            }
+            if (!g_skipRebinds) InstallZoloCHooks(base);
         }
-        RebindHooksInImage(mh, slide);
+        if (!g_skipRebinds) RebindHooksInImage(mh, slide);
         if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
-            RebindShadowAnoSdkInImage(mh, slide);
+            if (!g_skipRebinds) RebindShadowAnoSdkInImage(mh, slide);
             if (Blink::IsActive()) {
                 Blink::RebindInImage(mh, slide);
             }
@@ -456,9 +478,14 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
 void InitOnLoad() {
     static std::once_flag once;
     std::call_once(once, []() {
-        ApplySafeAnogsPatches();
+        g_antibanOff     = HasBundleMarker("antiban_off");
+        g_skipAnogsSlots = HasBundleMarker("antiban_no_slots");
+        g_skipRebinds    = HasBundleMarker("antiban_no_rebind");
+        g_skipObjc       = HasBundleMarker("antiban_no_objc");
+        if (g_antibanOff) return;
+        if (!g_skipAnogsSlots) ApplySafeAnogsPatches();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
-        InstallObjCSpoofers();
+        if (!g_skipObjc) InstallObjCSpoofers();
     });
 }
 

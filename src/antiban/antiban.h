@@ -3,6 +3,10 @@
 
 namespace Antiban {
 
+// True when a marker file with this name sits next to the main executable inside
+// the .app bundle (e.g. "antiban_off"). Used to disable layers at load time.
+bool HasBundleMarker(const char* name);
+
 // Call immediately from dylib constructor to hook anogs.__HOOK_DATA, C/dyld/sysctl
 // symbols, ObjC device/OS spoofers, and register dynamic image add callback.
 void InitOnLoad();

@@ -1,4 +1,4 @@
-import os, struct, zipfile
+import os, struct, sys, zipfile
 
 SRC_IPA = r"C:\Users\lenovo\Downloads\ios-cheats\peb5629_patched.ipa"
 OUT_IPA = r"C:\Users\lenovo\Downloads\ios-cheats\peb5629_custom.ipa"
@@ -49,15 +49,15 @@ def patch_shadowtracker_dylib_loads(data: bytes) -> bytes:
     print(f"[ShadowTrackerExtra] replaced PxExtObjc -> @rpath/CoreAudioKitSupport.dylib, weakened {weakened} Zolo dylibs")
     return bytes(buf)
 
-def build_custom_ipa():
+def build_custom_ipa(out_ipa=OUT_IPA, markers=()):
     assert os.path.exists(DYLIB_PATH), f"Missing {DYLIB_PATH}"
-    if os.path.exists(OUT_IPA):
-        os.remove(OUT_IPA)
+    if os.path.exists(out_ipa):
+        os.remove(out_ipa)
 
     with open(DYLIB_PATH, "rb") as f:
         custom_dylib_bytes = f.read()
 
-    with zipfile.ZipFile(SRC_IPA, "r") as zin, zipfile.ZipFile(OUT_IPA, "w") as zout:
+    with zipfile.ZipFile(SRC_IPA, "r") as zin, zipfile.ZipFile(out_ipa, "w") as zout:
         for item in zin.infolist():
             if item.filename.startswith(STRIP_PREFIXES):
                 continue
@@ -75,7 +75,27 @@ def build_custom_ipa():
         zout.writestr(zinfo, custom_dylib_bytes, compress_type=zipfile.ZIP_DEFLATED)
         print(f"[CustomCheat.dylib] bundled ({len(custom_dylib_bytes)} bytes)")
 
-    print(f"Wrote {OUT_IPA}")
+        # Marker files at the .app bundle root toggle dylib layers at load time.
+        for marker in markers:
+            minfo = zipfile.ZipInfo(f"Payload/ShadowTrackerExtra.app/{marker}")
+            minfo.external_attr = 0o644 << 16
+            zout.writestr(minfo, b"")
+            print(f"[marker] {marker}")
+
+    print(f"Wrote {out_ipa}")
 
 if __name__ == "__main__":
-    build_custom_ipa()
+    args = sys.argv[1:]
+    out = OUT_IPA
+    markers = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--out" and i + 1 < len(args):
+            out = args[i + 1]
+            i += 2
+        elif args[i] == "--marker" and i + 1 < len(args):
+            markers.append(args[i + 1])
+            i += 2
+        else:
+            i += 1
+    build_custom_ipa(out, markers)
