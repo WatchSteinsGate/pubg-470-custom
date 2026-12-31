@@ -42,27 +42,23 @@ static uintptr_t FindMainImageBase() {
     return Mem::GetImageBase("ShadowTrackerExtra", true);
 }
 
-static uint64_t HookCheckImgA(uintptr_t arg0) {
+static uint64_t HookCheckImgA(uintptr_t arg0, uint32_t* outOff, uint32_t* outSize) {
     uint64_t origRet = 0;
     if (g_orig_chk_a) {
-        origRet = reinterpret_cast<uint64_t(*)(uintptr_t)>(g_orig_chk_a)(arg0);
+        origRet = reinterpret_cast<uint64_t(*)(uintptr_t, uint32_t*, uint32_t*)>(g_orig_chk_a)(arg0, outOff, outSize);
     }
     uintptr_t mainBase = FindMainImageBase();
     if (mainBase && arg0 == mainBase) return 1;
-    uintptr_t selfBase = Mem::GetImageBase("CoreAudioKitSupport");
-    if (selfBase && arg0 == selfBase) return 1;
     return origRet;
 }
 
-static uint64_t HookCheckImgB(uintptr_t arg0) {
+static uint64_t HookCheckImgB(uintptr_t arg0, uint32_t* outOff, uint32_t* outSize) {
     uint64_t origRet = 0;
     if (g_orig_chk_b) {
-        origRet = reinterpret_cast<uint64_t(*)(uintptr_t)>(g_orig_chk_b)(arg0);
+        origRet = reinterpret_cast<uint64_t(*)(uintptr_t, uint32_t*, uint32_t*)>(g_orig_chk_b)(arg0, outOff, outSize);
     }
     uintptr_t mainBase = FindMainImageBase();
     if (mainBase && arg0 == mainBase) return 1;
-    uintptr_t selfBase = Mem::GetImageBase("CoreAudioKitSupport");
-    if (selfBase && arg0 == selfBase) return 1;
     return origRet;
 }
 
@@ -178,104 +174,15 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     return true;
 }
 
-static bool IsOurOverlayClassName(const char* name);
-
-static IMP g_orig_ss_of_view = nullptr;
-static IMP g_orig_ss_take = nullptr;
-
-struct SavedOverlayHidden {
-    __unsafe_unretained UIView* view;
-    BOOL wasHidden;
-};
-
-static void CollectAndHideOverlayViews(UIView* root, bool hide, SavedOverlayHidden* saved, int& count, int maxCount) {
-    if (!root) return;
-    const char* clsName = object_getClassName(root);
-    if (clsName && IsOurOverlayClassName(clsName)) {
-        if (count < maxCount) {
-            saved[count].view = root;
-            saved[count].wasHidden = root.hidden;
-            count++;
-        }
-        if (hide) root.hidden = YES;
-        return;
-    }
-    NSArray<UIView*>* subs = root.subviews;
-    for (UIView* sub in subs) {
-        CollectAndHideOverlayViews(sub, hide, saved, count, maxCount);
-    }
-}
-
-static void WithHiddenOverlay(void (^work)(void)) {
-    if (!work) return;
-    if (![NSThread isMainThread]) {
-        dispatch_sync(dispatch_get_main_queue(), ^{
-            WithHiddenOverlay(work);
-        });
-        return;
-    }
-    constexpr int kMaxSaved = 32;
-    SavedOverlayHidden saved[kMaxSaved] = {};
-    int count = 0;
-    for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene* ws = (UIWindowScene*)scene;
-        for (UIWindow* win in ws.windows) {
-            CollectAndHideOverlayViews(win, true, saved, count, kMaxSaved);
-        }
-    }
-    work();
-    for (int i = 0; i < count; ++i) {
-        if (saved[i].view) {
-            saved[i].view.hidden = saved[i].wasHidden;
-        }
-    }
-}
-
-static id HookScreenShotOfView(id self, SEL _cmd, id view) {
-    __block id result = nil;
-    if (g_orig_ss_of_view) {
-        WithHiddenOverlay(^{
-            result = reinterpret_cast<id (*)(id, SEL, id)>(g_orig_ss_of_view)(self, _cmd, view);
-        });
-    }
-    return result;
-}
-
-static void HookScreenShotTakeEx(id self, SEL _cmd, id arg) {
-    if (g_orig_ss_take) {
-        WithHiddenOverlay(^{
-            reinterpret_cast<void (*)(id, SEL, id)>(g_orig_ss_take)(self, _cmd, arg);
-        });
-    }
-}
-
-static IMP SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
-    if (!cls || !sel || !newImp) return nullptr;
+static void SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
+    if (!cls || !sel || !newImp) return;
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return nullptr;
-    IMP orig = method_setImplementation(m, newImp);
-    if (orig && orig != newImp) {
-        RegisterSwizzledMethod(m, cls, sel, orig);
-    }
-    return orig;
+    if (!m) return;
+    method_setImplementation(m, newImp);
 }
 
-static void InstallAnogsScreenShotBlinder() {
-    if (Class ssCls = objc_getClass("ScreenShot")) {
-        if (!g_orig_ss_of_view) {
-            g_orig_ss_of_view = SafeSwizzleMethod(ssCls, sel_registerName("screenshotOfView:"), reinterpret_cast<IMP>(&HookScreenShotOfView));
-        }
-        if (!g_orig_ss_take) {
-            g_orig_ss_take = SafeSwizzleMethod(ssCls, sel_registerName("takeScreenShotEx:"), reinterpret_cast<IMP>(&HookScreenShotTakeEx));
-        }
-    }
-}
-
-// Preserve AnoSDK writable data tables (including 0x2AF1E8 enable_ios_aac).
-static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
-    if (!Mem::IsValidPtr(guardBase)) return;
-    InstallAnogsScreenShotBlinder();
+// Preserve AnoSDK writable data tables (0x2AF1E8 enable_ios_aac) and ScreenShot IMPs intact.
+static void PatchAnogsWritableDataTables(uintptr_t /*guardBase*/) {
 }
 
 bool ApplySafeAnogsPatches() {
@@ -291,17 +198,7 @@ bool ApplySafeAnogsPatches() {
 // ObjC Spoofers (UIDevice / ASIdentifierManager / NSProcessInfo) & Cleaner
 // ============================================================================
 static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
-    static NSUUID *cached = nil;
-    static std::mutex mtx;
-    std::lock_guard<std::mutex> lk(mtx);
-    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/.z_idfv"];
-    if (!cached || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        NSString *saved = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-        NSUUID *parsed = saved.length >= 32 ? [[NSUUID alloc] initWithUUIDString:[saved stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]] : nil;
-        cached = parsed ?: [NSUUID UUID];
-        [cached.UUIDString writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
-    return cached;
+    return nil;
 }
 
 static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {
@@ -323,177 +220,16 @@ static NSOperatingSystemVersion HookOSVersion(id /*self*/, SEL /*_cmd*/) {
     return NSOperatingSystemVersion{ os.major, os.minor, os.patch };
 }
 
-static IMP g_orig_window_subviews = nullptr;
-static IMP g_orig_view_gestures = nullptr;
-static IMP g_orig_window_gestures = nullptr;
-
-static bool IsCallerAnogs(const void* retAddr) {
-    if (!retAddr) return false;
-    static uintptr_t s_anogsStart = 0;
-    static uintptr_t s_anogsEnd = 0;
-    static uintptr_t s_mainStart = 0;
-    static uintptr_t s_mainEnd = 0;
-    static std::once_flag s_rangeOnce;
-    std::call_once(s_rangeOnce, []() {
-        auto cacheImg = [](const struct mach_header* mh, uintptr_t& outStart, uintptr_t& outEnd) {
-            if (!mh || mh->magic != MH_MAGIC_64) return;
-            const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
-            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
-            intptr_t slide = 0;
-            uintptr_t minAddr = UINTPTR_MAX;
-            uintptr_t maxAddr = 0;
-            for (uint32_t i = 0; i < mh64->ncmds; ++i) {
-                const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
-                if (lc->cmd == LC_SEGMENT_64) {
-                    const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
-                    if (strcmp(seg->segname, "__TEXT") == 0) {
-                        slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(seg->vmaddr);
-                    }
-                    if (strcmp(seg->segname, "__PAGEZERO") != 0 && seg->vmsize > 0) {
-                        if (seg->vmaddr < minAddr) minAddr = seg->vmaddr;
-                        if (seg->vmaddr + seg->vmsize > maxAddr) maxAddr = seg->vmaddr + seg->vmsize;
-                    }
-                }
-                ptr += lc->cmdsize;
-            }
-            if (minAddr < maxAddr) {
-                outStart = static_cast<uintptr_t>(static_cast<intptr_t>(minAddr) + slide);
-                outEnd   = static_cast<uintptr_t>(static_cast<intptr_t>(maxAddr) + slide);
-            }
-        };
-        uint32_t cnt = Mem::RawDyldImageCount();
-        for (uint32_t i = 0; i < cnt; ++i) {
-            const char* nm = Mem::RawDyldGetImageName(i);
-            if (!nm) continue;
-            if (!s_anogsStart && strstr(nm, "anogs") != nullptr) {
-                cacheImg(Mem::RawDyldGetImageHeader(i), s_anogsStart, s_anogsEnd);
-            } else if (!s_mainStart && strstr(nm, "ShadowTrackerExtra") != nullptr && !strstr(nm, ".dylib")) {
-                cacheImg(Mem::RawDyldGetImageHeader(i), s_mainStart, s_mainEnd);
-            }
-        }
-    });
-    uintptr_t pc = reinterpret_cast<uintptr_t>(retAddr);
-    if (s_anogsStart && pc >= s_anogsStart && pc < s_anogsEnd) return true;
-    if (s_mainStart && pc >= s_mainStart && pc < s_mainEnd) return true;
-    return false;
-}
-
-static bool IsOurOverlayClassName(const char* name) {
-    if (!name) return false;
-    return strstr(name, "UISceneOverlayHostView") != nullptr ||
-           strstr(name, "CADisplayTouchObserver") != nullptr ||
-           strstr(name, "FloatingMenu") != nullptr;
-}
-
-static NSArray* FilterOverlayItems(NSArray* orig) {
-    if (!orig || orig.count == 0) return orig;
-    bool hasOurs = false;
-    for (id obj in orig) {
-        if (IsOurOverlayClassName(object_getClassName(obj))) {
-            hasOurs = true;
-            break;
-        }
-    }
-    if (!hasOurs) return orig;
-    NSMutableArray* filtered = [NSMutableArray arrayWithCapacity:orig.count];
-    for (id obj in orig) {
-        if (!IsOurOverlayClassName(object_getClassName(obj))) {
-            [filtered addObject:obj];
-        }
-    }
-    return filtered;
-}
-
-static NSArray* HookWindowSubviews(id self, SEL _cmd) {
-    using Fn = NSArray*(*)(id, SEL);
-    NSArray* orig = g_orig_window_subviews ? reinterpret_cast<Fn>(g_orig_window_subviews)(self, _cmd) : nil;
-    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
-    return FilterOverlayItems(orig);
-}
-
-static NSArray* HookViewGestureRecognizers(id self, SEL _cmd) {
-    using Fn = NSArray*(*)(id, SEL);
-    NSArray* orig = g_orig_view_gestures ? reinterpret_cast<Fn>(g_orig_view_gestures)(self, _cmd) : nil;
-    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
-    return FilterOverlayItems(orig);
-}
-
-static NSArray* HookWindowGestureRecognizers(id self, SEL _cmd) {
-    using Fn = NSArray*(*)(id, SEL);
-    NSArray* orig = g_orig_window_gestures ? reinterpret_cast<Fn>(g_orig_window_gestures)(self, _cmd) : nil;
-    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
-    return FilterOverlayItems(orig);
-}
-
 static void InstallObjCSpoofers() {
     if (Class devCls = objc_getClass("UIDevice")) {
         SafeSwizzleMethod(devCls, sel_registerName("identifierForVendor"), reinterpret_cast<IMP>(&HookIdentifierForVendor));
         SafeSwizzleMethod(devCls, sel_registerName("advertisingIdentifier"), reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
         SafeSwizzleMethod(devCls, sel_registerName("systemVersion"), reinterpret_cast<IMP>(&HookSystemVersion));
     }
-    if (Class idMgr = objc_getClass("ASIdentifierManager")) {
-        SafeSwizzleMethod(idMgr, sel_registerName("advertisingIdentifier"), reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
-    }
     if (Class procCls = objc_getClass("NSProcessInfo")) {
         SafeSwizzleMethod(procCls, sel_registerName("operatingSystemVersionString"), reinterpret_cast<IMP>(&HookOSVersionString));
         SafeSwizzleMethod(procCls, sel_registerName("operatingSystemVersion"), reinterpret_cast<IMP>(&HookOSVersion));
     }
-    if (Class winCls = objc_getClass("UIWindow")) {
-        SEL svSel = sel_registerName("subviews");
-        if (Method m = class_getInstanceMethod(winCls, svSel)) {
-            IMP orig = method_setImplementation(m, reinterpret_cast<IMP>(&HookWindowSubviews));
-            if (orig && orig != reinterpret_cast<IMP>(&HookWindowSubviews)) {
-                g_orig_window_subviews = orig;
-                RegisterSwizzledMethod(m, winCls, svSel, orig);
-            }
-        }
-        SEL grSel = sel_registerName("gestureRecognizers");
-        if (Method m = class_getInstanceMethod(winCls, grSel)) {
-            IMP orig = method_setImplementation(m, reinterpret_cast<IMP>(&HookWindowGestureRecognizers));
-            if (orig && orig != reinterpret_cast<IMP>(&HookWindowGestureRecognizers)) {
-                g_orig_window_gestures = orig;
-                RegisterSwizzledMethod(m, winCls, grSel, orig);
-            }
-        }
-    }
-    if (Class viewCls = objc_getClass("UIView")) {
-        SEL grSel = sel_registerName("gestureRecognizers");
-        if (Method m = class_getInstanceMethod(viewCls, grSel)) {
-            IMP orig = method_setImplementation(m, reinterpret_cast<IMP>(&HookViewGestureRecognizers));
-            if (orig && orig != reinterpret_cast<IMP>(&HookViewGestureRecognizers)) {
-                g_orig_view_gestures = orig;
-                RegisterSwizzledMethod(m, viewCls, grSel, orig);
-            }
-        }
-    }
-}
-
-static void StartDocumentsCleaner() {
-    static dispatch_source_t timer = nullptr;
-    if (timer) return;
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0));
-    if (!timer) return;
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
-                              1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(timer, ^{
-        const char* home = getenv("HOME");
-        if (!home) return;
-        const char* targets[] = {
-            "/Documents/mrpcs_abort.dat",
-            "/Documents/iedsafe",
-            "/Documents/ios.crashsight",
-            "/Documents/bmc.dat",
-            "/Library/Caches/mrpcs_abort.dat",
-            "/Library/Caches/ios.crashsight"
-        };
-        char path[512];
-        for (const char* t : targets) {
-            snprintf(path, sizeof(path), "%s%s", home, t);
-            unlink(path);
-        }
-    });
-    dispatch_resume(timer);
 }
 
 static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
@@ -527,7 +263,6 @@ void InitOnLoad() {
         ApplySafeAnogsPatches();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         InstallObjCSpoofers();
-        StartDocumentsCleaner();
     });
 }
 

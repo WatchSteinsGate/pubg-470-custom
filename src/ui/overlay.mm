@@ -252,9 +252,27 @@ static UIColor* ColBorderHi() { return [UIColor colorWithRed:88/255.f green:130/
 static UIColor* ColTextMain() { return [UIColor colorWithRed:238/255.f green:241/255.f blue:248/255.f alpha:1.0f]; }
 static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148/255.f blue:170/255.f alpha:1.0f]; }
 
+@interface SecureOverlayField : UITextField
+@end
+
+@implementation SecureOverlayField
+- (BOOL)canBecomeFirstResponder { return NO; }
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender { return NO; }
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    return gestureRecognizer.view != self;
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    UIView *canvas = self.subviews.firstObject;
+    if (!hit || hit == self || hit == canvas) return nil;
+    return hit;
+}
+@end
+
 @interface UISceneOverlayHostView : UIView
 @property (nonatomic, strong) CADisplayLink *displayLink;
-@property (nonatomic, strong) UITextField *hideRecContainer;
+@property (nonatomic, strong) SecureOverlayField *hideRecContainer;
+@property (nonatomic, strong) UIView *secureCanvas;
 @property (nonatomic, strong) UIView *espCanvas;
 @property (nonatomic, strong) CAShapeLayer *espBoxLayer;
 @property (nonatomic, strong) CAShapeLayer *espBoxOccLayer;
@@ -308,13 +326,16 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         self.userInteractionEnabled = YES;
 
         // Secure screen-capture shield host + normal host
-        _hideRecContainer = [[UITextField alloc] initWithFrame:self.bounds];
-        _hideRecContainer.userInteractionEnabled = NO;
+        _hideRecContainer = [[SecureOverlayField alloc] initWithFrame:self.bounds];
+        _hideRecContainer.userInteractionEnabled = YES;
         _hideRecContainer.backgroundColor = [UIColor clearColor];
         _hideRecContainer.secureTextEntry = Config::Get().hideRecording;
         [self addSubview:_hideRecContainer];
+        [_hideRecContainer layoutIfNeeded];
 
-        UIView *secureCanvas = _hideRecContainer.subviews.firstObject ?: self;
+        UIView *secureCanvas = _hideRecContainer.subviews.firstObject ?: _hideRecContainer;
+        secureCanvas.userInteractionEnabled = YES;
+        _secureCanvas = secureCanvas;
         _espCanvas = [[UIView alloc] initWithFrame:self.bounds];
         _espCanvas.userInteractionEnabled = NO;
         _espCanvas.backgroundColor = [UIColor clearColor];
@@ -375,7 +396,7 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragBubble:)];
         pan.cancelsTouchesInView = YES;
         [_bubbleBtn addGestureRecognizer:pan];
-        [self addSubview:_bubbleBtn];
+        [secureCanvas addSubview:_bubbleBtn];
 
         _blinkBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         _blinkBtn.frame = CGRectMake(24.0f, 126.0f, 48.0f, 48.0f);
@@ -396,7 +417,7 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         UILongPressGestureRecognizer *blinkCancel = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onCancelBlink:)];
         blinkCancel.minimumPressDuration = 0.65;
         [_blinkBtn addGestureRecognizer:blinkCancel];
-        [self addSubview:_blinkBtn];
+        [secureCanvas addSubview:_blinkBtn];
         _blinkVisualOn = YES; // force initial OFF styling pass
         [self applyBlinkBubbleStyle:NO elapsed:0.0f];
 
@@ -416,7 +437,7 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         UIPanGestureRecognizer *btPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragBubble:)];
         btPan.cancelsTouchesInView = YES;
         [_btBtn addGestureRecognizer:btPan];
-        [self addSubview:_btBtn];
+        [secureCanvas addSubview:_btBtn];
         _btVisualOn = YES;
         [self applyBacktrackStyle:NO holding:NO pkts:0];
 
@@ -765,7 +786,7 @@ typedef void (^CycleBlock)(int idx);
     _menuPanel.layer.borderColor = ColBorderHi().CGColor;
     _menuPanel.clipsToBounds = YES;
     _menuPanel.hidden = YES;
-    [self addSubview:_menuPanel];
+    [(self.secureCanvas ?: self) addSubview:_menuPanel];
 
     // Header (44pt) with draggable pan handle + version pill + close [X]
     UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 44.0f)];
@@ -1510,6 +1531,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     [super layoutSubviews];
     CGRect b = self.bounds;
     _hideRecContainer.frame = b;
+    if (_secureCanvas && _secureCanvas != _hideRecContainer) {
+        _secureCanvas.frame = _hideRecContainer.bounds;
+    }
     _espCanvas.frame = b;
     _espBoxLayer.frame = b;
     _espBoxOccLayer.frame = b;

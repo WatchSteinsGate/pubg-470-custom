@@ -93,8 +93,6 @@ static int (*g_orig_readdir_r)(DIR*, struct dirent*, struct dirent**) = &readdir
 static ssize_t (*g_orig_readlink)(const char*, char*, size_t) = &readlink;
 static void* (*g_orig_dlopen)(const char*, int) = &dlopen;
 static int (*g_orig_syscall)(int, ...) = nullptr;
-static IMP (*g_orig_method_get_imp)(Method) = &method_getImplementation;
-static IMP (*g_orig_class_get_method_imp)(Class, SEL) = &class_getMethodImplementation;
 
 struct SwizzledMethodEntry {
     Method m;
@@ -415,8 +413,23 @@ static int HookSyscall(int number, ...) {
 
     // Filter direct path-based syscalls (open/access/stat/lstat/statfs/readlink/openat/fstatat)
     switch (number) {
-        case SYS_open:
-        case SYS_access:
+        case SYS_open: {
+            const char* p = reinterpret_cast<const char*>(a0);
+            int oflag = static_cast<int>(a1);
+            if (IsHiddenTweakPath(p) || (IsBlockedPath(p) && !IsWriteOpenFlags(oflag))) {
+                errno = ENOENT;
+                return -1;
+            }
+            break;
+        }
+        case SYS_access: {
+            const char* p = reinterpret_cast<const char*>(a0);
+            if (IsBlockedPath(p)) {
+                errno = ENOENT;
+                return -1;
+            }
+            break;
+        }
         case SYS_stat:
         case SYS_lstat:
         case SYS_statfs:
@@ -432,13 +445,21 @@ static int HookSyscall(int number, ...) {
 #endif
         {
             const char* p = reinterpret_cast<const char*>(a0);
-            if (IsBlockedPath(p)) {
+            if (IsHiddenTweakPath(p)) {
                 errno = ENOENT;
                 return -1;
             }
             break;
         }
-        case SYS_openat:
+        case SYS_openat: {
+            const char* p = reinterpret_cast<const char*>(a1);
+            int oflag = static_cast<int>(a2);
+            if (IsHiddenTweakPath(p) || (IsBlockedPath(p) && !IsWriteOpenFlags(oflag))) {
+                errno = ENOENT;
+                return -1;
+            }
+            break;
+        }
 #ifdef SYS_fstatat
         case SYS_fstatat:
 #endif
@@ -447,7 +468,7 @@ static int HookSyscall(int number, ...) {
 #endif
         {
             const char* p = reinterpret_cast<const char*>(a1);
-            if (IsBlockedPath(p)) {
+            if (IsHiddenTweakPath(p)) {
                 errno = ENOENT;
                 return -1;
             }
@@ -466,26 +487,6 @@ static int HookSyscall(int number, ...) {
         return -1;
     }
     return g_orig_syscall(number, a0, a1, a2, a3, a4, a5);
-}
-
-static IMP HookMethodGetImplementation(Method m) {
-    if (m) {
-        std::lock_guard<std::mutex> lk(g_swizzleMtx);
-        for (const auto& e : g_swizzledMethods) {
-            if (e.m == m && e.origImp) return e.origImp;
-        }
-    }
-    return g_orig_method_get_imp ? g_orig_method_get_imp(m) : method_getImplementation(m);
-}
-
-static IMP HookClassGetMethodImplementation(Class cls, SEL sel) {
-    if (cls && sel) {
-        std::lock_guard<std::mutex> lk(g_swizzleMtx);
-        for (const auto& e : g_swizzledMethods) {
-            if (e.cls == cls && e.sel == sel && e.origImp) return e.origImp;
-        }
-    }
-    return g_orig_class_get_method_imp ? g_orig_class_get_method_imp(cls, sel) : class_getMethodImplementation(cls, sel);
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -518,10 +519,6 @@ static uid_t HookGetUid() {
 
 static kern_return_t HookMachTimebaseInfo(mach_timebase_info_t info) {
     return g_orig_mach_timebase_info ? g_orig_mach_timebase_info(info) : KERN_SUCCESS;
-}
-
-static int HookStubZero() {
-    return 0;
 }
 
 static struct tm* HookGmtime(const time_t* timer) {
@@ -748,8 +745,6 @@ static void* HookDlsym(void* handle, const char* symbol) {
         if (strcmp(symbol, "readlink") == 0) return reinterpret_cast<void*>(&HookReadlink);
         if (strcmp(symbol, "dlopen") == 0) return reinterpret_cast<void*>(&HookDlopen);
         if (strcmp(symbol, "syscall") == 0) return reinterpret_cast<void*>(&HookSyscall);
-        if (strcmp(symbol, "method_getImplementation") == 0) return reinterpret_cast<void*>(&HookMethodGetImplementation);
-        if (strcmp(symbol, "class_getMethodImplementation") == 0) return reinterpret_cast<void*>(&HookClassGetMethodImplementation);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -893,8 +888,6 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "readlink",                      reinterpret_cast<void*>(&HookReadlink),                 reinterpret_cast<void**>(&g_orig_readlink) },
         { "dlopen",                        reinterpret_cast<void*>(&HookDlopen),                   reinterpret_cast<void**>(&g_orig_dlopen) },
         { "syscall",                       reinterpret_cast<void*>(&HookSyscall),                  reinterpret_cast<void**>(&g_orig_syscall) },
-        { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),  reinterpret_cast<void**>(&g_orig_method_get_imp) },
-        { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation), reinterpret_cast<void**>(&g_orig_class_get_method_imp) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
@@ -910,12 +903,6 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "mach_vm_region_recurse",        reinterpret_cast<void*>(&HookMachVmRegionRecurse),      reinterpret_cast<void**>(&g_orig_mach_vm_region_recurse) },
         { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                 reinterpret_cast<void**>(&g_orig_task_info) },
         { "CFNetworkCopySystemProxySettings", reinterpret_cast<void*>(&HookCFNetworkCopySystemProxySettings), reinterpret_cast<void**>(&g_orig_cfnet_proxy) },
-        { "_ZN6GCloud10CrashSight21CrashSightMobileAgent11ReportStuckEiilPKcS3_S3_iS3_", reinterpret_cast<void*>(&HookStubZero), nullptr },
-        { "_ZN6GCloud10CrashSight21CrashSightMobileAgent13ReportLogInfoEPKcS3_",           reinterpret_cast<void*>(&HookStubZero), nullptr },
-        { "_ZN6GCloud10CrashSight21CrashSightMobileAgent19ReportExceptionJsonEiPKcS3_S3_S3_iS3_", reinterpret_cast<void*>(&HookStubZero), nullptr },
-        { "QAPMReportSenceCustomPref",     reinterpret_cast<void*>(&HookStubZero),                 nullptr },
-        { "QAPMReportSenceEI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
-        { "QAPMReportSencePI",             reinterpret_cast<void*>(&HookStubZero),                 nullptr },
         { "AnoSDKIoctl",                   reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
         { "AnoSDKIoctlOld",                reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },
         { "AnoSDKGetReportData",           reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData),  reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report) },
