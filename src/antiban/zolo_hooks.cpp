@@ -933,8 +933,101 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
 
 static bool IsTargetAppImage(const char* name) {
     if (!name || IsSuspiciousImage(name)) return false;
-    return strstr(name, "anogs") != nullptr ||
-           (strstr(name, "ShadowTrackerExtra") != nullptr && strstr(name, ".dylib") == nullptr);
+    // Scope full C/dyld/sysctl GOT rebinding to anogs.framework only so ShadowTrackerExtra's own GOT stays pristine.
+    return strstr(name, "anogs") != nullptr;
+}
+
+static bool IsMainGameImage(const char* name) {
+    if (!name || IsSuspiciousImage(name)) return false;
+    return strstr(name, "ShadowTrackerExtra") != nullptr && strstr(name, ".dylib") == nullptr;
+}
+
+void RebindShadowAnoSdkInImage(const struct mach_header* mh, intptr_t slide) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+
+    const struct symtab_command* symtab = nullptr;
+    const struct dysymtab_command* dysymtab = nullptr;
+    const struct segment_command_64* linkedit = nullptr;
+    const struct segment_command_64* dataSegs[6] = {};
+    size_t nDataSegs = 0;
+
+    for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+        const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+        if (lc->cmd == LC_SYMTAB) {
+            symtab = reinterpret_cast<const struct symtab_command*>(lc);
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtab = reinterpret_cast<const struct dysymtab_command*>(lc);
+        } else if (lc->cmd == LC_SEGMENT_64) {
+            const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) {
+                linkedit = seg;
+            } else if ((strcmp(seg->segname, SEG_DATA) == 0 ||
+                        strcmp(seg->segname, "__DATA_CONST") == 0 ||
+                        strcmp(seg->segname, "__DATA_DIRTY") == 0) && nDataSegs < 6) {
+                dataSegs[nDataSegs++] = seg;
+            }
+        }
+        ptr += lc->cmdsize;
+    }
+    if (!symtab || !dysymtab || !linkedit || dysymtab->nindirectsyms == 0) return;
+
+    uintptr_t linkeditBase = static_cast<uintptr_t>(slide) + linkedit->vmaddr - linkedit->fileoff;
+    const auto* syms = reinterpret_cast<const struct nlist_64*>(linkeditBase + symtab->symoff);
+    const char* strs = reinterpret_cast<const char*>(linkeditBase + symtab->stroff);
+    const uint32_t* indSyms = reinterpret_cast<const uint32_t*>(linkeditBase + dysymtab->indirectsymoff);
+
+    struct Rebind { const char* name; void* rep; void** orig; };
+    Rebind rebinds[] = {
+        { "AnoSDKIoctl",          reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
+        { "AnoSDKIoctlOld",       reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },
+        { "AnoSDKGetReportData",  reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData),  reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report) },
+        { "AnoSDKGetReportData2", reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData2), reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report2) },
+    };
+
+    for (size_t s = 0; s < nDataSegs; ++s) {
+        const auto* seg = dataSegs[s];
+        const bool isConstSeg = (strcmp(seg->segname, "__DATA_CONST") == 0);
+        const auto* sects = reinterpret_cast<const struct section_64*>(seg + 1);
+        for (uint32_t j = 0; j < seg->nsects; ++j) {
+            uint32_t type = sects[j].flags & SECTION_TYPE;
+            if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+            uint32_t indOff = sects[j].reserved1;
+            size_t cnt = sects[j].size / sizeof(void*);
+            void** table = reinterpret_cast<void**>(static_cast<uintptr_t>(slide) + sects[j].addr);
+            vm_address_t pageStart = reinterpret_cast<vm_address_t>(table) & ~(vm_page_size - 1);
+            vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
+            bool unlocked = false;
+            for (size_t k = 0; k < cnt; ++k) {
+                uint32_t symIdx = indSyms[indOff + k];
+                if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||
+                    symIdx == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+                const char* symName = strs + syms[symIdx].n_un.n_strx;
+                if (symName[0] != '_') continue;
+                const char* bare = symName + 1;
+                for (const auto& rb : rebinds) {
+                    if (strcmp(bare, rb.name) == 0) {
+                        if (!unlocked) {
+                            if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                           VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+                                break;
+                            }
+                            unlocked = true;
+                        }
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
+                            *rb.orig = table[k];
+                        }
+                        table[k] = rb.rep;
+                        break;
+                    }
+                }
+            }
+            if (unlocked && isConstSeg) {
+                vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE, VM_PROT_READ);
+            }
+        }
+    }
 }
 
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {
@@ -958,9 +1051,12 @@ void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
     for (uint32_t i = 0; i < cnt; ++i) {
         const struct mach_header* mh = g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i);
         const char* name = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-        if (!IsTargetAppImage(name)) continue;
         intptr_t slide = g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
-        RebindInImage(mh, slide);
+        if (IsTargetAppImage(name)) {
+            RebindInImage(mh, slide);
+        } else if (IsMainGameImage(name)) {
+            RebindShadowAnoSdkInImage(mh, slide);
+        }
     }
 }
 

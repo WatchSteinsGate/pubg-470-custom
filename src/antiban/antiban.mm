@@ -55,16 +55,10 @@ static uint32_t HookAnogsFeatureEnabled(uintptr_t mgr, const char* name, uint32_
             "enable_ios_aac",
             "tcj_protect",
             "pub_tcj",
-            "mrpcs_lib",
             "shell_report",
-            "tdm_report",
-            "tdm_dev_info",
             "time_sc",
             "sc_idle",
             "sc_dlp",
-            "amci2",
-            "afci2",
-            "ac_dc",
         };
         for (const char* f : kDisabledSecurityFeatures) {
             if (strcmp(name, f) == 0) {
@@ -257,26 +251,14 @@ static void InstallAnogsScreenShotBlinder() {
 // (touches ONLY RW __DATA pages — zero __TEXT modification, zero CODESIGNING SIGKILL!)
 static void PatchAnogsWritableDataTables(uintptr_t anogs) {
     if (!Mem::IsValidPtr(anogs)) return;
-    // Neutralize direct RW __DATA function pointers for scanners/checks (zero __TEXT modification):
-    //   0x2AF1E8 -> 0x83A70  (enable_ios_aac / UIApplication sendEvent: touch audit)
-    //   0x2B0D20 -> 0xC1C30  (jailbroken_check)
-    //   0x2BCB38 -> 0x880A4  (DoRiskFileTCJTask+4)
-    struct DataSlotPatch {
-        uintptr_t slotRva;
-        uintptr_t expectedRva;
-    };
-    static const DataSlotPatch kDataPatches[] = {
-        { 0x2AF1E8, 0x83A70 },
-        { 0x2B0D20, 0xC1C30 },
-        { 0x2BCB38, 0x880A4 },
-    };
-    for (const auto& p : kDataPatches) {
-        uintptr_t slotAddr = anogs + p.slotRva;
-        if (!Mem::IsValidPtr(slotAddr)) continue;
+    // Only neutralize enable_ios_aac (UIApplication sendEvent: touch audit) via its RW __DATA slot;
+    // keep scan_engine_objvm / jailbroken_check / DoRiskFileTCJTask untouched so anogs internal state stays valid.
+    uintptr_t slotAddr = anogs + 0x2AF1E8;
+    if (Mem::IsValidPtr(slotAddr)) {
         vm_address_t page = slotAddr & ~(vm_page_size - 1);
         vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
         uint64_t cur = *reinterpret_cast<uint64_t*>(slotAddr);
-        if (cur == (anogs + p.expectedRva) || cur == p.expectedRva) {
+        if (cur == (anogs + 0x83A70) || cur == 0x83A70) {
             *reinterpret_cast<uint64_t*>(slotAddr) = reinterpret_cast<uint64_t>(&StubRetZero);
         }
     }
@@ -518,7 +500,7 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
             InstallZoloCHooks(base);
             RebindHooksInImage(mh, slide);
         } else if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
-            RebindHooksInImage(mh, slide);
+            RebindShadowAnoSdkInImage(mh, slide);
             Blink::RebindInImage(mh, slide);
             if (Config::Get().backtrack.enabled && Config::Get().backtrack.style == 1) {
                 Backtrack::RebindInImage(mh, slide);
