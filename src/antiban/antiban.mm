@@ -238,7 +238,12 @@ static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
 }
 
 static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {
-    return nil;
+    static NSUUID *zero = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        zero = [[NSUUID alloc] initWithUUIDString:@"00000000-0000-0000-0000-000000000000"];
+    });
+    return zero;
 }
 
 static id HookSystemVersion(id /*self*/, SEL /*_cmd*/) {

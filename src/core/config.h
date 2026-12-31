@@ -144,12 +144,13 @@ struct BlinkConfig {
     bool showBubble = false;       // shows floating Blink bubble on screen (OFF by default)
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
     bool cancelOnDamage = false;   // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
-    int  mode = 0;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain)
+    int  mode = 0;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain), 3=Original (4dd4813), 4=Lag Sync (constant delay, no burst)
     float maxDurationSec = 0.0f;   // Classic Hold: 0.0s = Unlimited (manual toggle whenever/however long); >0 = optional user timer
     float maxDistanceM = 6.0f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
     float pulseIntervalMs = 280.0f;// Pulse mode: hold duration per micro-blink before auto-bursting (ms)
     float pulseGapMs = 280.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
     float drainRatePps = 120.0f;   // Stutter mode: strictly ordered FIFO drain rate (packets/sec)
+    float syncDelayMs = 180.0f;    // Lag Sync mode: fixed per-packet delay (clamped 40..240ms, stays under MovementTimeDiscrepancyMaxTimeMargin 0.25s)
 };
 
 struct BacktrackConfig {

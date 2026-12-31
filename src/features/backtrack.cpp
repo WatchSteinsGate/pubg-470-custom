@@ -484,7 +484,7 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
                             }
                             unlocked = true;
                         }
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
                             *rb.orig = table[k];
                         }
                         table[k] = rb.rep;

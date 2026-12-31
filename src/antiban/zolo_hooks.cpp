@@ -66,6 +66,9 @@ static kern_return_t (*g_orig_mach_timebase_info)(mach_timebase_info_t) = &mach_
 static struct tm* (*g_orig_gmtime)(const time_t*) = &gmtime;
 static int (*g_orig_dladdr)(const void*, Dl_info*) = &dladdr;
 
+static IMP (*g_orig_method_get_implementation)(Method) = &method_getImplementation;
+static IMP (*g_orig_class_get_method_implementation)(Class, SEL) = &class_getMethodImplementation;
+
 struct SwizzledMethodEntry {
     Method m;
     Class cls;
@@ -95,6 +98,7 @@ static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, voi
         *pflag &= ~0x800u;
     } else if (namelen == 2 && name && name[0] == CTL_KERN && oldp && oldlenp && *oldlenp > 0) {
         if (name[1] == KERN_OSRELEASE) CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinRel);
+        else if (name[1] == KERN_OSVERSION) CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().buildStr);
         else if (name[1] == KERN_VERSION) CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinKernel);
     }
     return ret;
@@ -192,7 +196,7 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
 static const char* HookDyldGetImageName(uint32_t idx) {
     const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
     if (IsSuspiciousImage(nm)) {
-        return g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(0) : _dyld_get_image_name(0);
+        return "/usr/lib/libobjc.A.dylib";
     }
     return nm;
 }
@@ -214,6 +218,36 @@ static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result
     return g_orig_sec_item_copy_matching ? g_orig_sec_item_copy_matching(query, result) : errSecItemNotFound;
 }
 
+static int HookDladdr(const void* addr, Dl_info* info) {
+    int ret = g_orig_dladdr ? g_orig_dladdr(addr, info) : dladdr(addr, info);
+    if (ret != 0 && info && info->dli_fname && IsSuspiciousImage(info->dli_fname)) {
+        info->dli_fname = "/usr/lib/libobjc.A.dylib";
+        info->dli_sname = nullptr;
+        info->dli_saddr = nullptr;
+    }
+    return ret;
+}
+
+static IMP HookMethodGetImplementation(Method m) {
+    if (m) {
+        std::lock_guard<std::mutex> lk(g_swizzleMtx);
+        for (const auto& e : g_swizzledMethods) {
+            if (e.m == m && e.origImp) return e.origImp;
+        }
+    }
+    return g_orig_method_get_implementation ? g_orig_method_get_implementation(m) : method_getImplementation(m);
+}
+
+static IMP HookClassGetMethodImplementation(Class cls, SEL name) {
+    if (cls && name) {
+        std::lock_guard<std::mutex> lk(g_swizzleMtx);
+        for (const auto& e : g_swizzledMethods) {
+            if (e.cls == cls && e.sel == name && e.origImp) return e.origImp;
+        }
+    }
+    return g_orig_class_get_method_implementation ? g_orig_class_get_method_implementation(cls, name) : class_getMethodImplementation(cls, name);
+}
+
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
@@ -224,10 +258,16 @@ static void* HookDlsym(void* handle, const char* symbol) {
             return reinterpret_cast<void*>(g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header : &_dyld_get_image_header);
         }
         if (strcmp(symbol, "dladdr") == 0) {
-            return reinterpret_cast<void*>(g_orig_dladdr ? g_orig_dladdr : &dladdr);
+            return reinterpret_cast<void*>(&HookDladdr);
         }
         if (strcmp(symbol, "_dyld_image_count") == 0) {
             return reinterpret_cast<void*>(g_orig_dyld_image_count ? g_orig_dyld_image_count : &_dyld_image_count);
+        }
+        if (strcmp(symbol, "method_getImplementation") == 0) {
+            return reinterpret_cast<void*>(&HookMethodGetImplementation);
+        }
+        if (strcmp(symbol, "class_getMethodImplementation") == 0) {
+            return reinterpret_cast<void*>(&HookClassGetMethodImplementation);
         }
         if (strcmp(symbol, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
     }
@@ -267,44 +307,21 @@ static void ScrubAnoBuffer(char* buf, size_t len) {
     }
 }
 
-static uint64_t HookShadowAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
-    if (!g_orig_shadow_anosdk_ioctl) return 0;
-    using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
-    uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, a1, outBuf, outLen, a4);
-    if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
-        if ((kZeroMask >> cmd) & 1ULL) {
-            ret = 0;
-        }
-    }
-    if (cmd == 0x12) {
-        uint64_t ret2 = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, a1, outBuf, outLen, a4);
-        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen > 0) {
-            ScrubAnoBuffer(outBuf, outLen);
-            ret = ret2;
-        }
-    }
-    return ret;
+// New AnoSDKIoctl (anogs export 0xFF46C -> 0x2C31C) is 2-arg (cmd, data) -> heap ptr.
+// Forward only: the old 5-arg signature here read stale x2/x3/x4 and double-called orig.
+static void* HookShadowAnoSDKIoctl(uint32_t cmd, void* data) {
+    if (!g_orig_shadow_anosdk_ioctl) return nullptr;
+    using Fn = void*(*)(uint32_t, void*);
+    return reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, data);
 }
 
+// AnoSDKIoctlOld resolves to anogs 0x291A4, which is already hooked through __HOOK_DATA slot 32
+// (HookAnoSDKIoctl does the kZeroMask + cmd 0x12 double-call + scrub). Pure forward here so
+// cmd 0x12 executes twice, not four times.
 static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
     if (!g_orig_shadow_anosdk_ioctl_old) return 0;
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
-    uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
-    if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
-        if ((kZeroMask >> cmd) & 1ULL) {
-            ret = 0;
-        }
-    }
-    if (cmd == 0x12) {
-        uint64_t ret2 = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
-        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen > 0) {
-            ScrubAnoBuffer(outBuf, outLen);
-            ret = ret2;
-        }
-    }
-    return ret;
+    return reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
 }
 
 static void* HookShadowAnoSDKGetReportData() {
@@ -386,6 +403,9 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
         { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),       reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
         { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
+        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   reinterpret_cast<void**>(&g_orig_dladdr) },
+        { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),  reinterpret_cast<void**>(&g_orig_method_get_implementation) },
+        { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation), reinterpret_cast<void**>(&g_orig_class_get_method_implementation) },
         { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
         { "AnoSDKIoctl",                   reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
         { "AnoSDKIoctlOld",                reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },
@@ -422,8 +442,13 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
                             }
                             unlocked = true;
                         }
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
-                            *rb.orig = table[k];
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
+                            if (type == S_NON_LAZY_SYMBOL_POINTERS) {
+                                *rb.orig = table[k];
+                            } else {
+                                void* resolved = dlsym(RTLD_DEFAULT, bare);
+                                *rb.orig = resolved ? resolved : table[k];
+                            }
                         }
                         table[k] = rb.rep;
                         break;
@@ -517,8 +542,13 @@ void RebindShadowAnoSdkInImage(const struct mach_header* mh, intptr_t slide) {
                             }
                             unlocked = true;
                         }
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
-                            *rb.orig = table[k];
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
+                            if (type == S_NON_LAZY_SYMBOL_POINTERS) {
+                                *rb.orig = table[k];
+                            } else {
+                                void* resolved = dlsym(RTLD_DEFAULT, bare);
+                                *rb.orig = resolved ? resolved : table[k];
+                            }
                         }
                         table[k] = rb.rep;
                         break;

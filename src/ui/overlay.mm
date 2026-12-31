@@ -1438,13 +1438,14 @@ typedef void (^CycleBlock)(int idx);
     by = [self addToggleRow:pBlink y:by title:@"Origin Anchor & Breadcrumb Trail" sub:@"Render frozen server position & path while blinking" on:bl.drawOriginMarker cb:^(BOOL v){ Config::Get().blink.drawOriginMarker = v; }];
 
     by = [self addSectionHeader:pBlink y:by title:@"Blink Mode & Strict FIFO Sync" accent:ColCyan()];
-    by = [self addComboRow:pBlink y:by title:@"Blink Mode" opts:@[@"Pulse (Auto-Blink)", @"Classic (Hold & Burst)", @"Stutter (FIFO Drain)"] idx:bl.mode cb:^(int i){ Config::Get().blink.mode = i; }];
+    by = [self addComboRow:pBlink y:by title:@"Blink Mode" opts:@[@"Pulse (Auto-Blink)", @"Classic (Hold & Burst)", @"Stutter (FIFO Drain)", @"Original (4dd4813)", @"Lag Sync (Constant Delay)"] idx:bl.mode cb:^(int i){ Config::Get().blink.mode = i; }];
     by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:350.0f max:1800.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Sync Gap" min:80.0f max:400.0f val:bl.pulseGapMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseGapMs = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Unlimited)" min:0.0f max:30.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.25f) ? 0.0f : v; }];
     by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:6.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Stutter Drain Rate" min:100.0f max:320.0f val:bl.drainRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.drainRatePps = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Lag Sync Delay" min:40.0f max:240.0f val:bl.syncDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.syncDelayMs = v; }];
 
     // Compact usage note card
     UIView *tipCard = [[UIView alloc] initWithFrame:CGRectMake(12.0f, by + 2.0f, cardW, 54.0f)];
@@ -1645,11 +1646,15 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         [self applyBlinkBubbleStyle:Blink::IsActive() elapsed:Blink::GetElapsedSeconds()];
     }
 
+    const bool needAntibanZero = cfg.aim.enabled || cfg.custom.enabled ||
+                                 cfg.mem.ipadView || cfg.mem.hitX || cfg.mem.smallCrosshair ||
+                                 cfg.mem.noWeaponShake || cfg.mem.fastChute ||
+                                 cfg.backtrack.enabled;
     if (localPawn) {
-        Antiban::TickUE4AntiCheat(world, pc, localPawn);
+        if (needAntibanZero) Antiban::TickUE4AntiCheat(world, pc, localPawn);
         Features::ApplyMemoryFeatures(world, pc, localPawn);
     } else if (world || pc) {
-        Antiban::TickUE4AntiCheat(world, pc, 0);
+        if (needAntibanZero) Antiban::TickUE4AntiCheat(world, pc, 0);
     }
     if ((_frameTick & 15u) == 0u) {
         Features::ApplySkinMod(world, pc, localPawn);
@@ -1659,7 +1664,19 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     static std::vector<UE4::WorldObjectSnapshot> objs;
     FMinimalViewInfo pov{};
     int pCnt = 0, bCnt = 0;
-    bool hasWorld = UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov);
+    const bool needWorldCollect = cfg.player.enabled ||
+                                  cfg.item.drawItem || cfg.item.drawTombBox ||
+                                  cfg.item.drawAirdrop || cfg.item.drawVehicles ||
+                                  cfg.aim.enabled || cfg.custom.enabled ||
+                                  cfg.backtrack.enabled ||
+                                  (Blink::IsActive() && cfg.blink.drawOriginMarker);
+    bool hasWorld = needWorldCollect
+        ? UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov)
+        : false;
+    if (!needWorldCollect) {
+        players.clear();
+        objs.clear();
+    }
 
     // Update Dual-Mode Backtrack (Client Rewind 0ms Self-Lag / Smart Asymmetric UDP)
     {

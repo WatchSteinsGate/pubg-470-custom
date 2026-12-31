@@ -14,8 +14,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <deque>
+#include <thread>
 #include <vector>
 
 namespace Blink {
@@ -30,6 +32,7 @@ struct QueuedPacket {
     std::vector<uint8_t> payload;
     sockaddr_storage destAddr{};
     socklen_t destLen = 0;
+    Clock::time_point releaseAt{};
 };
 
 // User-visible Blink enabled state (true during both hold AND Pulse gap phases)
@@ -59,9 +62,12 @@ static constexpr size_t kMaxQueuedBytes   = 8 * 1024 * 1024; // 8MB cap
 
 using SendToFn  = ssize_t (*)(int, const void*, size_t, int, const struct sockaddr*, socklen_t);
 using SendFn    = ssize_t (*)(int, const void*, size_t, int);
+using SendMsgFn = ssize_t (*)(int, const struct msghdr*, int);
 
 static SendToFn  g_orig_sendto  = &sendto;
 static SendFn    g_orig_send    = &send;
+static SendMsgFn g_orig_sendmsg = &sendmsg;
+static std::atomic<bool> g_flushingOrig{false};
 static std::atomic<bool> g_hooksInstalled{false};
 static dispatch_queue_t  g_drainSerialQ = nullptr;
 
@@ -114,6 +120,28 @@ static inline void TransmitPacket(const QueuedPacket& pkt) {
     }
 }
 
+// Lag Sync (mode 4): every captured packet is released exactly syncDelayMs after capture,
+// on a serial queue so order is preserved and the cadence stays the engine's own — the server
+// sees a steady pipe (normal high-ping client), never a hold-and-burst sawtooth.
+static dispatch_queue_t g_delaySerialQ = nullptr;
+
+static void ScheduleConstantDelay(QueuedPacket&& pkt) {
+    if (!g_delaySerialQ) {
+        static std::once_flag once;
+        std::call_once(once, []() {
+            g_delaySerialQ = dispatch_queue_create("com.custom.blink.lagsync", DISPATCH_QUEUE_SERIAL);
+        });
+    }
+    auto shared = std::make_shared<QueuedPacket>(std::move(pkt));
+    dispatch_async(g_delaySerialQ, ^{
+        auto now = Clock::now();
+        if (shared->releaseAt > now) {
+            std::this_thread::sleep_for(shared->releaseAt - now);
+        }
+        TransmitPacket(*shared);
+    });
+}
+
 // Strict FIFO enqueue: used whenever g_capturing OR g_draining is true so that newly generated
 // UE4 packets NEVER leapfrog older queued packets and break NetConnection InPacketId sequence!
 static bool TryEnqueueLocked(QueuedPacket&& pkt) {
@@ -148,28 +176,71 @@ static inline bool IsFSocketBSDSendToCaller(uintptr_t lr) {
     return s_start != 0 && lr >= s_start && lr < s_end;
 }
 
+static void FlushQueuedPacketsOriginalAsync(std::deque<QueuedPacket>&& batch) {
+    if (batch.empty()) return;
+    auto sharedBatch = std::make_shared<std::deque<QueuedPacket>>(std::move(batch));
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        g_flushingOrig.store(true, std::memory_order_release);
+        for (const auto& pkt : *sharedBatch) {
+            TransmitPacket(pkt);
+        }
+        g_flushingOrig.store(false, std::memory_order_release);
+    });
+}
+
 static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
                           const struct sockaddr* dest_addr, socklen_t addrlen) {
     SendToFn orig = g_orig_sendto ? g_orig_sendto : &sendto;
-    if ((!g_capturing.load(std::memory_order_acquire) &&
+    const bool isOriginalMode = (Config::Get().blink.mode == 3);
+    if (g_flushingOrig.load(std::memory_order_acquire) ||
+        (!g_capturing.load(std::memory_order_acquire) &&
          !g_draining.load(std::memory_order_acquire)) ||
         !buf || len == 0 || len > 65536) {
         return orig(sockfd, buf, len, flags, dest_addr, addrlen);
     }
 
-    // Only hold UE4 FSocketBSD::SendTo packets so Apollo / GRomeLink / TConnd / anogs UDP sockets never freeze.
-    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    if (!IsFSocketBSDSendToCaller(lr) || !IsGameUdpSocket(sockfd, dest_addr)) {
-        return orig(sockfd, buf, len, flags, dest_addr, addrlen);
+    if (Config::Get().blink.mode == 4) {
+        if (!g_active.load(std::memory_order_acquire) ||
+            !IsFSocketBSDSendToCaller(reinterpret_cast<uintptr_t>(__builtin_return_address(0))) ||
+            !IsGameUdpSocket(sockfd, dest_addr)) {
+            return orig(sockfd, buf, len, flags, dest_addr, addrlen);
+        }
+        float d = Config::Get().blink.syncDelayMs;
+        if (d < 40.0f) d = 40.0f;
+        if (d > 240.0f) d = 240.0f;
+        QueuedPacket pkt;
+        pkt.kind = QueuedPacket::Kind::SendTo;
+        pkt.sockfd = sockfd;
+        pkt.flags = flags;
+        pkt.payload.assign(static_cast<const uint8_t*>(buf), static_cast<const uint8_t*>(buf) + len);
+        if (dest_addr && addrlen > 0 && addrlen <= sizeof(pkt.destAddr)) {
+            std::memcpy(&pkt.destAddr, dest_addr, addrlen);
+            pkt.destLen = addrlen;
+        }
+        pkt.releaseAt = Clock::now() + std::chrono::microseconds(static_cast<int64_t>(d * 1000.0f));
+        ScheduleConstantDelay(std::move(pkt));
+        return static_cast<ssize_t>(len);
     }
 
-    // GameThread immediate auto-flush if firing starts between UI frames
-    if (g_capturing.load(std::memory_order_acquire) &&
-        !g_inPulseGap.load(std::memory_order_acquire) &&
-        IsLocalFiringNow()) {
-        g_active.store(false, std::memory_order_release);
-        g_capturing.store(false, std::memory_order_release);
-        StartStrictFifoFlush(Config::Get().blink.mode == 2);
+    if (isOriginalMode) {
+        if (!IsGameUdpSocket(sockfd, dest_addr)) {
+            return orig(sockfd, buf, len, flags, dest_addr, addrlen);
+        }
+    } else {
+        // Only hold UE4 FSocketBSD::SendTo packets so Apollo / GRomeLink / TConnd / anogs UDP sockets never freeze.
+        uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        if (!IsFSocketBSDSendToCaller(lr) || !IsGameUdpSocket(sockfd, dest_addr)) {
+            return orig(sockfd, buf, len, flags, dest_addr, addrlen);
+        }
+
+        // GameThread immediate auto-flush if firing starts between UI frames
+        if (g_capturing.load(std::memory_order_acquire) &&
+            !g_inPulseGap.load(std::memory_order_acquire) &&
+            IsLocalFiringNow()) {
+            g_active.store(false, std::memory_order_release);
+            g_capturing.store(false, std::memory_order_release);
+            StartStrictFifoFlush(Config::Get().blink.mode == 2);
+        }
     }
 
     {
@@ -195,6 +266,79 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
     return orig(sockfd, buf, len, flags, dest_addr, addrlen);
 }
 
+static ssize_t HookSend(int sockfd, const void* buf, size_t len, int flags) {
+    SendFn orig = g_orig_send ? g_orig_send : &send;
+    if (Config::Get().blink.mode != 3 ||
+        g_flushingOrig.load(std::memory_order_acquire) ||
+        !g_capturing.load(std::memory_order_acquire) ||
+        !buf || len == 0 || len > 65536 ||
+        !IsGameUdpSocket(sockfd, nullptr)) {
+        return orig(sockfd, buf, len, flags);
+    }
+
+    std::lock_guard<std::mutex> lk(g_queueMtx);
+    if (g_capturing.load(std::memory_order_acquire)) {
+        QueuedPacket pkt;
+        pkt.kind = QueuedPacket::Kind::Send;
+        pkt.sockfd = sockfd;
+        pkt.flags = flags;
+        pkt.payload.assign(static_cast<const uint8_t*>(buf),
+                           static_cast<const uint8_t*>(buf) + len);
+        if (TryEnqueueLocked(std::move(pkt))) {
+            return static_cast<ssize_t>(len);
+        }
+    }
+    return orig(sockfd, buf, len, flags);
+}
+
+static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
+    SendMsgFn orig = g_orig_sendmsg ? g_orig_sendmsg : &sendmsg;
+    if (Config::Get().blink.mode != 3 ||
+        g_flushingOrig.load(std::memory_order_acquire) ||
+        !g_capturing.load(std::memory_order_acquire) ||
+        !msg || msg->msg_iovlen <= 0 || !msg->msg_iov) {
+        return orig(sockfd, msg, flags);
+    }
+
+    const struct sockaddr* sa = static_cast<const struct sockaddr*>(msg->msg_name);
+    if (!IsGameUdpSocket(sockfd, sa)) {
+        return orig(sockfd, msg, flags);
+    }
+
+    size_t totalLen = 0;
+    for (int i = 0; i < msg->msg_iovlen; ++i) {
+        totalLen += msg->msg_iov[i].iov_len;
+    }
+    if (totalLen == 0 || totalLen > 65536) {
+        return orig(sockfd, msg, flags);
+    }
+
+    std::vector<uint8_t> flat;
+    flat.reserve(totalLen);
+    for (int i = 0; i < msg->msg_iovlen; ++i) {
+        const auto* base = static_cast<const uint8_t*>(msg->msg_iov[i].iov_base);
+        size_t l = msg->msg_iov[i].iov_len;
+        if (base && l > 0) flat.insert(flat.end(), base, base + l);
+    }
+
+    std::lock_guard<std::mutex> lk(g_queueMtx);
+    if (g_capturing.load(std::memory_order_acquire)) {
+        QueuedPacket pkt;
+        pkt.kind = (sa && msg->msg_namelen > 0) ? QueuedPacket::Kind::SendTo : QueuedPacket::Kind::Send;
+        pkt.sockfd = sockfd;
+        pkt.flags = flags;
+        pkt.payload = std::move(flat);
+        if (sa && msg->msg_namelen > 0 && msg->msg_namelen <= sizeof(pkt.destAddr)) {
+            std::memcpy(&pkt.destAddr, sa, msg->msg_namelen);
+            pkt.destLen = msg->msg_namelen;
+        }
+        if (TryEnqueueLocked(std::move(pkt))) {
+            return static_cast<ssize_t>(totalLen);
+        }
+    }
+    return orig(sockfd, msg, flags);
+}
+
 // Atomically drains g_queue in STRICT FIFO order.
 // While g_draining is true, any new outgoing game UDP packet generated by the engine is
 // appended to the TAIL of g_queue instead of leapfrogging older packets, completely
@@ -206,7 +350,7 @@ static void StartStrictFifoFlush(bool pacedStutter) {
 
     float pps = Config::Get().blink.drainRatePps;
     if (pps < 60.0f) pps = 60.0f;
-    if (pps > 240.0f) pps = 240.0f;
+    if (pps > 320.0f) pps = 320.0f;
     // Stutter mode paces at configured pps; Pulse/Classic burst-flush immediately with a 500us
     // yield every 16 packets so g_draining clears in <10ms and live server sync resumes cleanly.
     const size_t burstChunk = pacedStutter ? 2 : 16;
@@ -301,6 +445,8 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
     struct Rebind { const char* name; void* rep; void** orig; };
     Rebind rebinds[] = {
         { "sendto",  reinterpret_cast<void*>(&HookSendTo),  reinterpret_cast<void**>(&g_orig_sendto) },
+        { "send",    reinterpret_cast<void*>(&HookSend),    reinterpret_cast<void**>(&g_orig_send) },
+        { "sendmsg", reinterpret_cast<void*>(&HookSendMsg), reinterpret_cast<void**>(&g_orig_sendmsg) },
     };
 
     // Rebind __DATA and __DATA_CONST (skip __TEXT)
@@ -333,7 +479,7 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
                             }
                             unlocked = true;
                         }
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep && type == S_NON_LAZY_SYMBOL_POINTERS) {
+                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
                             *rb.orig = table[k];
                         }
                         table[k] = rb.rep;
@@ -397,9 +543,26 @@ void SetActive(bool active, const FVector& currentWorldPos, float currentHp) {
             g_lastHp = -1.0f;
         }
         if (wasActive) {
-            // Mode 2 (Stutter) uses paced strict-FIFO drain; Mode 0 (Pulse) & Mode 1 (Classic) burst-flush
-            bool useStutterDrain = (Config::Get().blink.mode == 2);
-            StartStrictFifoFlush(useStutterDrain);
+            if (Config::Get().blink.mode == 3) {
+                std::deque<QueuedPacket> toFlush;
+                {
+                    std::lock_guard<std::mutex> lk(g_queueMtx);
+                    g_capturing.store(false, std::memory_order_release);
+                    g_draining.store(false, std::memory_order_release);
+                    toFlush.swap(g_queue);
+                    g_queuedBytes = 0;
+                    g_queuedCount.store(0, std::memory_order_relaxed);
+                }
+                FlushQueuedPacketsOriginalAsync(std::move(toFlush));
+            } else if (Config::Get().blink.mode == 4) {
+                // Lag Sync: scheduled packets drain themselves on their own timers — nothing to flush.
+                g_capturing.store(false, std::memory_order_release);
+                g_draining.store(false, std::memory_order_release);
+            } else {
+                // Mode 2 (Stutter) uses paced strict-FIFO drain; Mode 0 (Pulse) & Mode 1 (Classic) burst-flush
+                bool useStutterDrain = (Config::Get().blink.mode == 2);
+                StartStrictFifoFlush(useStutterDrain);
+            }
         } else {
             g_capturing.store(false, std::memory_order_release);
         }
@@ -437,12 +600,15 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     const auto& cfg = Config::Get().blink;
 
     // Auto-flush immediately if the local player fires a shot while Blink is holding packets
-    // so ServerFire / ServerNotifyHit never transmit with stale Blink timestamps.
-    uint8_t isFiring = 0;
-    if (Mem::SafeRead(localPawn + Offsets::Char_bIsFiring, &isFiring, sizeof(isFiring)) && isFiring != 0) {
-        if (!g_inPulseGap.load(std::memory_order_acquire)) {
-            SetActive(false, currentWorldPos, currentHp);
-            return;
+    // (disabled in Original 4dd4813 mode so user can hold Blink while shooting; Lag Sync is a
+    // constant-delay pipe and must never burst, so it skips this too).
+    if (cfg.mode != 3 && cfg.mode != 4) {
+        uint8_t isFiring = 0;
+        if (Mem::SafeRead(localPawn + Offsets::Char_bIsFiring, &isFiring, sizeof(isFiring)) && isFiring != 0) {
+            if (!g_inPulseGap.load(std::memory_order_acquire)) {
+                SetActive(false, currentWorldPos, currentHp);
+                return;
+            }
         }
     }
 
@@ -464,6 +630,10 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
             return;
         }
     }
+
+    // Lag Sync (mode 4): packets are already scheduled per-packet on the serial delay queue —
+    // no hold window, no burst, no distance/duration auto-flush.
+    if (cfg.mode == 4) return;
 
     Clock::time_point now = Clock::now();
 
@@ -519,11 +689,11 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     if (cfg.mode == 0) {
         float pulseSec = cfg.pulseIntervalMs * 0.001f;
         if (pulseSec < 0.15f) pulseSec = 0.15f;
-        if (pulseSec > 0.50f) pulseSec = 0.50f;
+        if (pulseSec > 1.80f) pulseSec = 1.80f;
         bool hitDistCap = (cfg.maxDistanceM > 2.0f && movedM >= cfg.maxDistanceM);
         if (elapsed >= pulseSec || hitDistCap) {
             int gapMs = static_cast<int>(cfg.pulseGapMs);
-            if (gapMs < 180) gapMs = 180;
+            if (gapMs < 80) gapMs = 80;
             if (gapMs > 600) gapMs = 600;
             {
                 std::lock_guard<std::mutex> lk(g_stateMtx);
@@ -537,9 +707,8 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
         return;
     }
 
-    // Mode 1 (Classic Hold) & Mode 2 (Stutter Drain): auto-flush on maxDurationSec or maxDistanceM
-    if (cfg.mode == 1) {
-        // Classic Hold: user-controlled duration (only auto-flush at configured maxDurationSec; no forced 1.15s / distance cutoff)
+    // Mode 1 (Classic Hold) & Mode 3 (Original 4dd4813): auto-flush only on optional maxDurationSec
+    if (cfg.mode == 1 || cfg.mode == 3) {
         if (cfg.maxDurationSec > 0.25f && elapsed >= cfg.maxDurationSec) {
             SetActive(false, currentWorldPos);
         }
