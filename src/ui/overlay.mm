@@ -252,6 +252,17 @@ static UIColor* ColBorderHi() { return [UIColor colorWithRed:88/255.f green:130/
 static UIColor* ColTextMain() { return [UIColor colorWithRed:238/255.f green:241/255.f blue:248/255.f alpha:1.0f]; }
 static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148/255.f blue:170/255.f alpha:1.0f]; }
 
+static UIView* ResolveSecureCanvas(UITextField *tf) {
+    if (!tf) return nil;
+    for (UIView *sub in tf.subviews) {
+        NSString *cls = NSStringFromClass([sub class]);
+        if (cls && ([cls containsString:@"Canvas"] || [cls containsString:@"TextLayout"])) {
+            return sub;
+        }
+    }
+    return tf.subviews.firstObject ?: tf;
+}
+
 @interface SecureOverlayField : UITextField
 @end
 
@@ -261,10 +272,25 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     return gestureRecognizer.view != self;
 }
+- (CGRect)textRectForBounds:(CGRect)bounds { return bounds; }
+- (CGRect)editingRectForBounds:(CGRect)bounds { return bounds; }
+- (CGRect)placeholderRectForBounds:(CGRect)bounds { return bounds; }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    for (UIView *sub in self.subviews) {
+        sub.frame = self.bounds;
+        sub.clipsToBounds = NO;
+        sub.hidden = NO;
+        sub.alpha = 1.0f;
+        sub.userInteractionEnabled = YES;
+    }
+}
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
-    UIView *canvas = self.subviews.firstObject;
-    if (!hit || hit == self || hit == canvas) return nil;
+    if (!hit || hit == self) return nil;
+    for (UIView *sub in self.subviews) {
+        if (hit == sub) return nil;
+    }
     return hit;
 }
 @end
@@ -329,11 +355,15 @@ static UIColor* ColTextSub()  { return [UIColor colorWithRed:140/255.f green:148
         _hideRecContainer = [[SecureOverlayField alloc] initWithFrame:self.bounds];
         _hideRecContainer.userInteractionEnabled = YES;
         _hideRecContainer.backgroundColor = [UIColor clearColor];
+        _hideRecContainer.borderStyle = UITextBorderStyleNone;
         _hideRecContainer.secureTextEntry = Config::Get().hideRecording;
         [self addSubview:_hideRecContainer];
+        [_hideRecContainer setNeedsLayout];
         [_hideRecContainer layoutIfNeeded];
 
-        UIView *secureCanvas = _hideRecContainer.subviews.firstObject ?: _hideRecContainer;
+        UIView *secureCanvas = ResolveSecureCanvas(_hideRecContainer) ?: self;
+        secureCanvas.frame = _hideRecContainer.bounds;
+        secureCanvas.clipsToBounds = NO;
         secureCanvas.userInteractionEnabled = YES;
         _secureCanvas = secureCanvas;
         _espCanvas = [[UIView alloc] initWithFrame:self.bounds];
@@ -920,10 +950,7 @@ typedef void (^CycleBlock)(int idx);
     SwitchBlock hrCb = ^(BOOL on) {
         Config::Get().hideRecording = on;
         weakSelf.hideRecContainer.secureTextEntry = on;
-        UIView *targetHost = on ? (weakSelf.hideRecContainer.subviews.firstObject ?: weakSelf) : weakSelf;
-        if (weakSelf.espCanvas.superview != targetHost) {
-            [targetHost addSubview:weakSelf.espCanvas];
-        }
+        [weakSelf syncSecureCanvasHierarchy];
     };
     objc_setAssociatedObject(hrSw, "cb", hrCb, OBJC_ASSOCIATION_COPY_NONATOMIC);
     [hrSw addTarget:self action:@selector(onSwChanged:) forControlEvents:UIControlEventValueChanged];
@@ -1527,13 +1554,43 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     }
 }
 
+- (void)syncSecureCanvasHierarchy {
+    if (!_hideRecContainer) return;
+    if (!CGRectEqualToRect(_hideRecContainer.frame, self.bounds)) {
+        _hideRecContainer.frame = self.bounds;
+    }
+    if (_hideRecContainer.subviews.count == 0) {
+        [_hideRecContainer setNeedsLayout];
+        [_hideRecContainer layoutIfNeeded];
+    }
+    UIView *resolved = ResolveSecureCanvas(_hideRecContainer);
+    if (!resolved) return;
+    resolved.frame = _hideRecContainer.bounds;
+    resolved.clipsToBounds = NO;
+    resolved.hidden = NO;
+    resolved.alpha = 1.0f;
+    resolved.userInteractionEnabled = YES;
+    if (_secureCanvas != resolved) {
+        _secureCanvas = resolved;
+        if (_espCanvas && _espCanvas.superview != resolved) [resolved addSubview:_espCanvas];
+        if (_menuPanel && _menuPanel.superview != resolved) [resolved addSubview:_menuPanel];
+        if (_bubbleBtn && _bubbleBtn.superview != resolved) [resolved addSubview:_bubbleBtn];
+        if (_blinkBtn && _blinkBtn.superview != resolved) [resolved addSubview:_blinkBtn];
+        if (_btBtn && _btBtn.superview != resolved) [resolved addSubview:_btBtn];
+    }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) {
+        [self syncSecureCanvasHierarchy];
+    }
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.bounds;
-    _hideRecContainer.frame = b;
-    if (_secureCanvas && _secureCanvas != _hideRecContainer) {
-        _secureCanvas.frame = _hideRecContainer.bounds;
-    }
+    [self syncSecureCanvasHierarchy];
     _espCanvas.frame = b;
     _espBoxLayer.frame = b;
     _espBoxOccLayer.frame = b;
