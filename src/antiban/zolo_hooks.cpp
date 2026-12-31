@@ -229,21 +229,44 @@ static int HookUname(struct utsname* buf) {
     return ret;
 }
 
+static bool IsHiddenTweakPath(const char* path) {
+    if (!path) return false;
+    return strstr(path, "mrpcs_abort.dat") ||
+           strstr(path, "CoreAudioKitSupport") ||
+           strstr(path, "CustomCheat") ||
+           strstr(path, "PxExtObjc") ||
+           strstr(path, "Cydia") ||
+           strstr(path, "MobileSubstrate") ||
+           strstr(path, "ellekit") ||
+           strstr(path, "libhooker") ||
+           strstr(path, "substitute") ||
+           strstr(path, "frida") ||
+           strstr(path, "Frida") ||
+           strstr(path, "jbroot") ||
+           strstr(path, "/var/jb") ||
+           strstr(path, "Sileo") ||
+           strstr(path, "Zebra");
+}
+
 static bool IsBlockedPath(const char* path) {
     if (!path) return false;
-    return strstr(path, "unzipmrpcs.data") || strstr(path, "mrpcs_abort.dat") ||
-           strstr(path, "iedsafe") || strstr(path, "ios.crashsight") ||
-           strstr(path, "CoreAudioKitSupport") || strstr(path, "CustomCheat") ||
-           strstr(path, "PxExtObjc") || strstr(path, "Cydia") ||
-           strstr(path, "MobileSubstrate") || strstr(path, "ellekit") ||
-           strstr(path, "libhooker") || strstr(path, "substitute") ||
-           strstr(path, "frida") || strstr(path, "Frida") ||
-           strstr(path, "jbroot") || strstr(path, "/var/jb") ||
-           strstr(path, "Sileo") || strstr(path, "Zebra");
+    if (IsHiddenTweakPath(path)) return true;
+    return strstr(path, "unzipmrpcs.data") || strstr(path, "iedsafe") ||
+           strstr(path, "ios.crashsight");
+}
+
+static bool IsWriteOpenFlags(int oflag) {
+    int acc = oflag & O_ACCMODE;
+    return acc == O_WRONLY || acc == O_RDWR || (oflag & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
+}
+
+static bool IsWriteFopenMode(const char* mode) {
+    if (!mode) return false;
+    return strchr(mode, 'w') != nullptr || strchr(mode, 'a') != nullptr || strchr(mode, '+') != nullptr;
 }
 
 static int HookStat(const char* path, struct stat* buf) {
-    if (IsBlockedPath(path)) {
+    if (IsHiddenTweakPath(path)) {
         errno = ENOENT;
         return -1;
     }
@@ -251,7 +274,7 @@ static int HookStat(const char* path, struct stat* buf) {
 }
 
 static int HookLstat(const char* path, struct stat* buf) {
-    if (IsBlockedPath(path)) {
+    if (IsHiddenTweakPath(path)) {
         errno = ENOENT;
         return -1;
     }
@@ -266,7 +289,11 @@ static int HookOpen(const char* path, int oflag, ...) {
         mode = static_cast<mode_t>(va_arg(ap, int));
         va_end(ap);
     }
-    if (IsBlockedPath(path)) {
+    if (IsHiddenTweakPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (IsBlockedPath(path) && !IsWriteOpenFlags(oflag)) {
         errno = ENOENT;
         return -1;
     }
@@ -275,7 +302,11 @@ static int HookOpen(const char* path, int oflag, ...) {
 }
 
 static FILE* HookFopen(const char* path, const char* mode) {
-    if (IsBlockedPath(path)) {
+    if (IsHiddenTweakPath(path)) {
+        errno = ENOENT;
+        return nullptr;
+    }
+    if (IsBlockedPath(path) && !IsWriteFopenMode(mode)) {
         errno = ENOENT;
         return nullptr;
     }
@@ -290,7 +321,11 @@ static int HookOpenAt(int fd, const char* path, int oflag, ...) {
         mode = static_cast<mode_t>(va_arg(ap, int));
         va_end(ap);
     }
-    if (IsBlockedPath(path)) {
+    if (IsHiddenTweakPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (IsBlockedPath(path) && !IsWriteOpenFlags(oflag)) {
         errno = ENOENT;
         return -1;
     }
@@ -299,7 +334,7 @@ static int HookOpenAt(int fd, const char* path, int oflag, ...) {
 }
 
 static int HookStatfs(const char* path, struct statfs* buf) {
-    if (IsBlockedPath(path)) {
+    if (IsHiddenTweakPath(path)) {
         errno = ENOENT;
         return -1;
     }
@@ -307,7 +342,7 @@ static int HookStatfs(const char* path, struct statfs* buf) {
 }
 
 static DIR* HookOpendir(const char* name) {
-    if (IsBlockedPath(name)) {
+    if (IsHiddenTweakPath(name)) {
         errno = ENOENT;
         return nullptr;
     }
@@ -749,7 +784,7 @@ static uint64_t HookShadowAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, s
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
     uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, a1, outBuf, outLen, a4);
     if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
+        constexpr uint64_t kZeroMask = 0x0400000001000000ULL;
         if ((kZeroMask >> cmd) & 1ULL) {
             ret = 0;
         }
@@ -763,7 +798,7 @@ static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
     uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
     if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
+        constexpr uint64_t kZeroMask = 0x0400000001000000ULL;
         if ((kZeroMask >> cmd) & 1ULL) {
             ret = 0;
         }
@@ -1054,8 +1089,6 @@ void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
         intptr_t slide = g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
         if (IsTargetAppImage(name)) {
             RebindInImage(mh, slide);
-        } else if (IsMainGameImage(name)) {
-            RebindShadowAnoSdkInImage(mh, slide);
         }
     }
 }

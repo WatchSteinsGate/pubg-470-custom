@@ -234,7 +234,7 @@ static void StepSyntheticTouch(float dx, float dy, float screenW, float screenH)
     g_synthTouch.prevLocation = g_synthTouch.location;
     g_synthTouch.location = CGPointMake(g_synthTouch.location.x + dx, g_synthTouch.location.y + dy);
     g_synthTouch.phase = UITouchPhaseMoved;
-    g_synthTouch.timestamp = now;
+    g_synthTouch.timestamp = (now > g_synthTouch.timestamp) ? now : (g_synthTouch.timestamp + 0.001);
     [iosView touchesMoved:[NSSet setWithObject:(UITouch *)g_synthTouch] withEvent:nil];
     g_synthIdleFrames = 0;
 }

@@ -93,6 +93,21 @@ static RecvMsgFn  g_orig_recvmsg  = &recvmsg;
 static SelectFn   g_orig_select   = &select;
 static PollFn     g_orig_poll     = &poll;
 
+static inline bool IsFSocketBSDRecvCaller(uintptr_t lr) {
+    static uintptr_t s_start = 0;
+    static uintptr_t s_end   = 0;
+    if (s_start == 0) {
+        uintptr_t base = Mem::GetImageBase("ShadowTrackerExtra", true);
+        if (base) {
+            s_start = base + 0x5621EA0; // FSocketBSD::RecvFrom start
+            s_end   = base + 0x5622104; // FSocketBSD::Recv end
+        }
+    }
+    return s_start != 0 && lr >= s_start && lr < s_end;
+}
+
+static std::atomic<int> g_gameUdpSock{-1};
+
 static inline bool IsGameUdpSocket(int sockfd, const struct sockaddr* addr) {
     int sockType = 0;
     socklen_t optLen = sizeof(sockType);
@@ -202,9 +217,14 @@ static void DrainKernelIntoQueue(int sockfd) {
 static ssize_t HookRecvFrom(int sockfd, void* buf, size_t len, int flags,
                             struct sockaddr* src_addr, socklen_t* addrlen) {
     RecvFromFn orig = g_orig_recvfrom ? g_orig_recvfrom : &recvfrom;
+    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    const bool fromUE4 = IsFSocketBSDRecvCaller(lr);
+    if (fromUE4 && IsGameUdpSocket(sockfd, nullptr)) {
+        g_gameUdpSock.store(sockfd, std::memory_order_relaxed);
+    }
     bool holding = g_holding.load(std::memory_order_relaxed);
     bool hasQueued = g_queuedCount.load(std::memory_order_relaxed) > 0;
-    if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !buf || len == 0) {
+    if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !buf || len == 0 || !fromUE4) {
         return orig(sockfd, buf, len, flags, src_addr, addrlen);
     }
     if (!IsGameUdpSocket(sockfd, nullptr)) {
@@ -241,9 +261,14 @@ static ssize_t HookRecvFrom(int sockfd, void* buf, size_t len, int flags,
 
 static ssize_t HookRecv(int sockfd, void* buf, size_t len, int flags) {
     RecvFn orig = g_orig_recv ? g_orig_recv : &recv;
+    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    const bool fromUE4 = IsFSocketBSDRecvCaller(lr);
+    if (fromUE4 && IsGameUdpSocket(sockfd, nullptr)) {
+        g_gameUdpSock.store(sockfd, std::memory_order_relaxed);
+    }
     bool holding = g_holding.load(std::memory_order_relaxed);
     bool hasQueued = g_queuedCount.load(std::memory_order_relaxed) > 0;
-    if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !buf || len == 0) {
+    if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !buf || len == 0 || !fromUE4) {
         return orig(sockfd, buf, len, flags);
     }
     if (!IsGameUdpSocket(sockfd, nullptr)) {
@@ -272,9 +297,11 @@ static ssize_t HookRecv(int sockfd, void* buf, size_t len, int flags) {
 
 static ssize_t HookRecvMsg(int sockfd, struct msghdr* msg, int flags) {
     RecvMsgFn orig = g_orig_recvmsg ? g_orig_recvmsg : &recvmsg;
+    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    const bool fromUE4 = IsFSocketBSDRecvCaller(lr);
     bool holding = g_holding.load(std::memory_order_relaxed);
     bool hasQueued = g_queuedCount.load(std::memory_order_relaxed) > 0;
-    if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !msg || msg->msg_iovlen <= 0 || !msg->msg_iov) {
+    if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !msg || msg->msg_iovlen <= 0 || !msg->msg_iov || !fromUE4) {
         return orig(sockfd, msg, flags);
     }
     if (!IsGameUdpSocket(sockfd, nullptr)) {
@@ -340,7 +367,15 @@ static int HookSelect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* error
         if (errorfds) FD_ZERO(errorfds);
         return readyCnt;
     }
-    return orig(nfds, readfds, writefds, errorfds, timeout);
+    int r = orig(nfds, readfds, writefds, errorfds, timeout);
+    if (r > 0 && g_holding.load(std::memory_order_relaxed)) {
+        int gameFd = g_gameUdpSock.load(std::memory_order_relaxed);
+        if (gameFd >= 0 && gameFd < nfds && gameFd < FD_SETSIZE && FD_ISSET(gameFd, readfds)) {
+            FD_CLR(gameFd, readfds);
+            --r;
+        }
+    }
+    return r;
 }
 
 static int HookPoll(struct pollfd* fds, nfds_t nfds, int timeout) {
@@ -361,7 +396,19 @@ static int HookPoll(struct pollfd* fds, nfds_t nfds, int timeout) {
         }
     }
     if (readyCnt > 0) return readyCnt;
-    return orig(fds, nfds, timeout);
+    int r = orig(fds, nfds, timeout);
+    if (r > 0 && g_holding.load(std::memory_order_relaxed)) {
+        int gameFd = g_gameUdpSock.load(std::memory_order_relaxed);
+        if (gameFd >= 0) {
+            for (nfds_t i = 0; i < nfds; ++i) {
+                if (fds[i].fd == gameFd && (fds[i].revents & POLLIN)) {
+                    fds[i].revents &= ~POLLIN;
+                    if (fds[i].revents == 0 && r > 0) --r;
+                }
+            }
+        }
+    }
+    return r;
 }
 
 void RebindInImage(const ::mach_header* mh, intptr_t slide) {
@@ -585,27 +632,12 @@ void Tick(uintptr_t world, uintptr_t localPawn,
         return;
     }
 
-    // Cap effective delay to stay inside UE4 server lag-compensation window (~200ms) when occluded/shooting
+    // Cap effective delay inside UE4 server lag-compensation envelope so ShootVertify/ProjectileVertify stay clean
     int clampDelay = static_cast<int>(bt.delayMs);
     if (clampDelay < 30) clampDelay = 30;
-    if (clampDelay > 420) clampDelay = 420;
-    if (bt.style == 1 && isFiring && clampDelay > 190) {
-        bool anyVisibleNearCrosshair = false;
-        float hcx = screenW * 0.5f;
-        float hcy = screenH * 0.5f;
-        for (const auto& p : players) {
-            if (!p.isVisible || p.isTeammate || p.isKnocked || p.distanceMeters > bt.maxRangeM) continue;
-            FVector2D scr{};
-            if (WorldToScreen(p.bones[UE4::B_CHEST], pov, screenW, screenH, scr)) {
-                if (std::hypotf(scr.X - hcx, scr.Y - hcy) < 220.0f) {
-                    anyVisibleNearCrosshair = true;
-                    break;
-                }
-            }
-        }
-        if (!anyVisibleNearCrosshair) {
-            clampDelay = 190;
-        }
+    if (clampDelay > 240) clampDelay = 240;
+    if (isFiring && clampDelay > 185) {
+        clampDelay = 185;
     }
     g_activeDelayMs.store(clampDelay, std::memory_order_relaxed);
 
@@ -699,6 +731,8 @@ void Tick(uintptr_t world, uintptr_t localPawn,
 
         for (const auto& p : players) {
             if (!p.actor || p.isTeammate || p.isKnocked || p.distanceMeters > bt.maxRangeM) continue;
+            // Skip vehicle / high-speed targets to avoid large ShootVertify hit displacement
+            if (std::hypotf(p.velocity.X, p.velocity.Y) > 950.0f) continue;
             auto it = g_actorHist.find(p.actor);
             if (it == g_actorHist.end() || it->second.samples.size() < 2) continue;
             auto& h = it->second;
@@ -708,18 +742,14 @@ void Tick(uintptr_t world, uintptr_t localPawn,
 
             for (const auto& smp : h.samples) {
                 float ageMs = std::chrono::duration<float, std::milli>(now - smp.ts).count();
-                if (ageMs < 25.0f || ageMs > maxWindowMs) continue;
-                // Must have actually moved at least 25cm from live pos to be worth rewinding
+                if (ageMs < 25.0f || ageMs > maxWindowMs || ageMs > 185.0f) continue;
+                // Must have actually moved at least 25cm from live pos, and stay within 1.85m
+                // server lag-compensation envelope so ShootVertify/ProjectileVertify never flags hit deltas.
                 float rewindDistM = smp.worldPos.DistToMeters(h.lastLivePos);
-                if (rewindDistM < 0.25f) continue;
+                if (rewindDistM < 0.25f || rewindDistM > 1.85f) continue;
 
-                // Server Lag-Comp LoS / Wall-Bang Guard:
-                // When an enemy is occluded behind cover (!p.isVisible), keep rewind strictly inside
-                // UE4's valid server lag-compensation envelope (<= 190ms and <= 1.8m corner displacement)
-                // so ServerNotifyHit never logs a shoot-through-wall / wallhack violation.
-                if (!p.isVisible) {
-                    if (!smp.visible) continue;
-                    if (ageMs > 190.0f || rewindDistM > 1.8f) continue;
+                if (!p.isVisible && !smp.visible) {
+                    continue;
                 }
 
                 FVector2D scr{};
@@ -881,7 +911,8 @@ void Tick(uintptr_t world, uintptr_t localPawn,
             g_holding.store(true, std::memory_order_release);
         } else {
             float heldSec = std::chrono::duration<float>(now - g_holdStartTime).count();
-            if (bt.maxHoldSec > 0.5f && heldSec >= bt.maxHoldSec) {
+            float capSec = (bt.maxHoldSec > 0.5f && bt.maxHoldSec < 1.2f) ? bt.maxHoldSec : 1.2f;
+            if (heldSec >= capSec) {
                 g_holding.store(false, std::memory_order_release);
                 g_flushing.store(true, std::memory_order_release);
                 g_cooldownUntil = now + std::chrono::milliseconds(160);

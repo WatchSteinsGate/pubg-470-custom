@@ -32,46 +32,11 @@ namespace Antiban {
 static uint64_t g_orig_ioctl = 0;
 static uint64_t g_orig_chk_a = 0;
 static uint64_t g_orig_chk_b = 0;
-static uint64_t g_orig_feat_enabled = 0;
 
 static uint64_t StubRetZero() { return 0; }
 static uint32_t StubRetOne()  { return 1; }
 static void     StubRetVoid() {}
 static const char* StubRetTag() { return "ETLKTHSMRZ"; }
-
-// Selective filter for anogs IsFeatureEnabled(mgr, name, def1, def2) @ 0xAEA24 (slot 37):
-// In anogs.__HOOK_TEXT, 0x2D8D74 is a bare `ret` (no `mov w0, #0`), so w0 retains the
-// non-zero config-manager pointer and `cbz w0, skip_scanner` NEVER skips!
-// Return 0 for security/scanner/telemetry feature flags while forwarding network/QoS flags.
-static uint32_t HookAnogsFeatureEnabled(uintptr_t mgr, const char* name, uint32_t def1, uint32_t def2) {
-    if (name && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(name))) {
-        static const char* const kDisabledSecurityFeatures[] = {
-            "black_module_macho",
-            "bmc",
-            "ts2_mod",
-            "ts2_iih",
-            "sc_protect",
-            "screenshot",
-            "enable_ios_aac",
-            "tcj_protect",
-            "pub_tcj",
-            "shell_report",
-            "time_sc",
-            "sc_idle",
-            "sc_dlp",
-        };
-        for (const char* f : kDisabledSecurityFeatures) {
-            if (strcmp(name, f) == 0) {
-                return 0;
-            }
-        }
-    }
-    if (g_orig_feat_enabled) {
-        using Fn = uint32_t(*)(uintptr_t, const char*, uint32_t, uint32_t);
-        return reinterpret_cast<Fn>(g_orig_feat_enabled)(mgr, name, def1, def2);
-    }
-    return 0;
-}
 
 static uintptr_t FindMainImageBase() {
     return Mem::GetImageBase("ShadowTrackerExtra", true);
@@ -118,7 +83,7 @@ static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t 
     uint64_t ret = reinterpret_cast<Fn>(g_orig_ioctl)(cmd, a1, outBuf, outLen, a4);
 
     if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
+        constexpr uint64_t kZeroMask = 0x0400000001000000ULL;
         if ((kZeroMask >> cmd) & 1ULL) {
             ret = 0;
         }
@@ -188,9 +153,6 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
         if (rva == 0x291A4) {
             g_orig_ioctl = anogs + origTrampRva;
             handler = reinterpret_cast<uint64_t>(&HookAnoSDKIoctl);
-        } else if (rva == 0xAEA24) {
-            g_orig_feat_enabled = anogs + origTrampRva;
-            handler = reinterpret_cast<uint64_t>(&HookAnogsFeatureEnabled);
         } else if (rva == 0xE980) {
             g_orig_chk_a = anogs + origTrampRva;
             handler = reinterpret_cast<uint64_t>(&HookCheckImgA);
@@ -216,52 +178,103 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     return true;
 }
 
-static id HookScreenShotReturnNil(id /*self*/, SEL /*_cmd*/, id /*arg*/) {
-    return nil;
+static bool IsOurOverlayClassName(const char* name);
+
+static IMP g_orig_ss_of_view = nullptr;
+static IMP g_orig_ss_take = nullptr;
+
+struct SavedOverlayHidden {
+    __unsafe_unretained UIView* view;
+    BOOL wasHidden;
+};
+
+static void CollectAndHideOverlayViews(UIView* root, bool hide, SavedOverlayHidden* saved, int& count, int maxCount) {
+    if (!root) return;
+    const char* clsName = object_getClassName(root);
+    if (clsName && IsOurOverlayClassName(clsName)) {
+        if (count < maxCount) {
+            saved[count].view = root;
+            saved[count].wasHidden = root.hidden;
+            count++;
+        }
+        if (hide) root.hidden = YES;
+        return;
+    }
+    NSArray<UIView*>* subs = root.subviews;
+    for (UIView* sub in subs) {
+        CollectAndHideOverlayViews(sub, hide, saved, count, maxCount);
+    }
 }
 
-static void* HookScreenShotReturnNullPtr(id /*self*/, SEL /*_cmd*/, id /*arg*/) {
-    return nullptr;
+static void WithHiddenOverlay(void (^work)(void)) {
+    if (!work) return;
+    if (![NSThread isMainThread]) {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            WithHiddenOverlay(work);
+        });
+        return;
+    }
+    constexpr int kMaxSaved = 32;
+    SavedOverlayHidden saved[kMaxSaved] = {};
+    int count = 0;
+    for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene* ws = (UIWindowScene*)scene;
+        for (UIWindow* win in ws.windows) {
+            CollectAndHideOverlayViews(win, true, saved, count, kMaxSaved);
+        }
+    }
+    work();
+    for (int i = 0; i < count; ++i) {
+        if (saved[i].view) {
+            saved[i].view.hidden = saved[i].wasHidden;
+        }
+    }
 }
 
-static void HookScreenShotNoop(id /*self*/, SEL /*_cmd*/, id /*arg*/) {
-    // Blind anogs report-time ScreenShot capture
+static id HookScreenShotOfView(id self, SEL _cmd, id view) {
+    __block id result = nil;
+    if (g_orig_ss_of_view) {
+        WithHiddenOverlay(^{
+            result = reinterpret_cast<id (*)(id, SEL, id)>(g_orig_ss_of_view)(self, _cmd, view);
+        });
+    }
+    return result;
 }
 
-static void SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
-    if (!cls || !sel || !newImp) return;
+static void HookScreenShotTakeEx(id self, SEL _cmd, id arg) {
+    if (g_orig_ss_take) {
+        WithHiddenOverlay(^{
+            reinterpret_cast<void (*)(id, SEL, id)>(g_orig_ss_take)(self, _cmd, arg);
+        });
+    }
+}
+
+static IMP SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
+    if (!cls || !sel || !newImp) return nullptr;
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
+    if (!m) return nullptr;
     IMP orig = method_setImplementation(m, newImp);
     if (orig && orig != newImp) {
         RegisterSwizzledMethod(m, cls, sel, orig);
     }
+    return orig;
 }
 
 static void InstallAnogsScreenShotBlinder() {
     if (Class ssCls = objc_getClass("ScreenShot")) {
-        SafeSwizzleMethod(ssCls, sel_registerName("takeScreenShotEx:"), reinterpret_cast<IMP>(&HookScreenShotNoop));
-        SafeSwizzleMethod(ssCls, sel_registerName("screenshotOfView:"), reinterpret_cast<IMP>(&HookScreenShotReturnNil));
-        SafeSwizzleMethod(ssCls, sel_registerName("getAppWindowsForScreen:"), reinterpret_cast<IMP>(&HookScreenShotReturnNil));
-        SafeSwizzleMethod(ssCls, sel_registerName("getBufFromImage:"), reinterpret_cast<IMP>(&HookScreenShotReturnNullPtr));
+        if (!g_orig_ss_of_view) {
+            g_orig_ss_of_view = SafeSwizzleMethod(ssCls, sel_registerName("screenshotOfView:"), reinterpret_cast<IMP>(&HookScreenShotOfView));
+        }
+        if (!g_orig_ss_take) {
+            g_orig_ss_take = SafeSwizzleMethod(ssCls, sel_registerName("takeScreenShotEx:"), reinterpret_cast<IMP>(&HookScreenShotTakeEx));
+        }
     }
 }
 
-// Safely redirect anogs writable __DATA vtable / dispatch pointers at runtime
-// (touches ONLY RW __DATA pages — zero __TEXT modification, zero CODESIGNING SIGKILL!)
-static void PatchAnogsWritableDataTables(uintptr_t anogs) {
-    if (!Mem::IsValidPtr(anogs)) return;
-    // Only neutralize enable_ios_aac (UIApplication sendEvent: touch audit) via its RW __DATA slot;
-    // keep scan_engine_objvm / jailbroken_check / DoRiskFileTCJTask untouched so anogs internal state stays valid.
-    uintptr_t slotAddr = anogs + 0x2AF1E8;
-    if (Mem::IsValidPtr(slotAddr)) {
-        vm_address_t page = slotAddr & ~(vm_page_size - 1);
-        vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
-        uint64_t cur = *reinterpret_cast<uint64_t*>(slotAddr);
-        if (cur == (anogs + 0x83A70) || cur == 0x83A70) {
-            *reinterpret_cast<uint64_t*>(slotAddr) = reinterpret_cast<uint64_t>(&StubRetZero);
-        }
-    }
+// Preserve AnoSDK writable data tables (including 0x2AF1E8 enable_ios_aac).
+static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
+    if (!Mem::IsValidPtr(guardBase)) return;
     InstallAnogsScreenShotBlinder();
 }
 
@@ -467,12 +480,10 @@ static void StartDocumentsCleaner() {
         const char* home = getenv("HOME");
         if (!home) return;
         const char* targets[] = {
-            "/Documents/unzipmrpcs.data",
             "/Documents/mrpcs_abort.dat",
             "/Documents/iedsafe",
             "/Documents/ios.crashsight",
             "/Documents/bmc.dat",
-            "/Library/Caches/unzipmrpcs.data",
             "/Library/Caches/mrpcs_abort.dat",
             "/Library/Caches/ios.crashsight"
         };
@@ -500,8 +511,9 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
             InstallZoloCHooks(base);
             RebindHooksInImage(mh, slide);
         } else if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
-            RebindShadowAnoSdkInImage(mh, slide);
-            Blink::RebindInImage(mh, slide);
+            if (Blink::IsActive() || Config::Get().blink.enabled) {
+                Blink::RebindInImage(mh, slide);
+            }
             if (Config::Get().backtrack.enabled && Config::Get().backtrack.style == 1) {
                 Backtrack::RebindInImage(mh, slide);
             }
@@ -513,7 +525,6 @@ void InitOnLoad() {
     static std::once_flag once;
     std::call_once(once, []() {
         ApplySafeAnogsPatches();
-        Blink::InitHooks();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         InstallObjCSpoofers();
         StartDocumentsCleaner();

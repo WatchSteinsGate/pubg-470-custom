@@ -170,7 +170,7 @@ struct BacktrackConfig {
 
 struct CheatConfig {
     bool menuOpen = false;
-    bool hideRecording = false;
+    bool hideRecording = true;
     int activeTab = 0;        // 0=PLAYER, 1=iTEM, 2=AIMBOT, 3=MEMORY, 4=SKIN, 5=CUSTOM
     PlayerEspConfig player;
     ItemEspConfig item;
