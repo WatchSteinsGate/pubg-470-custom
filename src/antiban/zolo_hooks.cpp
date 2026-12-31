@@ -3,22 +3,12 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/vm_map.h>
-#include <mach/task_info.h>
 #include <mach-o/dyld.h>
-#include <mach-o/dyld_images.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
-#include <sys/stat.h>
-#include <sys/mount.h>
-#include <dirent.h>
 #include <dlfcn.h>
-#include <fcntl.h>
-#include <sys/syscall.h>
-#include <sys/mman.h>
-#include <sys/param.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <time.h>
@@ -75,24 +65,6 @@ static OSStatus (*g_orig_sec_item_copy_matching)(CFDictionaryRef, CFTypeRef*) = 
 static kern_return_t (*g_orig_mach_timebase_info)(mach_timebase_info_t) = &mach_timebase_info;
 static struct tm* (*g_orig_gmtime)(const time_t*) = &gmtime;
 static int (*g_orig_dladdr)(const void*, Dl_info*) = &dladdr;
-static kern_return_t (*g_orig_vm_region_64)(vm_map_t, vm_address_t*, vm_size_t*, vm_region_flavor_t, vm_region_info_t, mach_msg_type_number_t*, mach_port_t*) = &vm_region_64;
-static kern_return_t (*g_orig_vm_region_recurse_64)(vm_map_t, vm_address_t*, vm_size_t*, natural_t*, vm_region_recurse_info_t, mach_msg_type_number_t*) = &vm_region_recurse_64;
-using MachVmRegionRecurseFn = kern_return_t (*)(vm_map_t, uint64_t*, uint64_t*, natural_t*, vm_region_recurse_info_t, mach_msg_type_number_t*);
-static MachVmRegionRecurseFn g_orig_mach_vm_region_recurse = nullptr;
-static kern_return_t (*g_orig_task_info)(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t*) = &task_info;
-static CFDictionaryRef (*g_orig_cfnet_proxy)(void) = nullptr;
-static int (*g_orig_stat)(const char*, struct stat*) = &stat;
-static int (*g_orig_lstat)(const char*, struct stat*) = &lstat;
-static int (*g_orig_open)(const char*, int, ...) = &open;
-static int (*g_orig_openat)(int, const char*, int, ...) = &openat;
-static FILE* (*g_orig_fopen)(const char*, const char*) = &fopen;
-static int (*g_orig_statfs)(const char*, struct statfs*) = &statfs;
-static DIR* (*g_orig_opendir)(const char*) = &opendir;
-static struct dirent* (*g_orig_readdir)(DIR*) = &readdir;
-static int (*g_orig_readdir_r)(DIR*, struct dirent*, struct dirent**) = &readdir_r;
-static ssize_t (*g_orig_readlink)(const char*, char*, size_t) = &readlink;
-static void* (*g_orig_dlopen)(const char*, int) = &dlopen;
-static int (*g_orig_syscall)(int, ...) = nullptr;
 
 struct SwizzledMethodEntry {
     Method m;
@@ -102,94 +74,6 @@ struct SwizzledMethodEntry {
 };
 static std::mutex g_swizzleMtx;
 static std::vector<SwizzledMethodEntry> g_swizzledMethods;
-
-struct AddrRange { uintptr_t start; uintptr_t end; };
-static AddrRange g_hiddenRanges[16] = {};
-static size_t    g_hiddenRangeCnt = 0;
-static std::once_flag g_hiddenRangesOnce;
-
-static void RefreshHiddenImageRanges() {
-    std::call_once(g_hiddenRangesOnce, []() {
-        uint32_t cnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
-        for (uint32_t i = 0; i < cnt && g_hiddenRangeCnt < 16; ++i) {
-            const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-            if (!IsSuspiciousImage(nm)) continue;
-            const auto* mh = reinterpret_cast<const struct mach_header_64*>(
-                g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i));
-            intptr_t slide = g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
-            if (!mh || mh->magic != MH_MAGIC_64) continue;
-            const uint8_t* p = reinterpret_cast<const uint8_t*>(mh + 1);
-            for (uint32_t c = 0; c < mh->ncmds && g_hiddenRangeCnt < 16; ++c) {
-                const auto* lc = reinterpret_cast<const struct load_command*>(p);
-                if (lc->cmd == LC_SEGMENT_64) {
-                    const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
-                    if (seg->vmsize > 0 && strcmp(seg->segname, "__PAGEZERO") != 0) {
-                        uintptr_t s = static_cast<uintptr_t>(slide) + seg->vmaddr;
-                        g_hiddenRanges[g_hiddenRangeCnt++] = { s, s + seg->vmsize };
-                    }
-                }
-                p += lc->cmdsize;
-            }
-        }
-    });
-}
-
-static bool IsInsideHiddenRange(uintptr_t addr) {
-    RefreshHiddenImageRanges();
-    for (size_t i = 0; i < g_hiddenRangeCnt; ++i) {
-        if (addr >= g_hiddenRanges[i].start && addr < g_hiddenRanges[i].end) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool OverlapsHiddenRange(uintptr_t addr, uintptr_t size, uintptr_t& outSkipTo) {
-    RefreshHiddenImageRanges();
-    uintptr_t end = (size > 0) ? (addr + size) : (addr + 1);
-    for (size_t i = 0; i < g_hiddenRangeCnt; ++i) {
-        if (addr < g_hiddenRanges[i].end && end > g_hiddenRanges[i].start) {
-            outSkipTo = g_hiddenRanges[i].end;
-            return true;
-        }
-    }
-    return false;
-}
-
-// Map filtered logical dyld index -> real dyld index (hides our dylib & any tweak dylibs completely)
-static uint32_t MapVisibleDyldIndex(uint32_t logicalIdx) {
-    uint32_t realCnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
-    uint32_t seen = 0;
-    for (uint32_t i = 0; i < realCnt; ++i) {
-        const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-        if (IsSuspiciousImage(nm)) continue;
-        if (seen == logicalIdx) return i;
-        ++seen;
-    }
-    return UINT32_MAX;
-}
-
-static uint32_t HookDyldImageCount(void) {
-    uint32_t realCnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
-    uint32_t visCnt = 0;
-    for (uint32_t i = 0; i < realCnt; ++i) {
-        const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-        if (!IsSuspiciousImage(nm)) ++visCnt;
-    }
-    return visCnt;
-}
-
-static const struct mach_header* HookDyldGetImageHeader(uint32_t idx) {
-    uint32_t realIdx = MapVisibleDyldIndex(idx);
-    if (realIdx == UINT32_MAX) return nullptr;
-    return g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(realIdx) : _dyld_get_image_header(realIdx);
-}
-
-static intptr_t HookDyldGetImageVmaddrSlide(uint32_t idx) {
-    uint32_t realIdx = MapVisibleDyldIndex(idx);
-    if (realIdx == UINT32_MAX) return 0;
-    return g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(realIdx) : _dyld_get_image_vmaddr_slide(realIdx);
-}
 
 static int CopySpoofString(void* oldp, size_t* oldlenp, const char* str) {
     size_t len = strlen(str) + 1;
@@ -221,13 +105,16 @@ static int HookUname(struct utsname* buf) {
     if (ret == 0 && buf) {
         const auto& os = GetSpoofedOSVersion();
         strncpy(buf->sysname, "Darwin", sizeof(buf->sysname) - 1);
+        buf->sysname[sizeof(buf->sysname) - 1] = '\0';
+        strncpy(buf->release, os.darwinRel, sizeof(buf->release) - 1);
+        buf->release[sizeof(buf->release) - 1] = '\0';
         strncpy(buf->version, os.darwinKernel, sizeof(buf->version) - 1);
         buf->version[sizeof(buf->version) - 1] = '\0';
     }
     return ret;
 }
 
-static bool IsHiddenTweakPath(const char* path) {
+static bool IsBlockedPath(const char* path) {
     if (!path) return false;
     return strstr(path, "mrpcs_abort.dat") ||
            strstr(path, "CoreAudioKitSupport") ||
@@ -243,250 +130,10 @@ static bool IsHiddenTweakPath(const char* path) {
            strstr(path, "jbroot") ||
            strstr(path, "/var/jb") ||
            strstr(path, "Sileo") ||
-           strstr(path, "Zebra");
-}
-
-static bool IsBlockedPath(const char* path) {
-    if (!path) return false;
-    if (IsHiddenTweakPath(path)) return true;
-    return strstr(path, "unzipmrpcs.data") || strstr(path, "iedsafe") ||
+           strstr(path, "Zebra") ||
+           strstr(path, "unzipmrpcs.data") ||
+           strstr(path, "iedsafe") ||
            strstr(path, "ios.crashsight");
-}
-
-static bool IsWriteOpenFlags(int oflag) {
-    int acc = oflag & O_ACCMODE;
-    return acc == O_WRONLY || acc == O_RDWR || (oflag & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
-}
-
-static bool IsWriteFopenMode(const char* mode) {
-    if (!mode) return false;
-    return strchr(mode, 'w') != nullptr || strchr(mode, 'a') != nullptr || strchr(mode, '+') != nullptr;
-}
-
-static int HookStat(const char* path, struct stat* buf) {
-    if (IsHiddenTweakPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return g_orig_stat ? g_orig_stat(path, buf) : stat(path, buf);
-}
-
-static int HookLstat(const char* path, struct stat* buf) {
-    if (IsHiddenTweakPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return g_orig_lstat ? g_orig_lstat(path, buf) : lstat(path, buf);
-}
-
-static int HookOpen(const char* path, int oflag, ...) {
-    mode_t mode = 0;
-    if (oflag & O_CREAT) {
-        va_list ap;
-        va_start(ap, oflag);
-        mode = static_cast<mode_t>(va_arg(ap, int));
-        va_end(ap);
-    }
-    if (IsHiddenTweakPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (IsBlockedPath(path) && !IsWriteOpenFlags(oflag)) {
-        errno = ENOENT;
-        return -1;
-    }
-    auto fn = g_orig_open ? g_orig_open : &open;
-    return (oflag & O_CREAT) ? fn(path, oflag, mode) : fn(path, oflag);
-}
-
-static FILE* HookFopen(const char* path, const char* mode) {
-    if (IsHiddenTweakPath(path)) {
-        errno = ENOENT;
-        return nullptr;
-    }
-    if (IsBlockedPath(path) && !IsWriteFopenMode(mode)) {
-        errno = ENOENT;
-        return nullptr;
-    }
-    return g_orig_fopen ? g_orig_fopen(path, mode) : fopen(path, mode);
-}
-
-static int HookOpenAt(int fd, const char* path, int oflag, ...) {
-    mode_t mode = 0;
-    if (oflag & O_CREAT) {
-        va_list ap;
-        va_start(ap, oflag);
-        mode = static_cast<mode_t>(va_arg(ap, int));
-        va_end(ap);
-    }
-    if (IsHiddenTweakPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (IsBlockedPath(path) && !IsWriteOpenFlags(oflag)) {
-        errno = ENOENT;
-        return -1;
-    }
-    auto fn = g_orig_openat ? g_orig_openat : &openat;
-    return (oflag & O_CREAT) ? fn(fd, path, oflag, mode) : fn(fd, path, oflag);
-}
-
-static int HookStatfs(const char* path, struct statfs* buf) {
-    if (IsHiddenTweakPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    return g_orig_statfs ? g_orig_statfs(path, buf) : statfs(path, buf);
-}
-
-static DIR* HookOpendir(const char* name) {
-    if (IsHiddenTweakPath(name)) {
-        errno = ENOENT;
-        return nullptr;
-    }
-    return g_orig_opendir ? g_orig_opendir(name) : opendir(name);
-}
-
-static struct dirent* HookReaddir(DIR* dirp) {
-    auto fn = g_orig_readdir ? g_orig_readdir : &readdir;
-    if (!dirp) return fn(dirp);
-    for (int guard = 0; guard < 128; ++guard) {
-        struct dirent* ent = fn(dirp);
-        if (!ent) return nullptr;
-        if (!IsSuspiciousImage(ent->d_name) && !IsBlockedPath(ent->d_name)) {
-            return ent;
-        }
-    }
-    return nullptr;
-}
-
-static int HookReaddirR(DIR* dirp, struct dirent* entry, struct dirent** result) {
-    auto fn = g_orig_readdir_r ? g_orig_readdir_r : &readdir_r;
-    if (!dirp || !entry || !result) return fn(dirp, entry, result);
-    for (int guard = 0; guard < 128; ++guard) {
-        int rc = fn(dirp, entry, result);
-        if (rc != 0 || !*result) return rc;
-        if (!IsSuspiciousImage((*result)->d_name) && !IsBlockedPath((*result)->d_name)) {
-            return 0;
-        }
-    }
-    *result = nullptr;
-    return 0;
-}
-
-static ssize_t HookReadlink(const char* path, char* buf, size_t bufsiz) {
-    if (IsBlockedPath(path)) {
-        errno = ENOENT;
-        return -1;
-    }
-    ssize_t n = g_orig_readlink ? g_orig_readlink(path, buf, bufsiz) : readlink(path, buf, bufsiz);
-    if (n > 0 && buf) {
-        char tmp[PATH_MAX + 1]{};
-        size_t copyLen = (static_cast<size_t>(n) < PATH_MAX) ? static_cast<size_t>(n) : PATH_MAX;
-        memcpy(tmp, buf, copyLen);
-        tmp[copyLen] = '\0';
-        if (IsBlockedPath(tmp) || IsSuspiciousImage(tmp)) {
-            errno = ENOENT;
-            return -1;
-        }
-    }
-    return n;
-}
-
-static void* HookDlopen(const char* path, int mode) {
-    if (path && (IsBlockedPath(path) || IsSuspiciousImage(path))) {
-        return nullptr;
-    }
-    return g_orig_dlopen ? g_orig_dlopen(path, mode) : dlopen(path, mode);
-}
-
-static int HookSyscall(int number, ...) {
-    va_list ap;
-    va_start(ap, number);
-    uintptr_t a0 = va_arg(ap, uintptr_t);
-    uintptr_t a1 = va_arg(ap, uintptr_t);
-    uintptr_t a2 = va_arg(ap, uintptr_t);
-    uintptr_t a3 = va_arg(ap, uintptr_t);
-    uintptr_t a4 = va_arg(ap, uintptr_t);
-    uintptr_t a5 = va_arg(ap, uintptr_t);
-    va_end(ap);
-
-    // Filter direct path-based syscalls (open/access/stat/lstat/statfs/readlink/openat/fstatat)
-    switch (number) {
-        case SYS_open: {
-            const char* p = reinterpret_cast<const char*>(a0);
-            int oflag = static_cast<int>(a1);
-            if (IsHiddenTweakPath(p) || (IsBlockedPath(p) && !IsWriteOpenFlags(oflag))) {
-                errno = ENOENT;
-                return -1;
-            }
-            break;
-        }
-        case SYS_access: {
-            const char* p = reinterpret_cast<const char*>(a0);
-            if (IsBlockedPath(p)) {
-                errno = ENOENT;
-                return -1;
-            }
-            break;
-        }
-        case SYS_stat:
-        case SYS_lstat:
-        case SYS_statfs:
-        case SYS_readlink:
-#ifdef SYS_stat64
-        case SYS_stat64:
-#endif
-#ifdef SYS_lstat64
-        case SYS_lstat64:
-#endif
-#ifdef SYS_statfs64
-        case SYS_statfs64:
-#endif
-        {
-            const char* p = reinterpret_cast<const char*>(a0);
-            if (IsHiddenTweakPath(p)) {
-                errno = ENOENT;
-                return -1;
-            }
-            break;
-        }
-        case SYS_openat: {
-            const char* p = reinterpret_cast<const char*>(a1);
-            int oflag = static_cast<int>(a2);
-            if (IsHiddenTweakPath(p) || (IsBlockedPath(p) && !IsWriteOpenFlags(oflag))) {
-                errno = ENOENT;
-                return -1;
-            }
-            break;
-        }
-#ifdef SYS_fstatat
-        case SYS_fstatat:
-#endif
-#ifdef SYS_fstatat64
-        case SYS_fstatat64:
-#endif
-        {
-            const char* p = reinterpret_cast<const char*>(a1);
-            if (IsHiddenTweakPath(p)) {
-                errno = ENOENT;
-                return -1;
-            }
-            break;
-        }
-        default:
-            break;
-    }
-
-    if (!g_orig_syscall) {
-        g_orig_syscall = reinterpret_cast<int(*)(int, ...)>(
-            (g_orig_dlsym ? g_orig_dlsym : &dlsym)(RTLD_DEFAULT, "syscall"));
-    }
-    if (!g_orig_syscall) {
-        errno = ENOSYS;
-        return -1;
-    }
-    return g_orig_syscall(number, a0, a1, a2, a3, a4, a5);
 }
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
@@ -543,164 +190,11 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
 }
 
 static const char* HookDyldGetImageName(uint32_t idx) {
-    uint32_t realIdx = MapVisibleDyldIndex(idx);
-    if (realIdx == UINT32_MAX) return nullptr;
-    const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(realIdx) : _dyld_get_image_name(realIdx);
+    const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
     if (IsSuspiciousImage(nm)) {
-        return "/usr/lib/libobjc.A.dylib";
+        return g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(0) : _dyld_get_image_name(0);
     }
     return nm;
-}
-
-static int HookDladdr(const void* addr, Dl_info* info) {
-    int ret = g_orig_dladdr ? g_orig_dladdr(addr, info) : dladdr(addr, info);
-    if (ret != 0 && info && IsSuspiciousImage(info->dli_fname)) {
-        info->dli_fname = "/usr/lib/libobjc.A.dylib";
-        uint32_t cnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
-        for (uint32_t i = 0; i < cnt; ++i) {
-            const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-            if (nm && strstr(nm, "libobjc.A.dylib")) {
-                info->dli_fbase = const_cast<void*>(reinterpret_cast<const void*>(
-                    g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i)));
-                break;
-            }
-        }
-        info->dli_sname = nullptr;
-        info->dli_saddr = nullptr;
-    }
-    return ret;
-}
-
-// Hide injected dylib segments from Mach VM region walkers (anogs+0x181658 / 0x207A28 / 0x159148)
-// while preserving containment invariants (*address <= queryAddr < *address + *size) on point-queries
-// such as anogs+0xE92C / 0x3B434 (which verify pointer permissions via vm_region_64).
-static kern_return_t HookVmRegion64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
-                                    vm_region_flavor_t flavor, vm_region_info_t info,
-                                    mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
-    auto fn = g_orig_vm_region_64 ? g_orig_vm_region_64 : &vm_region_64;
-    if (!address || !size || !infoCnt) return fn(target_task, address, size, flavor, info, infoCnt, object_name);
-    uintptr_t queryAddr = static_cast<uintptr_t>(*address);
-    if (IsInsideHiddenRange(queryAddr)) {
-        // Direct point-query onto one of our hook/stub functions: let kernel report authentic RX/RO segment info
-        // so *address <= queryAddr < *address + *size holds (dladdr/proc_regionfilename already spoof the path).
-        return fn(target_task, address, size, flavor, info, infoCnt, object_name);
-    }
-    mach_msg_type_number_t savedCnt = *infoCnt;
-    for (int guard = 0; guard < 8; ++guard) {
-        *infoCnt = savedCnt;
-        kern_return_t kr = fn(target_task, address, size, flavor, info, infoCnt, object_name);
-        if (kr != KERN_SUCCESS) return kr;
-        uintptr_t skipTo = 0;
-        if (!OverlapsHiddenRange(static_cast<uintptr_t>(*address), static_cast<uintptr_t>(*size), skipTo)) {
-            return KERN_SUCCESS;
-        }
-        *address = static_cast<vm_address_t>(skipTo);
-    }
-    return fn(target_task, address, size, flavor, info, infoCnt, object_name);
-}
-
-static kern_return_t HookVmRegionRecurse64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
-                                           natural_t* nesting_depth, vm_region_recurse_info_t info,
-                                           mach_msg_type_number_t* infoCnt) {
-    auto fn = g_orig_vm_region_recurse_64 ? g_orig_vm_region_recurse_64 : &vm_region_recurse_64;
-    if (!address || !size || !nesting_depth || !infoCnt) {
-        return fn(target_task, address, size, nesting_depth, info, infoCnt);
-    }
-    uintptr_t queryAddr = static_cast<uintptr_t>(*address);
-    if (IsInsideHiddenRange(queryAddr)) {
-        return fn(target_task, address, size, nesting_depth, info, infoCnt);
-    }
-    natural_t savedDepth = *nesting_depth;
-    mach_msg_type_number_t savedCnt = *infoCnt;
-    for (int guard = 0; guard < 8; ++guard) {
-        *nesting_depth = savedDepth;
-        *infoCnt = savedCnt;
-        kern_return_t kr = fn(target_task, address, size, nesting_depth, info, infoCnt);
-        if (kr != KERN_SUCCESS) return kr;
-        uintptr_t skipTo = 0;
-        if (!OverlapsHiddenRange(static_cast<uintptr_t>(*address), static_cast<uintptr_t>(*size), skipTo)) {
-            return KERN_SUCCESS;
-        }
-        *address = static_cast<vm_address_t>(skipTo);
-    }
-    return fn(target_task, address, size, nesting_depth, info, infoCnt);
-}
-
-static kern_return_t HookMachVmRegionRecurse(vm_map_t target_task, uint64_t* address, uint64_t* size,
-                                             natural_t* nesting_depth, vm_region_recurse_info_t info,
-                                             mach_msg_type_number_t* infoCnt) {
-    if (!g_orig_mach_vm_region_recurse) {
-        g_orig_mach_vm_region_recurse = reinterpret_cast<MachVmRegionRecurseFn>(
-            (g_orig_dlsym ? g_orig_dlsym : &dlsym)(RTLD_DEFAULT, "mach_vm_region_recurse"));
-    }
-    if (!g_orig_mach_vm_region_recurse) return KERN_FAILURE;
-    if (!address || !size || !nesting_depth || !infoCnt) {
-        return g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
-    }
-    uintptr_t queryAddr = static_cast<uintptr_t>(*address);
-    if (IsInsideHiddenRange(queryAddr)) {
-        return g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
-    }
-    natural_t savedDepth = *nesting_depth;
-    mach_msg_type_number_t savedCnt = *infoCnt;
-    for (int guard = 0; guard < 8; ++guard) {
-        *nesting_depth = savedDepth;
-        *infoCnt = savedCnt;
-        kern_return_t kr = g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
-        if (kr != KERN_SUCCESS) return kr;
-        uintptr_t skipTo = 0;
-        if (!OverlapsHiddenRange(static_cast<uintptr_t>(*address), static_cast<uintptr_t>(*size), skipTo)) {
-            return KERN_SUCCESS;
-        }
-        *address = static_cast<uint64_t>(skipTo);
-    }
-    return g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
-}
-
-// Zero external modification counters (TASK_EXTMOD_INFO = 19 @ anogs+0x945C)
-// and provide thread-safe filtered dyld_all_image_infos copy if TASK_DYLD_INFO (17) is queried
-static std::mutex g_taskDyldMtx;
-static dyld_all_image_infos g_spoofedAllInfos{};
-static dyld_image_info g_spoofedImgArr[2048] = {};
-
-static kern_return_t HookTaskInfo(task_name_t target_task, task_flavor_t flavor,
-                                  task_info_t task_info_out, mach_msg_type_number_t* task_info_outCnt) {
-    auto fn = g_orig_task_info ? g_orig_task_info : &task_info;
-    kern_return_t kr = fn(target_task, flavor, task_info_out, task_info_outCnt);
-    if (kr != KERN_SUCCESS || !task_info_out || !task_info_outCnt) return kr;
-
-    if (flavor == TASK_EXTMOD_INFO && *task_info_outCnt >= TASK_EXTMOD_INFO_COUNT) {
-        auto* ext = reinterpret_cast<task_extmod_info_data_t*>(task_info_out);
-        memset(&ext->extmod_statistics, 0, sizeof(ext->extmod_statistics));
-    } else if (flavor == TASK_DYLD_INFO && *task_info_outCnt >= TASK_DYLD_INFO_COUNT) {
-        auto* di = reinterpret_cast<task_dyld_info_data_t*>(task_info_out);
-        if (di->all_image_info_addr != 0) {
-            std::lock_guard<std::mutex> lk(g_taskDyldMtx);
-            const auto* realInfos = reinterpret_cast<const dyld_all_image_infos*>(
-                static_cast<uintptr_t>(di->all_image_info_addr));
-            if (realInfos && realInfos->infoArray && realInfos->infoArrayCount > 0 &&
-                realInfos->infoArrayCount < 2048) {
-                uint32_t outCnt = 0;
-                for (uint32_t i = 0; i < realInfos->infoArrayCount && outCnt < 2048; ++i) {
-                    const auto& ent = realInfos->infoArray[i];
-                    if (!IsSuspiciousImage(ent.imageFilePath)) {
-                        g_spoofedImgArr[outCnt++] = ent;
-                    }
-                }
-                g_spoofedAllInfos = *realInfos;
-                g_spoofedAllInfos.infoArray = g_spoofedImgArr;
-                g_spoofedAllInfos.infoArrayCount = outCnt;
-                di->all_image_info_addr = reinterpret_cast<mach_vm_address_t>(&g_spoofedAllInfos);
-            }
-        }
-    }
-    return kr;
-}
-
-// Mask VPN / HTTP proxy telemetry check in anogs+0x39B6C
-static CFDictionaryRef HookCFNetworkCopySystemProxySettings(void) {
-    return CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0,
-                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 }
 
 static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result) {
@@ -723,28 +217,19 @@ static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
-        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
-        if (strcmp(symbol, "_dyld_get_image_header") == 0) return reinterpret_cast<void*>(&HookDyldGetImageHeader);
-        if (strcmp(symbol, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
-        if (strcmp(symbol, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
+        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) {
+            return reinterpret_cast<void*>(g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide : &_dyld_get_image_vmaddr_slide);
+        }
+        if (strcmp(symbol, "_dyld_get_image_header") == 0) {
+            return reinterpret_cast<void*>(g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header : &_dyld_get_image_header);
+        }
+        if (strcmp(symbol, "dladdr") == 0) {
+            return reinterpret_cast<void*>(g_orig_dladdr ? g_orig_dladdr : &dladdr);
+        }
+        if (strcmp(symbol, "_dyld_image_count") == 0) {
+            return reinterpret_cast<void*>(g_orig_dyld_image_count ? g_orig_dyld_image_count : &_dyld_image_count);
+        }
         if (strcmp(symbol, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
-        if (strcmp(symbol, "vm_region_64") == 0) return reinterpret_cast<void*>(&HookVmRegion64);
-        if (strcmp(symbol, "vm_region_recurse_64") == 0) return reinterpret_cast<void*>(&HookVmRegionRecurse64);
-        if (strcmp(symbol, "mach_vm_region_recurse") == 0) return reinterpret_cast<void*>(&HookMachVmRegionRecurse);
-        if (strcmp(symbol, "task_info") == 0) return reinterpret_cast<void*>(&HookTaskInfo);
-        if (strcmp(symbol, "proc_regionfilename") == 0) return reinterpret_cast<void*>(&HookProcRegionFilename);
-        if (strcmp(symbol, "stat") == 0) return reinterpret_cast<void*>(&HookStat);
-        if (strcmp(symbol, "lstat") == 0) return reinterpret_cast<void*>(&HookLstat);
-        if (strcmp(symbol, "open") == 0) return reinterpret_cast<void*>(&HookOpen);
-        if (strcmp(symbol, "openat") == 0) return reinterpret_cast<void*>(&HookOpenAt);
-        if (strcmp(symbol, "fopen") == 0) return reinterpret_cast<void*>(&HookFopen);
-        if (strcmp(symbol, "statfs") == 0) return reinterpret_cast<void*>(&HookStatfs);
-        if (strcmp(symbol, "opendir") == 0) return reinterpret_cast<void*>(&HookOpendir);
-        if (strcmp(symbol, "readdir") == 0) return reinterpret_cast<void*>(&HookReaddir);
-        if (strcmp(symbol, "readdir_r") == 0) return reinterpret_cast<void*>(&HookReaddirR);
-        if (strcmp(symbol, "readlink") == 0) return reinterpret_cast<void*>(&HookReadlink);
-        if (strcmp(symbol, "dlopen") == 0) return reinterpret_cast<void*>(&HookDlopen);
-        if (strcmp(symbol, "syscall") == 0) return reinterpret_cast<void*>(&HookSyscall);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -767,7 +252,15 @@ static void ScrubAnoBuffer(char* buf, size_t len) {
         size_t nlen = strlen(s);
         if (nlen == 0 || nlen > len) continue;
         for (size_t i = 0; i <= len - nlen; ++i) {
-            if (memcmp(buf + i, s, nlen) == 0) {
+            bool match = true;
+            for (size_t j = 0; j < nlen; ++j) {
+                if (std::tolower(static_cast<unsigned char>(buf[i + j])) !=
+                    std::tolower(static_cast<unsigned char>(s[j]))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
                 memset(buf + i, ' ', nlen);
             }
         }
@@ -779,12 +272,18 @@ static uint64_t HookShadowAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, s
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
     uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, a1, outBuf, outLen, a4);
     if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001000000ULL;
+        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
         if ((kZeroMask >> cmd) & 1ULL) {
             ret = 0;
         }
     }
-    ScrubAnoBuffer(outBuf, outLen);
+    if (cmd == 0x12) {
+        uint64_t ret2 = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, a1, outBuf, outLen, a4);
+        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen > 0) {
+            ScrubAnoBuffer(outBuf, outLen);
+            ret = ret2;
+        }
+    }
     return ret;
 }
 
@@ -793,12 +292,18 @@ static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
     uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
     if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001000000ULL;
+        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
         if ((kZeroMask >> cmd) & 1ULL) {
             ret = 0;
         }
     }
-    ScrubAnoBuffer(outBuf, outLen);
+    if (cmd == 0x12) {
+        uint64_t ret2 = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
+        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen > 0) {
+            ScrubAnoBuffer(outBuf, outLen);
+            ret = ret2;
+        }
+    }
     return ret;
 }
 
@@ -876,33 +381,12 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "uname",                         reinterpret_cast<void*>(&HookUname),                    reinterpret_cast<void**>(&g_orig_uname) },
         { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),      reinterpret_cast<void**>(&g_orig_sec_item_copy_matching) },
         { "access",                        reinterpret_cast<void*>(&HookAccess),                   reinterpret_cast<void**>(&g_orig_access) },
-        { "stat",                          reinterpret_cast<void*>(&HookStat),                     reinterpret_cast<void**>(&g_orig_stat) },
-        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                    reinterpret_cast<void**>(&g_orig_lstat) },
-        { "open",                          reinterpret_cast<void*>(&HookOpen),                     reinterpret_cast<void**>(&g_orig_open) },
-        { "openat",                        reinterpret_cast<void*>(&HookOpenAt),                   reinterpret_cast<void**>(&g_orig_openat) },
-        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
-        { "statfs",                        reinterpret_cast<void*>(&HookStatfs),                   reinterpret_cast<void**>(&g_orig_statfs) },
-        { "opendir",                       reinterpret_cast<void*>(&HookOpendir),                  reinterpret_cast<void**>(&g_orig_opendir) },
-        { "readdir",                       reinterpret_cast<void*>(&HookReaddir),                  reinterpret_cast<void**>(&g_orig_readdir) },
-        { "readdir_r",                     reinterpret_cast<void*>(&HookReaddirR),                 reinterpret_cast<void**>(&g_orig_readdir_r) },
-        { "readlink",                      reinterpret_cast<void*>(&HookReadlink),                 reinterpret_cast<void**>(&g_orig_readlink) },
-        { "dlopen",                        reinterpret_cast<void*>(&HookDlopen),                   reinterpret_cast<void**>(&g_orig_dlopen) },
-        { "syscall",                       reinterpret_cast<void*>(&HookSyscall),                  reinterpret_cast<void**>(&g_orig_syscall) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
         { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),       reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
-        { "_dyld_image_count",             reinterpret_cast<void*>(&HookDyldImageCount),           reinterpret_cast<void**>(&g_orig_dyld_image_count) },
-        { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),       reinterpret_cast<void**>(&g_orig_dyld_get_image_header) },
-        { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),  reinterpret_cast<void**>(&g_orig_dyld_get_image_vmaddr_slide) },
         { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
-        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   reinterpret_cast<void**>(&g_orig_dladdr) },
         { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
-        { "vm_region_64",                  reinterpret_cast<void*>(&HookVmRegion64),               reinterpret_cast<void**>(&g_orig_vm_region_64) },
-        { "vm_region_recurse_64",          reinterpret_cast<void*>(&HookVmRegionRecurse64),        reinterpret_cast<void**>(&g_orig_vm_region_recurse_64) },
-        { "mach_vm_region_recurse",        reinterpret_cast<void*>(&HookMachVmRegionRecurse),      reinterpret_cast<void**>(&g_orig_mach_vm_region_recurse) },
-        { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                 reinterpret_cast<void**>(&g_orig_task_info) },
-        { "CFNetworkCopySystemProxySettings", reinterpret_cast<void*>(&HookCFNetworkCopySystemProxySettings), reinterpret_cast<void**>(&g_orig_cfnet_proxy) },
         { "AnoSDKIoctl",                   reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
         { "AnoSDKIoctlOld",                reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },
         { "AnoSDKGetReportData",           reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData),  reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report) },
@@ -955,13 +439,9 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
 
 static bool IsTargetAppImage(const char* name) {
     if (!name || IsSuspiciousImage(name)) return false;
-    // Scope full C/dyld/sysctl GOT rebinding to anogs.framework only so ShadowTrackerExtra's own GOT stays pristine.
-    return strstr(name, "anogs") != nullptr;
-}
-
-static bool IsMainGameImage(const char* name) {
-    if (!name || IsSuspiciousImage(name)) return false;
-    return strstr(name, "ShadowTrackerExtra") != nullptr && strstr(name, ".dylib") == nullptr;
+    return strstr(name, "anogs") != nullptr ||
+           strstr(name, ".app/") != nullptr ||
+           strstr(name, "ShadowTrackerExtra") != nullptr;
 }
 
 void RebindShadowAnoSdkInImage(const struct mach_header* mh, intptr_t slide) {

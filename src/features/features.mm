@@ -55,6 +55,10 @@ static inline void WriteIfChanged(uintptr_t addr, const T& val) {
 
 void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localPawn) {
     if (!Mem::IsValidPtr(localPawn)) return;
+    if ((Mem::Read<uint8_t>(localPawn + Offsets::Char_bDead) & 1u) != 0 ||
+        Mem::Read<float>(localPawn + Offsets::Char_Health) <= 0.0f) {
+        return;
+    }
     const auto& mem = Config::Get().mem;
 
     if (mem.ipadView) {
@@ -85,6 +89,8 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
     uintptr_t currWpn = Mem::Read<uintptr_t>(wpnMgr + Offsets::WeaponMgr_CurrWeapon);
     if (!Mem::IsValidPtr(currWpn)) return;
     if (!UE4Names::IsActorA(currWpn, "STExtraShootWeapon")) return;
+    int32_t wpnId = Mem::Read<int32_t>(currWpn + Offsets::Weapon_ItemID);
+    if (wpnId >= 108000 && wpnId <= 108007) return;
 
     uintptr_t shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
     uintptr_t attr = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_AttrComp);
@@ -315,6 +321,9 @@ void ResetGuestAccount() {
                         if (attrs[(__bridge id)kSecAttrAccessGroup]) delQ[(__bridge id)kSecAttrAccessGroup] = attrs[(__bridge id)kSecAttrAccessGroup];
                         if (attrs[(__bridge id)kSecAttrServer]) delQ[(__bridge id)kSecAttrServer] = attrs[(__bridge id)kSecAttrServer];
                         if (attrs[(__bridge id)kSecAttrGeneric]) delQ[(__bridge id)kSecAttrGeneric] = attrs[(__bridge id)kSecAttrGeneric];
+                        if (attrs[(__bridge id)kSecAttrLabel]) delQ[(__bridge id)kSecAttrLabel] = attrs[(__bridge id)kSecAttrLabel];
+                        if (attrs[(__bridge id)kSecAttrApplicationTag]) delQ[(__bridge id)kSecAttrApplicationTag] = attrs[(__bridge id)kSecAttrApplicationTag];
+                        if (attrs[(__bridge id)kSecAttrSynchronizable]) delQ[(__bridge id)kSecAttrSynchronizable] = attrs[(__bridge id)kSecAttrSynchronizable];
                         SecItemDelete((__bridge CFDictionaryRef)delQ);
                     }
                 }
@@ -345,6 +354,7 @@ void ResetGuestAccount() {
 
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *home = NSHomeDirectory();
+    [fm removeItemAtPath:[home stringByAppendingPathComponent:@"Library/Preferences/.z_idfv"] error:nil];
     NSArray<NSString *> *wipeDirs = @[
         @"Library/Preferences",
         @"Library/Caches",

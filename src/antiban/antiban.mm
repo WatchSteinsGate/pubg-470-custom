@@ -18,9 +18,11 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <cstring>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <atomic>
 #include <unordered_map>
 #include <string>
 
@@ -67,7 +69,15 @@ static void ScrubStr(char* buf, size_t len, const char* needle) {
     size_t nlen = strlen(needle);
     if (nlen == 0 || nlen > len) return;
     for (size_t i = 0; i <= len - nlen; ++i) {
-        if (memcmp(buf + i, needle, nlen) == 0) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (std::tolower(static_cast<unsigned char>(buf[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
             memset(buf + i, ' ', nlen);
         }
     }
@@ -76,24 +86,31 @@ static void ScrubStr(char* buf, size_t len, const char* needle) {
 static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
     if (!g_orig_ioctl) return 0;
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
-    uint64_t ret = reinterpret_cast<Fn>(g_orig_ioctl)(cmd, a1, outBuf, outLen, a4);
+    auto orig = reinterpret_cast<Fn>(g_orig_ioctl);
+    uint64_t ret = orig(cmd, a1, outBuf, outLen, a4);
 
     if (cmd <= 0x3A) {
-        constexpr uint64_t kZeroMask = 0x0400000001000000ULL;
+        constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
         if ((kZeroMask >> cmd) & 1ULL) {
             ret = 0;
         }
     }
-    if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen >= 4 && outLen <= 0x10000) {
-        static const char* kScrub[] = {
-            "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
-            "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
-            "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
-            "Support7ha", "Utility8z53", "Utilityyrq",
-            "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
-        };
-        for (const char* s : kScrub) {
-            ScrubStr(outBuf, outLen, s);
+    if (cmd == 0x12) {
+        uint64_t ret2 = orig(cmd, a1, outBuf, outLen, a4);
+        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen > 0) {
+            if (outLen >= 4 && outLen <= 0x10000) {
+                static const char* kScrub[] = {
+                    "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
+                    "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
+                    "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
+                    "Support7ha", "Utility8z53", "Utilityyrq",
+                    "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
+                };
+                for (const char* s : kScrub) {
+                    ScrubStr(outBuf, outLen, s);
+                }
+            }
+            ret = ret2;
         }
     }
     return ret;
@@ -174,11 +191,15 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     return true;
 }
 
-static void SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
-    if (!cls || !sel || !newImp) return;
+static IMP SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
+    if (!cls || !sel || !newImp) return nullptr;
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    method_setImplementation(m, newImp);
+    if (!m) return nullptr;
+    IMP orig = method_setImplementation(m, newImp);
+    if (orig && orig != newImp) {
+        RegisterSwizzledMethod(m, cls, sel, orig);
+    }
+    return orig;
 }
 
 // Preserve AnoSDK writable data tables (0x2AF1E8 enable_ios_aac) and ScreenShot IMPs intact.
@@ -198,7 +219,22 @@ bool ApplySafeAnogsPatches() {
 // ObjC Spoofers (UIDevice / ASIdentifierManager / NSProcessInfo) & Cleaner
 // ============================================================================
 static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
-    return nil;
+    static NSUUID *cached = nil;
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lk(mtx);
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/.z_idfv"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (!cached || ![fm fileExistsAtPath:path]) {
+        NSString *saved = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        NSUUID *parsed = saved.length >= 32
+            ? [[NSUUID alloc] initWithUUIDString:[saved stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]]
+            : nil;
+        cached = parsed ?: [NSUUID UUID];
+        [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        [cached.UUIDString writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    return cached;
 }
 
 static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {
@@ -220,15 +256,168 @@ static NSOperatingSystemVersion HookOSVersion(id /*self*/, SEL /*_cmd*/) {
     return NSOperatingSystemVersion{ os.major, os.minor, os.patch };
 }
 
+static IMP g_orig_view_subviews = nullptr;
+static IMP g_orig_window_subviews = nullptr;
+static IMP g_orig_view_gestures = nullptr;
+static IMP g_orig_window_gestures = nullptr;
+
+static bool IsCallerAnogs(const void* retAddr) {
+    if (!retAddr) return false;
+    static std::atomic<uintptr_t> s_anogsStart{0};
+    static std::atomic<uintptr_t> s_anogsEnd{0};
+    static std::atomic<uintptr_t> s_mainStart{0};
+    static std::atomic<uintptr_t> s_mainEnd{0};
+    static std::mutex s_rangeMtx;
+
+    uintptr_t anogsStart = s_anogsStart.load(std::memory_order_acquire);
+    uintptr_t anogsEnd = s_anogsEnd.load(std::memory_order_acquire);
+    uintptr_t mainStart = s_mainStart.load(std::memory_order_acquire);
+    uintptr_t mainEnd = s_mainEnd.load(std::memory_order_acquire);
+
+    if (!anogsStart || !mainStart) {
+        std::lock_guard<std::mutex> lk(s_rangeMtx);
+        auto cacheImg = [](const struct mach_header* mh, uintptr_t& outStart, uintptr_t& outEnd) {
+            if (!mh || mh->magic != MH_MAGIC_64) return;
+            const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+            intptr_t slide = 0;
+            uintptr_t minAddr = UINTPTR_MAX;
+            uintptr_t maxAddr = 0;
+            for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+                const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+                    if (strcmp(seg->segname, "__TEXT") == 0) {
+                        slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(seg->vmaddr);
+                    }
+                    if (strcmp(seg->segname, "__PAGEZERO") != 0 && seg->vmsize > 0) {
+                        if (seg->vmaddr < minAddr) minAddr = seg->vmaddr;
+                        if (seg->vmaddr + seg->vmsize > maxAddr) maxAddr = seg->vmaddr + seg->vmsize;
+                    }
+                }
+                ptr += lc->cmdsize;
+            }
+            if (minAddr < maxAddr) {
+                outStart = static_cast<uintptr_t>(static_cast<intptr_t>(minAddr) + slide);
+                outEnd   = static_cast<uintptr_t>(static_cast<intptr_t>(maxAddr) + slide);
+            }
+        };
+        uint32_t cnt = Mem::RawDyldImageCount();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const char* nm = Mem::RawDyldGetImageName(i);
+            if (!nm) continue;
+            if (!anogsStart && strstr(nm, "anogs") != nullptr) {
+                cacheImg(Mem::RawDyldGetImageHeader(i), anogsStart, anogsEnd);
+                s_anogsEnd.store(anogsEnd, std::memory_order_release);
+                s_anogsStart.store(anogsStart, std::memory_order_release);
+            } else if (!mainStart && strstr(nm, "ShadowTrackerExtra") != nullptr && !strstr(nm, ".dylib")) {
+                cacheImg(Mem::RawDyldGetImageHeader(i), mainStart, mainEnd);
+                s_mainEnd.store(mainEnd, std::memory_order_release);
+                s_mainStart.store(mainStart, std::memory_order_release);
+            }
+        }
+    }
+
+    uintptr_t pc = reinterpret_cast<uintptr_t>(retAddr);
+    if (anogsStart && pc >= anogsStart && pc < anogsEnd) return true;
+    if (mainStart && pc >= mainStart && pc < mainEnd) return true;
+    return false;
+}
+
+static bool IsOurOverlayClassName(const char* name) {
+    if (!name) return false;
+    return strstr(name, "UISceneOverlayHostView") != nullptr ||
+           strstr(name, "CADisplayTouchObserver") != nullptr ||
+           strstr(name, "SecureOverlayField") != nullptr ||
+           strstr(name, "FloatingMenu") != nullptr;
+}
+
+static NSArray* FilterOverlayItems(NSArray* orig) {
+    if (!orig || orig.count == 0) return orig;
+    bool hasOurs = false;
+    for (id obj in orig) {
+        if (IsOurOverlayClassName(object_getClassName(obj))) {
+            hasOurs = true;
+            break;
+        }
+    }
+    if (!hasOurs) return orig;
+    NSMutableArray* filtered = [NSMutableArray arrayWithCapacity:orig.count];
+    for (id obj in orig) {
+        if (!IsOurOverlayClassName(object_getClassName(obj))) {
+            [filtered addObject:obj];
+        }
+    }
+    return filtered;
+}
+
+static NSArray* HookViewSubviews(id self, SEL _cmd) {
+    using Fn = NSArray*(*)(id, SEL);
+    NSArray* orig = g_orig_view_subviews ? reinterpret_cast<Fn>(g_orig_view_subviews)(self, _cmd) : nil;
+    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
+    return FilterOverlayItems(orig);
+}
+
+static NSArray* HookWindowSubviews(id self, SEL _cmd) {
+    using Fn = NSArray*(*)(id, SEL);
+    NSArray* orig = g_orig_window_subviews ? reinterpret_cast<Fn>(g_orig_window_subviews)(self, _cmd) : nil;
+    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
+    return FilterOverlayItems(orig);
+}
+
+static NSArray* HookViewGestureRecognizers(id self, SEL _cmd) {
+    using Fn = NSArray*(*)(id, SEL);
+    NSArray* orig = g_orig_view_gestures ? reinterpret_cast<Fn>(g_orig_view_gestures)(self, _cmd) : nil;
+    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
+    return FilterOverlayItems(orig);
+}
+
+static NSArray* HookWindowGestureRecognizers(id self, SEL _cmd) {
+    using Fn = NSArray*(*)(id, SEL);
+    NSArray* orig = g_orig_window_gestures ? reinterpret_cast<Fn>(g_orig_window_gestures)(self, _cmd) : nil;
+    if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
+    return FilterOverlayItems(orig);
+}
+
 static void InstallObjCSpoofers() {
     if (Class devCls = objc_getClass("UIDevice")) {
         SafeSwizzleMethod(devCls, sel_registerName("identifierForVendor"), reinterpret_cast<IMP>(&HookIdentifierForVendor));
         SafeSwizzleMethod(devCls, sel_registerName("advertisingIdentifier"), reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
         SafeSwizzleMethod(devCls, sel_registerName("systemVersion"), reinterpret_cast<IMP>(&HookSystemVersion));
     }
+    if (Class idMgr = objc_getClass("ASIdentifierManager")) {
+        SafeSwizzleMethod(idMgr, sel_registerName("advertisingIdentifier"), reinterpret_cast<IMP>(&HookAdvertisingIdentifier));
+    }
     if (Class procCls = objc_getClass("NSProcessInfo")) {
         SafeSwizzleMethod(procCls, sel_registerName("operatingSystemVersionString"), reinterpret_cast<IMP>(&HookOSVersionString));
         SafeSwizzleMethod(procCls, sel_registerName("operatingSystemVersion"), reinterpret_cast<IMP>(&HookOSVersion));
+    }
+    Class viewCls = objc_getClass("UIView");
+    Class winCls = objc_getClass("UIWindow");
+    SEL svSel = sel_registerName("subviews");
+    SEL grSel = sel_registerName("gestureRecognizers");
+    Method viewSvM = viewCls ? class_getInstanceMethod(viewCls, svSel) : nullptr;
+    Method viewGrM = viewCls ? class_getInstanceMethod(viewCls, grSel) : nullptr;
+
+    if (viewSvM) {
+        IMP orig = SafeSwizzleMethod(viewCls, svSel, reinterpret_cast<IMP>(&HookViewSubviews));
+        if (orig && orig != reinterpret_cast<IMP>(&HookViewSubviews)) g_orig_view_subviews = orig;
+    }
+    if (viewGrM) {
+        IMP orig = SafeSwizzleMethod(viewCls, grSel, reinterpret_cast<IMP>(&HookViewGestureRecognizers));
+        if (orig && orig != reinterpret_cast<IMP>(&HookViewGestureRecognizers)) g_orig_view_gestures = orig;
+    }
+    if (winCls) {
+        Method winSvM = class_getInstanceMethod(winCls, svSel);
+        if (winSvM && winSvM != viewSvM) {
+            IMP orig = SafeSwizzleMethod(winCls, svSel, reinterpret_cast<IMP>(&HookWindowSubviews));
+            if (orig && orig != reinterpret_cast<IMP>(&HookWindowSubviews)) g_orig_window_subviews = orig;
+        }
+        Method winGrM = class_getInstanceMethod(winCls, grSel);
+        if (winGrM && winGrM != viewGrM) {
+            IMP orig = SafeSwizzleMethod(winCls, grSel, reinterpret_cast<IMP>(&HookWindowGestureRecognizers));
+            if (orig && orig != reinterpret_cast<IMP>(&HookWindowGestureRecognizers)) g_orig_window_gestures = orig;
+        }
     }
 }
 
@@ -245,8 +434,10 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
             ActivateZoloHookData(base);
             PatchAnogsWritableDataTables(base);
             InstallZoloCHooks(base);
-            RebindHooksInImage(mh, slide);
-        } else if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
+        }
+        RebindHooksInImage(mh, slide);
+        if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
+            RebindShadowAnoSdkInImage(mh, slide);
             if (Blink::IsActive()) {
                 Blink::RebindInImage(mh, slide);
             }
@@ -303,6 +494,10 @@ static void CleanShootWeaponAntiCheat(uintptr_t wpn) {
 
 void ZeroUE4AntiCheat(uintptr_t localPawn) {
     if (!Mem::IsValidPtr(localPawn)) return;
+    if ((Mem::Read<uint8_t>(localPawn + Offsets::Char_bDead) & 1u) != 0 ||
+        Mem::Read<float>(localPawn + Offsets::Char_Health) <= 0.0f) {
+        return;
+    }
 
     // 1. MoveAntiCheatComponent (+0x1870): clear violation flag bit 0
     uintptr_t moveAc = Mem::Read<uintptr_t>(localPawn + 0x1870);
