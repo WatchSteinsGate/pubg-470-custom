@@ -786,13 +786,6 @@ static void* HookShadowAnoSDKGetReportData() {
 }
 
 static void* HookShadowAnoSDKGetReportData2(void* a0, void* a1, void* a2) {
-    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    uintptr_t mainBase = Mem::GetImageBase("ShadowTrackerExtra", true);
-    if (mainBase &&
-        ((lr >= mainBase + 0x33A0F70 && lr < mainBase + 0x33A1040) ||
-         (lr >= mainBase + 0x459B400 && lr < mainBase + 0x459B5A0))) {
-        return nullptr;
-    }
     if (!g_orig_shadow_anosdk_get_report2) return nullptr;
     using Fn = void*(*)(void*, void*, void*);
     void* res = reinterpret_cast<Fn>(g_orig_shadow_anosdk_get_report2)(a0, a1, a2);
@@ -936,10 +929,8 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
 
 static bool IsTargetAppImage(const char* name) {
     if (!name || IsSuspiciousImage(name)) return false;
-    // Only rebind inside the app bundle images (ShadowTrackerExtra, anogs.framework, and app Frameworks),
-    // leaving all 400+ Apple dyld_shared_cache system frameworks untouched and in pristine clean state.
-    return strstr(name, ".app/") != nullptr || strstr(name, "ShadowTrackerExtra") != nullptr ||
-           strstr(name, "anogs") != nullptr;
+    // Scope GOT rebinding to anogs.framework only so ShadowTrackerExtra's own GOT stays pristine.
+    return strstr(name, "anogs") != nullptr;
 }
 
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {

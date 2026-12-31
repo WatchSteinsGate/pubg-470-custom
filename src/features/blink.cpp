@@ -206,11 +206,13 @@ static void StartStrictFifoFlush(bool pacedStutter) {
 
     float pps = Config::Get().blink.drainRatePps;
     if (pps < 60.0f) pps = 60.0f;
-    if (pps > 180.0f) pps = 180.0f;
-    // Pace delay per 2-packet micro-burst in Stutter mode; cap Pulse/Classic burst at ~80 pps
-    // so queued ServerMove packets stay within normal tick jitter and avoid ServerCheckClientError.
-    double effectivePps = pacedStutter ? static_cast<double>(pps) : 80.0;
-    uint64_t burstDelayNs = static_cast<uint64_t>((2.0 / effectivePps) * 1e9);
+    if (pps > 240.0f) pps = 240.0f;
+    // Stutter mode paces at configured pps; Pulse/Classic burst-flush immediately with a 500us
+    // yield every 16 packets so g_draining clears in <10ms and live server sync resumes cleanly.
+    const size_t burstChunk = pacedStutter ? 2 : 16;
+    const uint64_t burstDelayNs = pacedStutter
+        ? static_cast<uint64_t>((2.0 / static_cast<double>(pps)) * 1e9)
+        : 500000ULL;
 
     {
         std::lock_guard<std::mutex> lk(g_queueMtx);
@@ -250,7 +252,7 @@ static void StartStrictFifoFlush(bool pacedStutter) {
 
             TransmitPacket(pkt);
 
-            if (burstDelayNs > 0 && ++sentInBurst >= 2) {
+            if (burstDelayNs > 0 && ++sentInBurst >= burstChunk) {
                 sentInBurst = 0;
                 struct timespec ts;
                 ts.tv_sec = static_cast<time_t>(burstDelayNs / 1000000000ULL);
@@ -516,13 +518,13 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     // then starts a fresh micro-blink from our new synced position — zero rubberbanding!
     if (cfg.mode == 0) {
         float pulseSec = cfg.pulseIntervalMs * 0.001f;
-        if (pulseSec < 0.20f) pulseSec = 0.20f;
-        if (pulseSec > 0.95f) pulseSec = 0.95f;
+        if (pulseSec < 0.15f) pulseSec = 0.15f;
+        if (pulseSec > 0.50f) pulseSec = 0.50f;
         bool hitDistCap = (cfg.maxDistanceM > 2.0f && movedM >= cfg.maxDistanceM);
         if (elapsed >= pulseSec || hitDistCap) {
             int gapMs = static_cast<int>(cfg.pulseGapMs);
-            if (gapMs < 80)  gapMs = 80;
-            if (gapMs > 500) gapMs = 500;
+            if (gapMs < 180) gapMs = 180;
+            if (gapMs > 600) gapMs = 600;
             {
                 std::lock_guard<std::mutex> lk(g_stateMtx);
                 g_pulseGapEnd = now + std::chrono::milliseconds(gapMs);
