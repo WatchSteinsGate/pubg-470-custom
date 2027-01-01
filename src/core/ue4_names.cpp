@@ -220,6 +220,50 @@ static const char* const kBlockedRiskySubstrings[] = {
     "VerifyServerSkillData",
 };
 
+static constexpr size_t kBlockedSafeCount =
+    sizeof(kBlockedSafeSubstrings) / sizeof(kBlockedSafeSubstrings[0]);
+static constexpr size_t kBlockedFlowRecordCount =
+    sizeof(kBlockedFlowRecordSubstrings) / sizeof(kBlockedFlowRecordSubstrings[0]);
+static constexpr size_t kBlockedRiskyCount =
+    sizeof(kBlockedRiskySubstrings) / sizeof(kBlockedRiskySubstrings[0]);
+static constexpr size_t kBlockedReportSubstrCount =
+    kBlockedSafeCount + kBlockedFlowRecordCount + kBlockedRiskyCount;
+
+// Runtime telemetry: how many report/evidence ProcessEvent calls the blocklist dropped,
+// per matched substring plus a running total, so on-device builds can prove the guard fires.
+static std::atomic<uint64_t> g_reportBlockTotal{0};
+static std::atomic<uint32_t> g_reportBlockByName[kBlockedReportSubstrCount] = {};
+
+static const char* BlockedReportSubstrName(size_t slot) {
+    if (slot < kBlockedSafeCount) return kBlockedSafeSubstrings[slot];
+    slot -= kBlockedSafeCount;
+    if (slot < kBlockedFlowRecordCount) return kBlockedFlowRecordSubstrings[slot];
+    slot -= kBlockedFlowRecordCount;
+    if (slot < kBlockedRiskyCount) return kBlockedRiskySubstrings[slot];
+    return "";
+}
+
+static void RecordReportBlock(size_t slot) {
+    g_reportBlockTotal.fetch_add(1, std::memory_order_relaxed);
+    if (slot < kBlockedReportSubstrCount) {
+        g_reportBlockByName[slot].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+ReportBlockStats GetReportBlockStats() {
+    ReportBlockStats st{};
+    st.total = g_reportBlockTotal.load(std::memory_order_relaxed);
+    st.topName = "";
+    for (size_t i = 0; i < kBlockedReportSubstrCount; ++i) {
+        uint32_t c = g_reportBlockByName[i].load(std::memory_order_relaxed);
+        if (c > st.topCount) {
+            st.topCount = c;
+            st.topName = BlockedReportSubstrName(i);
+        }
+    }
+    return st;
+}
+
 struct BlockedFuncCacheEntry {
     std::string fullName;
     int32_t nameId;
@@ -230,11 +274,11 @@ struct BlockedFuncCacheEntry {
 // (ProcessEventGuardThunk), so the cache is per-thread and the reference never escapes
 // the call that produced it.
 template <size_t N>
-static bool MatchesAnyName(const std::string& full, const char* const (&list)[N]) {
+static int MatchAnyName(const std::string& full, const char* const (&list)[N]) {
     for (size_t i = 0; i < N; ++i) {
-        if (full.find(list[i]) != std::string::npos) return true;
+        if (full.find(list[i]) != std::string::npos) return static_cast<int>(i);
     }
-    return false;
+    return -1;
 }
 
 static bool IsBlockedReportFunction(uintptr_t func) {
@@ -250,9 +294,24 @@ static bool IsBlockedReportFunction(uintptr_t func) {
     }
     const std::string& full = it->second.fullName;
     const Config::AntiBanConfig& ab = Config::Get().antiban;
-    if (ab.blockSafeReports && MatchesAnyName(full, kBlockedSafeSubstrings)) return true;
-    if (ab.blockFlowRecords && MatchesAnyName(full, kBlockedFlowRecordSubstrings)) return true;
-    if (ab.blockRiskyReports && MatchesAnyName(full, kBlockedRiskySubstrings)) return true;
+    if (ab.blockSafeReports) {
+        int idx = MatchAnyName(full, kBlockedSafeSubstrings);
+        if (idx >= 0) { RecordReportBlock(static_cast<size_t>(idx)); return true; }
+    }
+    if (ab.blockFlowRecords) {
+        int idx = MatchAnyName(full, kBlockedFlowRecordSubstrings);
+        if (idx >= 0) {
+            RecordReportBlock(kBlockedSafeCount + static_cast<size_t>(idx));
+            return true;
+        }
+    }
+    if (ab.blockRiskyReports) {
+        int idx = MatchAnyName(full, kBlockedRiskySubstrings);
+        if (idx >= 0) {
+            RecordReportBlock(kBlockedSafeCount + kBlockedFlowRecordCount + static_cast<size_t>(idx));
+            return true;
+        }
+    }
     return false;
 }
 

@@ -324,6 +324,7 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
 @property (nonatomic, strong) UIButton *btBtn;
 @property (nonatomic, strong) UILabel *enemyCountLabel;
 @property (nonatomic, strong) UILabel *zoneInfoLabel;
+@property (nonatomic, strong) UILabel *guardStatusLabel;
 @property (nonatomic, assign) BOOL blinkVisualOn;
 @property (nonatomic, assign) BOOL btVisualOn;
 @property (nonatomic, strong) NSMutableArray<UIView *> *tabPages;
@@ -437,6 +438,16 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
         _zoneInfoLabel.clipsToBounds = YES;
         _zoneInfoLabel.hidden = YES;
         [_espCanvas addSubview:_zoneInfoLabel];
+
+        _guardStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width * 0.5f - 105.0f, 40.0f, 210.0f, 14.0f)];
+        _guardStatusLabel.textAlignment = NSTextAlignmentCenter;
+        _guardStatusLabel.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightSemibold];
+        _guardStatusLabel.textColor = [UIColor colorWithWhite:0.80f alpha:1.0f];
+        _guardStatusLabel.backgroundColor = [UIColor colorWithRed:15/255.f green:16/255.f blue:24/255.f alpha:0.55f];
+        _guardStatusLabel.layer.cornerRadius = 4.0f;
+        _guardStatusLabel.clipsToBounds = YES;
+        _guardStatusLabel.hidden = YES;
+        [_espCanvas addSubview:_guardStatusLabel];
 
         [self buildZoloMenu:frame];
 
@@ -1742,6 +1753,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _espItemArrowVehLayer.frame = b;
     _enemyCountLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 16.0f, 210.0f, 22.0f);
     _zoneInfoLabel.frame = CGRectMake(b.size.width - 232.0f, 16.0f, 222.0f, 48.0f);
+    _guardStatusLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 40.0f, 210.0f, 14.0f);
     if (_menuPanel) {
         CGFloat hw = _menuPanel.bounds.size.width * 0.5f;
         CGFloat hh = _menuPanel.bounds.size.height * 0.5f;
@@ -2363,6 +2375,18 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                                    zoneInfo.circleIndex, timer, blueStr, whiteStr];
         } else {
             _zoneInfoLabel.text = @"Zone info unavailable";
+        }
+    }
+
+    if ((_frameTick & 15u) == 0u) {
+        UE4Names::ReportBlockStats st = UE4Names::GetReportBlockStats();
+        _guardStatusLabel.hidden = (st.total == 0);
+        if (st.total) {
+            NSString *txt = (st.topName && st.topName[0])
+                ? [NSString stringWithFormat:@"Blocked reports: %llu (top %s x%u)",
+                   (unsigned long long)st.total, st.topName, st.topCount]
+                : [NSString stringWithFormat:@"Blocked reports: %llu", (unsigned long long)st.total];
+            if (![_guardStatusLabel.text isEqualToString:txt]) _guardStatusLabel.text = txt;
         }
     }
     [CATransaction commit];

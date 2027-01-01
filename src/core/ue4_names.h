@@ -28,6 +28,14 @@ bool IsLiveUFunction(uintptr_t fn);
 // Chunked vtable guard install (call from the frame loop): drops blocked report/evidence UFunctions.
 void InstallProcessEventGuard();
 
+// Runtime telemetry for the tiered report/evidence blocklist (proof the guard actually fires).
+struct ReportBlockStats {
+    uint64_t total;      // every blocked ProcessEvent call since injection
+    uint32_t topCount;   // drops attributed to topName
+    const char* topName; // substring with the most drops, "" when total == 0
+};
+ReportBlockStats GetReportBlockStats();
+
 // Cached UE4 helpers (fast / O(1) after single-pass warmup)
 void WarmupNameAndObjectCaches();
 bool IsActorA(uintptr_t obj, const char* classNameSubstr);
