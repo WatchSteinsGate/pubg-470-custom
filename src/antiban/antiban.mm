@@ -14,6 +14,7 @@
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -124,6 +125,8 @@ static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t 
                     "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
                     "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
                     "Support7ha", "Utility8z53", "Utilityyrq",
+                    "UISceneOverlayHostView", "CADisplayTouchObserver",
+                    "SecureOverlayField", "FloatingMenu", ".z_idfv",
                     "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
                 };
                 for (const char* s : kScrub) {
@@ -252,22 +255,65 @@ bool ApplySafeAnogsPatches() {
 // ============================================================================
 // ObjC Spoofers (UIDevice / ASIdentifierManager / NSProcessInfo) & Cleaner
 // ============================================================================
+static NSString* const kIDFVKeychainService = @"com.apple.idfv.store";
+static NSString* const kIDFVKeychainAccount = @"idfv";
+
+static bool ReadKeychainIDFV(NSUUID* __strong* out) {
+    NSDictionary* query = @{
+        (__bridge id)kSecClass:       (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: kIDFVKeychainService,
+        (__bridge id)kSecAttrAccount: kIDFVKeychainAccount,
+        (__bridge id)kSecReturnData:  @YES,
+        (__bridge id)kSecMatchLimit:  (__bridge id)kSecMatchLimitOne,
+    };
+    CFTypeRef res = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &res) != errSecSuccess || !res) {
+        return false;
+    }
+    if (CFGetTypeID(res) != CFDataGetTypeID()) {
+        CFRelease(res);
+        return false;
+    }
+    NSData* data = (__bridge_transfer NSData*)res;
+    NSString* s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (s.length < 32) return false;
+    NSUUID* parsed = [[NSUUID alloc] initWithUUIDString:
+        [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]];
+    if (!parsed) return false;
+    *out = parsed;
+    return true;
+}
+
+static void StoreKeychainIDFV(NSUUID* value) {
+    NSDictionary* item = @{
+        (__bridge id)kSecClass:          (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService:    kIDFVKeychainService,
+        (__bridge id)kSecAttrAccount:    kIDFVKeychainAccount,
+        (__bridge id)kSecValueData:      [value.UUIDString dataUsingEncoding:NSUTF8StringEncoding],
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    };
+    SecItemAdd((__bridge CFDictionaryRef)item, NULL);
+}
+
 static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
-    static NSUUID *cached = nil;
+    static NSUUID* cached = nil;
     static std::mutex mtx;
     std::lock_guard<std::mutex> lk(mtx);
-    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/.z_idfv"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (!cached || ![fm fileExistsAtPath:path]) {
-        NSString *saved = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-        NSUUID *parsed = saved.length >= 32
-            ? [[NSUUID alloc] initWithUUIDString:[saved stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]]
-            : nil;
-        cached = parsed ?: [NSUUID UUID];
-        [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
-            withIntermediateDirectories:YES attributes:nil error:nil];
-        [cached.UUIDString writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (cached) return cached;
+
+    static dispatch_once_t legacyOnce;
+    dispatch_once(&legacyOnce, ^{
+        NSString* legacy = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/.z_idfv"];
+        [[NSFileManager defaultManager] removeItemAtPath:legacy error:nil];
+    });
+
+    NSUUID* stored = nil;
+    if (ReadKeychainIDFV(&stored)) {
+        cached = stored;
+        return cached;
     }
+    cached = [NSUUID UUID];
+    StoreKeychainIDFV(cached);
     return cached;
 }
 
@@ -468,6 +514,7 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         const bool isAppImg = isAnogs || (strstr(info.dli_fname, ".app/") != nullptr) ||
                               (strstr(info.dli_fname, "ShadowTrackerExtra") != nullptr);
         if (!isAppImg) return;
+        PatchHiddenImageLoadCommands();
         if (isAnogs) {
             uintptr_t base = reinterpret_cast<uintptr_t>(mh);
             if (!g_skipAnogsSlots) {
@@ -498,6 +545,7 @@ void InitOnLoad() {
         g_skipObjc       = HasBundleMarker("antiban_no_objc");
         if (g_antibanOff) return;
         if (!g_skipAnogsSlots) ApplySafeAnogsPatches();
+        PatchHiddenImageLoadCommands();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         if (!g_skipObjc) InstallObjCSpoofers();
     });

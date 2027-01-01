@@ -102,6 +102,17 @@ static bool IsSuspiciousImage(const char* name) {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Consistent dyld image list for anogs: hide our images by skipping their
+// raw indices, so count/name/header/slide all agree.
+// ---------------------------------------------------------------------------
+static std::mutex g_dyldMapMtx;
+static bool g_dyldMapReady = false;
+static uint32_t g_dyldRawCount = 0;
+static std::vector<uint32_t> g_dyldVisToRaw;
+static std::atomic<uintptr_t> g_anogsStart{0};
+static std::atomic<uintptr_t> g_anogsEnd{0};
+
 static int (*g_orig_sysctl)(int*, u_int, void*, size_t*, void*, size_t) = &sysctl;
 static int (*g_orig_sysctlbyname)(const char*, void*, size_t*, void*, size_t) = &sysctlbyname;
 static int (*g_orig_uname)(struct utsname*) = &uname;
@@ -116,6 +127,75 @@ static OSStatus (*g_orig_sec_item_copy_matching)(CFDictionaryRef, CFTypeRef*) = 
 static kern_return_t (*g_orig_mach_timebase_info)(mach_timebase_info_t) = &mach_timebase_info;
 static struct tm* (*g_orig_gmtime)(const time_t*) = &gmtime;
 static int (*g_orig_dladdr)(const void*, Dl_info*) = &dladdr;
+
+static uint32_t RawDyldCountFn() {
+    return g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
+}
+static const char* RawDyldNameFn(uint32_t idx) {
+    return g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
+}
+static const struct mach_header* RawDyldHeaderFn(uint32_t idx) {
+    return g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(idx) : _dyld_get_image_header(idx);
+}
+static intptr_t RawDyldSlideFn(uint32_t idx) {
+    return g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(idx) : _dyld_get_image_vmaddr_slide(idx);
+}
+
+static void EnsureDyldMapLocked() {
+    uint32_t raw = RawDyldCountFn();
+    if (g_dyldMapReady && raw == g_dyldRawCount) return;
+    g_dyldVisToRaw.clear();
+    for (uint32_t i = 0; i < raw; ++i) {
+        const char* nm = RawDyldNameFn(i);
+        if (!IsSuspiciousImage(nm)) g_dyldVisToRaw.push_back(i);
+    }
+    g_dyldRawCount = raw;
+    g_dyldMapReady = true;
+}
+
+static void InitDyldIndexMap() {
+    std::lock_guard<std::mutex> lk(g_dyldMapMtx);
+    EnsureDyldMapLocked();
+}
+
+static uint32_t HookDyldImageCount() {
+    std::lock_guard<std::mutex> lk(g_dyldMapMtx);
+    EnsureDyldMapLocked();
+    return static_cast<uint32_t>(g_dyldVisToRaw.size());
+}
+
+static const char* HookDyldGetImageName(uint32_t idx) {
+    uint32_t rawIdx = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_dyldMapMtx);
+        EnsureDyldMapLocked();
+        if (idx >= g_dyldVisToRaw.size()) return nullptr;
+        rawIdx = g_dyldVisToRaw[idx];
+    }
+    return RawDyldNameFn(rawIdx);
+}
+
+static const struct mach_header* HookDyldGetImageHeader(uint32_t idx) {
+    uint32_t rawIdx = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_dyldMapMtx);
+        EnsureDyldMapLocked();
+        if (idx >= g_dyldVisToRaw.size()) return nullptr;
+        rawIdx = g_dyldVisToRaw[idx];
+    }
+    return RawDyldHeaderFn(rawIdx);
+}
+
+static intptr_t HookDyldGetImageVmaddrSlide(uint32_t idx) {
+    uint32_t rawIdx = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_dyldMapMtx);
+        EnsureDyldMapLocked();
+        if (idx >= g_dyldVisToRaw.size()) return 0;
+        rawIdx = g_dyldVisToRaw[idx];
+    }
+    return RawDyldSlideFn(rawIdx);
+}
 
 static IMP (*g_orig_method_get_implementation)(Method) = &method_getImplementation;
 static IMP (*g_orig_class_get_method_implementation)(Class, SEL) = &class_getMethodImplementation;
@@ -340,14 +420,6 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
         }
     }
     return ret;
-}
-
-static const char* HookDyldGetImageName(uint32_t idx) {
-    const char* nm = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(idx) : _dyld_get_image_name(idx);
-    if (IsSuspiciousImage(nm)) {
-        return "/usr/lib/libobjc.A.dylib";
-    }
-    return nm;
 }
 
 static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result) {
@@ -649,7 +721,6 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
         { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),       reinterpret_cast<void**>(&g_orig_proc_regionfilename) },
-        { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),         reinterpret_cast<void**>(&g_orig_dyld_get_image_name) },
         { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   reinterpret_cast<void**>(&g_orig_dladdr) },
         { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),  reinterpret_cast<void**>(&g_orig_method_get_implementation) },
         { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation), reinterpret_cast<void**>(&g_orig_class_get_method_implementation) },
@@ -813,6 +884,246 @@ void RebindShadowAnoSdkInImage(const struct mach_header* mh, intptr_t slide) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// anogs-only dyld symbol rebinding via LC_DYLD_INFO[_ONLY] bind opcodes.
+// Stock anogs binds the four _dyld_* imports lazily in __la_symbol_ptr and has
+// no indirect-symbol table, so the generic __got scanner never saw them.
+// ---------------------------------------------------------------------------
+static void CacheAnogsRange(const struct mach_header* mh) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+    intptr_t slide = 0;
+    uintptr_t minAddr = UINTPTR_MAX;
+    uintptr_t maxAddr = 0;
+    for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+        const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+        if (lc->cmd == LC_SEGMENT_64) {
+            const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+            if (strcmp(seg->segname, "__TEXT") == 0) {
+                slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(seg->vmaddr);
+            }
+            if (strcmp(seg->segname, "__PAGEZERO") != 0 && seg->vmsize > 0) {
+                if (seg->vmaddr < minAddr) minAddr = seg->vmaddr;
+                if (seg->vmaddr + seg->vmsize > maxAddr) maxAddr = seg->vmaddr + seg->vmsize;
+            }
+        }
+        ptr += lc->cmdsize;
+    }
+    if (minAddr < maxAddr) {
+        g_anogsStart.store(static_cast<uintptr_t>(static_cast<intptr_t>(minAddr) + slide), std::memory_order_release);
+        g_anogsEnd.store(static_cast<uintptr_t>(static_cast<intptr_t>(maxAddr) + slide), std::memory_order_release);
+    }
+}
+
+static uint64_t ReadDyldUleb(const uint8_t*& p, const uint8_t* end) {
+    uint64_t result = 0;
+    unsigned shift = 0;
+    while (p < end && shift < 64) {
+        uint8_t byte = *p++;
+        result |= static_cast<uint64_t>(byte & 0x7F) << shift;
+        if ((byte & 0x80) == 0) break;
+        shift += 7;
+    }
+    return result;
+}
+
+static void SkipDyldSleb(const uint8_t*& p, const uint8_t* end) {
+    while (p < end) {
+        if ((*p++ & 0x80) == 0) break;
+    }
+}
+
+static const char* StripUnderscores(const char* s) {
+    while (s && *s == '_') ++s;
+    return s;
+}
+
+static void* DyldHookForSymbol(const char* sym) {
+    const char* bare = StripUnderscores(sym);
+    if (!bare) return nullptr;
+    if (strcmp(bare, "dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
+    if (strcmp(bare, "dyld_get_image_header") == 0) return reinterpret_cast<void*>(&HookDyldGetImageHeader);
+    if (strcmp(bare, "dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
+    if (strcmp(bare, "dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
+    return nullptr;
+}
+
+static void RebindDyldBindTable(const uint8_t* table, size_t size,
+                                const struct segment_command_64* const* segs, size_t nsegs,
+                                intptr_t slide) {
+    const uint8_t* p = table;
+    const uint8_t* end = table + size;
+    uint32_t segIndex = 0;
+    uint64_t segOffset = 0;
+    const char* sym = nullptr;
+
+    auto bindSlot = [&]() {
+        if (segIndex >= nsegs) return;
+        const struct segment_command_64* seg = segs[segIndex];
+        uintptr_t addr = static_cast<uintptr_t>(slide) + static_cast<uintptr_t>(seg->vmaddr) + static_cast<uintptr_t>(segOffset);
+        void* hook = DyldHookForSymbol(sym);
+        if (hook) {
+            vm_address_t page = static_cast<vm_address_t>(addr) & ~(vm_page_size - 1);
+            if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
+                *reinterpret_cast<void**>(addr) = hook;
+                vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
+            }
+        }
+    };
+
+    while (p < end) {
+        uint8_t byte = *p++;
+        uint8_t op = byte & 0xF0;
+        uint8_t imm = byte & 0x0F;
+        switch (op) {
+            case 0x00: break;
+            case 0x10: break;
+            case 0x20: ReadDyldUleb(p, end); break;
+            case 0x30: break;
+            case 0x40: {
+                const char* s = reinterpret_cast<const char*>(p);
+                size_t maxLen = static_cast<size_t>(end - p);
+                size_t len = 0;
+                while (len < maxLen && p[len] != 0) ++len;
+                sym = s;
+                p += len + 1;
+                break;
+            }
+            case 0x50: break;
+            case 0x60: SkipDyldSleb(p, end); break;
+            case 0x70: segIndex = imm; segOffset = ReadDyldUleb(p, end); break;
+            case 0x80: segOffset += ReadDyldUleb(p, end); break;
+            case 0x90: {
+                uint64_t skip = ReadDyldUleb(p, end);
+                bindSlot();
+                segOffset += 8 + skip;
+                break;
+            }
+            case 0xA0:
+                bindSlot();
+                segOffset += 8 + static_cast<uint64_t>(imm) * 8;
+                break;
+            case 0xB0:
+                bindSlot();
+                segOffset += 8;
+                break;
+            case 0xC0: {
+                uint64_t count = ReadDyldUleb(p, end);
+                uint64_t skip = ReadDyldUleb(p, end);
+                for (uint64_t k = 0; k < count && k < 4096; ++k) {
+                    bindSlot();
+                    segOffset += 8 + skip;
+                }
+                break;
+            }
+            default:
+                return;
+        }
+    }
+}
+
+static void RebindDyldHooksInAnogs(const struct mach_header* mh, intptr_t slide) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+    const struct dyld_info_command* info = nullptr;
+    const struct segment_command_64* segs[16] = {};
+    size_t nsegs = 0;
+    for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+        const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+        if (lc->cmd == LC_SEGMENT_64) {
+            if (nsegs < 16) segs[nsegs++] = reinterpret_cast<const struct segment_command_64*>(lc);
+        } else if (lc->cmd == LC_DYLD_INFO_ONLY || lc->cmd == LC_DYLD_INFO) {
+            info = reinterpret_cast<const struct dyld_info_command*>(lc);
+        }
+        ptr += lc->cmdsize;
+    }
+    if (!info) return;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(mh);
+    if (info->bind_off && info->bind_size) {
+        RebindDyldBindTable(base + info->bind_off, info->bind_size, segs, nsegs, slide);
+    }
+    if (info->lazy_bind_off && info->lazy_bind_size) {
+        RebindDyldBindTable(base + info->lazy_bind_off, info->lazy_bind_size, segs, nsegs, slide);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory load-command name scrubbing. Load command bytes precede every
+// section, so replacing these strings cannot change any section hash.
+// ---------------------------------------------------------------------------
+static const char* kSpoofedLoadCommandPath = "/usr/lib/libobjc.A.dylib";
+
+static bool BoundedContains(const char* hay, size_t hayLen, const char* needle) {
+    size_t nLen = strlen(needle);
+    if (nLen == 0 || nLen > hayLen) return false;
+    for (size_t i = 0; i + nLen <= hayLen; ++i) {
+        if (memcmp(hay + i, needle, nLen) == 0) return true;
+    }
+    return false;
+}
+
+static bool PatchLoadCommandStringInImage(const struct mach_header* mh, uint32_t cmdType, const char* needle) {
+    if (!mh || mh->magic != MH_MAGIC_64 || !needle) return false;
+    const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+    const size_t replLen = strlen(kSpoofedLoadCommandPath);
+    bool patched = false;
+    for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+        const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == cmdType && lc->cmdsize >= 12) {
+            uint32_t nameOff = *reinterpret_cast<const uint32_t*>(ptr + 8);
+            if (nameOff < lc->cmdsize) {
+                size_t maxLen = lc->cmdsize - nameOff;
+                char* name = const_cast<char*>(reinterpret_cast<const char*>(ptr + nameOff));
+                if (replLen + 1 <= maxLen && BoundedContains(name, maxLen, needle)) {
+                    vm_address_t pageStart = reinterpret_cast<vm_address_t>(name) & ~(vm_page_size - 1);
+                    vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(name) + maxLen + vm_page_size - 1) & ~(vm_page_size - 1);
+                    if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                   VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
+                        memset(name, 0, maxLen);
+                        memcpy(name, kSpoofedLoadCommandPath, replLen);
+                        vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                   VM_PROT_READ | VM_PROT_EXECUTE);
+                        patched = true;
+                    }
+                }
+            }
+        }
+        ptr += lc->cmdsize;
+    }
+    return patched;
+}
+
+static const struct mach_header* FindRawImageBySubstr(const char* sub, bool wantDylib) {
+    uint32_t cnt = RawDyldCountFn();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const char* nm = RawDyldNameFn(i);
+        if (!nm || !strstr(nm, sub)) continue;
+        const bool isDylib = strstr(nm, ".dylib") != nullptr;
+        if (isDylib != wantDylib) continue;
+        return RawDyldHeaderFn(i);
+    }
+    return nullptr;
+}
+
+void PatchHiddenImageLoadCommands() {
+    const struct mach_header* selfMh = FindRawImageBySubstr("CoreAudioKitSupport", true);
+    if (!selfMh) selfMh = FindRawImageBySubstr("CustomCheat", true);
+    if (selfMh) {
+        PatchLoadCommandStringInImage(selfMh, LC_ID_DYLIB, "CoreAudioKitSupport");
+        PatchLoadCommandStringInImage(selfMh, LC_ID_DYLIB, "CustomCheat");
+    }
+    const struct mach_header* mainMh = FindRawImageBySubstr("ShadowTrackerExtra", false);
+    if (mainMh) {
+        PatchLoadCommandStringInImage(mainMh, LC_LOAD_DYLIB, "CoreAudioKitSupport");
+        PatchLoadCommandStringInImage(mainMh, LC_LOAD_DYLIB, "CustomCheat");
+        PatchLoadCommandStringInImage(mainMh, LC_LOAD_WEAK_DYLIB, "CoreAudioKitSupport");
+    }
+}
+
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide) {
     RebindInImage(mh, slide);
 }
@@ -830,13 +1141,18 @@ void RegisterSwizzledMethod(Method m, Class cls, SEL sel, IMP origImp) {
 }
 
 void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
-    uint32_t cnt = g_orig_dyld_image_count ? g_orig_dyld_image_count() : _dyld_image_count();
+    InitDyldIndexMap();
+    uint32_t cnt = RawDyldCountFn();
     for (uint32_t i = 0; i < cnt; ++i) {
-        const struct mach_header* mh = g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header(i) : _dyld_get_image_header(i);
-        const char* name = g_orig_dyld_get_image_name ? g_orig_dyld_get_image_name(i) : _dyld_get_image_name(i);
-        intptr_t slide = g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide(i) : _dyld_get_image_vmaddr_slide(i);
+        const struct mach_header* mh = RawDyldHeaderFn(i);
+        const char* name = RawDyldNameFn(i);
+        intptr_t slide = RawDyldSlideFn(i);
         if (IsTargetAppImage(name)) {
             RebindInImage(mh, slide);
+        }
+        if (name && strstr(name, "anogs") != nullptr) {
+            CacheAnogsRange(mh);
+            RebindDyldHooksInAnogs(mh, slide);
         }
     }
 }
