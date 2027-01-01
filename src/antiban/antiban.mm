@@ -87,6 +87,7 @@ static void CleanAnogsArtifactsEarly() {
 static uint64_t g_orig_ioctl = 0;
 static uint64_t g_orig_chk_a = 0;
 static uint64_t g_orig_chk_b = 0;
+static bool g_zoloHookDataIoctlActive = false;
 
 static uint64_t StubRetZero() { return 0; }
 static uint32_t StubRetOne()  { return 1; }
@@ -255,10 +256,13 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
 
         if (handler) {
             *reinterpret_cast<uint64_t*>(slot + 0x48) = handler;
+            if (rva == 0x291A4) g_zoloHookDataIoctlActive = true;
         }
     }
     return true;
 }
+
+bool IsZoloHookDataIoctlActive() { return g_zoloHookDataIoctlActive; }
 
 static IMP SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
     if (!cls || !sel || !newImp) return nullptr;

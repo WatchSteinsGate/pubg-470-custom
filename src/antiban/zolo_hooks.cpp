@@ -1,4 +1,5 @@
 #include "zolo_hooks.h"
+#include "antiban.h"
 #include "../core/safe_mem.h"
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -667,6 +668,17 @@ static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf
     if (IsServerSwitchCmd(a1)) return 0;
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
     auto orig = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old);
+    if (IsZoloHookDataIoctlActive()) {
+        // The __HOOK_DATA dispatcher hook (slot 32) already masks cmds 0x12/0x18/0x3a to
+        // status 0, double-calls cmd 0x12 and scrubs its reply. Forward once here so cmd 0x12
+        // still executes twice, not four times.
+        uint64_t ret = orig(cmd, a1, outBuf, outLen, a4);
+        if (cmd == 0x12 && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) &&
+            outLen >= 4 && outLen <= 0x10000) {
+            ScrubAnoBuffer(outBuf, outLen);
+        }
+        return ret;
+    }
     uint64_t ret = orig(cmd, a1, outBuf, outLen, a4);
     if (cmd == 0x18 || cmd == 0x3a) return 0;
     if (cmd == 0x12) {
