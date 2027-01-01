@@ -252,7 +252,13 @@ void InstallProcessEventGuard() {
         if (chain.find("BaseCharacter") == std::string::npos &&
             chain.find("SecuryInfoComponent") == std::string::npos &&
             chain.find("PlayerSecurityInfoCollector") == std::string::npos &&
-            chain.find("TssManager") == std::string::npos) {
+            chain.find("TssManager") == std::string::npos &&
+            chain.find("PlayerController") == std::string::npos &&
+            chain.find("PlayerState") == std::string::npos &&
+            chain.find("AntiCheatManager") == std::string::npos &&
+            chain.find("Vehicle") == std::string::npos &&
+            chain.find("ShootWeapon") == std::string::npos &&
+            chain.find("BugReporter") == std::string::npos) {
             s_skipClasses.insert(cls);
             continue;
         }
