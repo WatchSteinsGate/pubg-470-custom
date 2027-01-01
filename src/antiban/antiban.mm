@@ -173,6 +173,20 @@ static bool ActivateZoloHookData(uintptr_t anogs) {
     uintptr_t table = anogs + kHookDataRva;
     if (!Mem::IsValidPtr(table)) return false;
 
+    // __HOOK_DATA only exists in the Zolo-patched anogs. A stock anogs has code-signature
+    // bytes at this RVA, so verify the slot table before writing anything.
+    size_t knownSlots = 0;
+    for (size_t i = 0; i < kSlotCount; ++i) {
+        uint64_t rva = 0;
+        if (!Mem::SafeRead(table + i * kSlotSize, &rva, sizeof(rva))) continue;
+        if (rva == 0x291A4 || rva == 0xE980 || rva == 0x3950C || rva == 0x6FCD8 ||
+            InList(rva, kMov1, 2) || InList(rva, kMov0, 20) || InList(rva, kRetVoid, 9) ||
+            InList(rva, kRetStubs, 77)) {
+            ++knownSlots;
+        }
+    }
+    if (knownSlots < 64) return false;
+
     vm_protect(mach_task_self(), table & ~(vm_page_size - 1), 0x4000, FALSE,
                VM_PROT_READ | VM_PROT_WRITE);
 
