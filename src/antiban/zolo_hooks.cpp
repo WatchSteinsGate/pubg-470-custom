@@ -655,8 +655,13 @@ static bool IsServerSwitchCmd(uint64_t p) {
 // AnoSDKIoctlOld resolves to anogs 0x291A4, which is already hooked through __HOOK_DATA slot 32
 // (HookAnoSDKIoctl does the kZeroMask + cmd 0x12 double-call + scrub). Pure forward here so
 // cmd 0x12 executes twice, not four times.
+// cmd 0x25 -> anogs 0x291A4 handler 0x29400 returns the TSS anti-data blob (len-prefixed
+// buffer) that the game attaches to kill-flow / bullet-hit reports. Its two callers
+// (NeedAddTssData 0x103bbcb60, FetchGlobalTssData 0x103824c24) pre-zero the out slot and
+// skip the attach when it stays null, so answer "no data" without calling anogs.
 static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
     if (!g_orig_shadow_anosdk_ioctl_old) return 0;
+    if (cmd == 0x25) return 0;
     if (IsServerSwitchCmd(a1)) return 0;
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
     return reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);

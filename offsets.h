@@ -158,6 +158,13 @@ namespace Offsets {
     constexpr uintptr_t LobbyWpnMgr_Stride    = 0x50;
 
     // =========================================================
+    // 5c. UPlayerAntiCheatManager detail-data block (PC+0x2528)
+    //     Counters are direct fields of the manager; field offsets taken
+    //     from the class property descriptors.
+    // =========================================================
+    constexpr uintptr_t PC_AntiCheatManager = 0x2528; // UPlayerAntiCheatManager*
+
+    // =========================================================
     // 6. anogs.framework Antiban / Scanner Offsets (14 Safe)
     // =========================================================
     namespace Anogs {

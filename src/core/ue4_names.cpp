@@ -111,9 +111,69 @@ uintptr_t FindObject(const char* fullName) {
     return 0;
 }
 
+static const char* const kBlockedReportSubstrings[] = {
+    // Player-kill / shoot verification evidence flows
+    "ReportPlayerKillFlow",
+    "ShootVertifyFailAlarm",
+    "ServerHandleBulletHitData",
+    "ReportCharacterStateData",
+    "ReportSimulateCharacterLocation",
+    "ReportPeerVisualFieldActorList",
+    "ReportClientNetInfo",
+    "SyncClientNetInfo",
+    "ReportSettingData",
+    "SendLog",
+    // Other client-side state/evidence flow reports
+    "ReportVerifyInfoFlow",
+    "ReportSecAttackFlow",
+    "ReportAntiCheatInfo",
+    "ReportPlayerPositionFlow",
+    "ReportJumpFlow",
+    "ReportHurtFlow",
+    "ReportMrpcsFlow",
+    "ReportAttackFlow",
+    "ReportCircleFlow",
+    "ReportGameEndFlow",
+    "ReportGameStartFlow",
+    "ReportGameBaseInfo",
+    "ReportClientParachuteData",
+    "ReportVehicleMoveFlow",
+    "ReportRevivalFlow",
+    "ServerReportProtection",
+    "ServerReportExceptionData",
+    "ServerReportOpPanelExceptionData",
+    "ServerReportAudioDebugData",
+    "ServerReportNetCullDeviceGrade",
+    "ServerReportVehicleDrag",
+};
+
+struct BlockedFuncCacheEntry {
+    std::string fullName;
+    int32_t nameId;
+};
+static std::unordered_map<uintptr_t, BlockedFuncCacheEntry> g_blockedFuncCache;
+
+static const std::string& GetCachedFuncFullName(uintptr_t func) {
+    int32_t nameId = Mem::Read<int32_t>(func + 0x18);
+    auto it = g_blockedFuncCache.find(func);
+    if (it != g_blockedFuncCache.end() && it->second.nameId == nameId) return it->second.fullName;
+    if (g_blockedFuncCache.size() > 8192) g_blockedFuncCache.clear();
+    BlockedFuncCacheEntry entry{ GetObjectFullName(func), nameId };
+    return g_blockedFuncCache.insert_or_assign(func, std::move(entry)).first->second.fullName;
+}
+
+static bool IsBlockedReportFunction(uintptr_t func) {
+    const std::string& full = GetCachedFuncFullName(func);
+    for (const char* s : kBlockedReportSubstrings) {
+        if (full.find(s) != std::string::npos) return true;
+    }
+    return false;
+}
+
 void ProcessEvent(uintptr_t obj, uintptr_t func, void* params) {
     if (!Mem::IsValidPtr(obj) || !Mem::IsValidPtr(func)) return;
     if (!IsLiveUFunction(func)) return;
+    if (IsBlockedReportFunction(func)) return;
     uintptr_t vtable = Mem::Read<uintptr_t>(obj);
     if (!Mem::IsValidPtr(vtable)) return;
     uintptr_t fnPtr = Mem::Read<uintptr_t>(vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t));
