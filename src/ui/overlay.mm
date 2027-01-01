@@ -1791,10 +1791,10 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     AutoHeal::Tick(world, pc, localPawn);
     if ((_frameTick & 3u) == 0u) UE4Names::InstallProcessEventGuard();
     if (localPawn) {
-        if (needAntibanZero) Antiban::TickUE4AntiCheat(world, pc, localPawn);
+        Antiban::TickUE4AntiCheat(world, pc, localPawn);
         Features::ApplyMemoryFeatures(world, pc, localPawn);
     } else if (world || pc) {
-        if (needAntibanZero) Antiban::TickUE4AntiCheat(world, pc, 0);
+        Antiban::TickUE4AntiCheat(world, pc, 0);
     }
     if ((_frameTick & 15u) == 0u) {
         Features::ApplySkinMod(world, pc, localPawn);

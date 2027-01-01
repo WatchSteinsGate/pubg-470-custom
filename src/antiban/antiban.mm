@@ -620,84 +620,98 @@ static void CleanShootWeaponAntiCheat(uintptr_t wpn) {
 }
 
 // UPlayerAntiCheatManager (local PC + 0x2528) holds the per-match anti-cheat
-// detail counters the server reviews after a report: the Vs* shoot-verify
-// tallies, VerifySwitch* per-check switches, AutoAim/Tracking/JumpHeight
-// FailedCnt, OneClipShootCount, SingleShotDamageAnomaly, ... They are plain
-// fields on the manager, so zero them each frame and keep the two collection
-// switches (bReportFeedBack, bOpenDetailDataCollect) off.
+// detail counters the server reviews after a report. Each counter is an
+// embedded AAC counter object (vtable at +0x00, AAC id at +0x08, value at
+// +0x10: base initialiser 0x1038259b0 zeroes [obj+0x10] and the value getter
+// at 0x10381ff1c is `ldr w0,[x0,#0x10]; ret`). The offsets below are the
+// manager-relative offsets of those objects, taken from the class property
+// descriptors (0x109217f10..0x10921c800). The object header must not be
+// touched - only the value at obj+0x10 is cleared.
 static const uint32_t kAntiCheatDetailFields[] = {
-    0x0188, // bReportFeedBack
-    0x018C, // AutoAimFailedCnt
-    0x019C, // TrackingFailedCnt
-    0x01A4, // JumpHeightFailedCnt
-    0x0258, // VsNoHitDetail
-    0x0280, // VsMuzzleRangeCircle
-    0x02A8, // VsMuzzleRangeUp
-    0x02D0, // VsHitBoneNameNone
-    0x02F8, // VsHitBoneHitMissMatch
-    0x03B8, // VsBoneInfo
-    0x03E0, // VsJumpMaxHeight
-    0x0408, // VsJumpMaxHeight15
-    0x0430, // VsJumpMaxHeight2
-    0x0458, // VsShootRpgShootTimeVerify
-    0x0480, // VsShootLockShootTimeVerify
-    0x04A8, // VsShootRpgHitNewVerify
-    0x04D0, // VsShootTimeConDelta
-    0x04F8, // VsServerNoOldShoot
-    0x0520, // VsClientNotConnectShoot
-    0x0560, // VsShootRpgShootIntervalVerify
-    0x0588, // VsImpactPointAndBulletDisBig
-    0x05B8, // bOpenDetailDataCollect
-    0x05E0, // VsImpactActorPosWithNoHisPos
-    0x0608, // FarJump
-    0x0630, // VsShootAngleInVaild
-    0x0658, // VsMuzzleAndTailPosInVaild
-    0x0680, // VsMuzzleAndImpactPassWall
-    0x06A8, // VsMuzzleAndTailPassWall
-    0x06D0, // VsImpactActorPosOffsetBig
-    0x06F8, // VsImpactPointChangeSmall
-    0x0720, // VsImpactBulletPosOffsetBig
-    0x0748, // VsTotalImactCharacterNum
-    0x0770, // CatchReportAntiCheatDetailData
-    0x1B10, // LargeRotateLockShooting
-    0x1B38, // SmallRotateLockShooting
-    0x1B60, // OneClipShootCount
-    0x1B88, // ClientWeaponFastReload
-    0x1DE0, // WalkSpeedFailedCnt
-    0x1F40, // MaxSingleShotDamage
-    0x2120, // DistanceToGroundAnomaly
-    0x2148, // SingleShotDamageAnomaly
-    0x27D0, // VerifySwitchCameraRotation
-    0x27F8, // VerifySwitchPeekShootThroughWall
-    0x2820, // VerifySwitchCameraLocation
-    0x2848, // VerifySwitchAutoAimByLockView
-    0x2870, // VerifySwitchControlRotation
-    0x2898, // VerifySwitchRecoilFaildCount
-    0x28C0, // VerifySwitchMarcoPolo
-    0x28E8, // VerifySwitchMarcoPolo2
-    0x2910, // VerifySwitchMarcoPolo3
-    0x2938, // VerifySwitchMeshScaleDiff
-    0x2960, // VerifySwitchOfflineMove
-    0x2988, // VerifySwitchFastAimShootHit
-    0x29B0, // VerifySwitchNoRecoilOnWeaponShoot
-    0x29D8, // VerifySwitchLessRecoilOnWeaponShoot
-    0x2A00, // VerifySwitchNoRecoilOnKickBack
-    0x2A28, // VerifySwitchLessRecoilOnKickBack
-    0x2A50, // VerifySwitchDivingBoost
-    0x2A78, // VerifySwitchRecoilCurveFailed
-    0x2AA0, // PlayerQuickProne
-    0x2B38, // ServerMoveParameterVerifyFailedCount
-    0x2ED8, // VsAutoClicker
-    0x2F00, // VsAbnormalShootingRotation
-    0x2F08, // VsShootVerifyInvalid
+    0x0230, // VsNoHitDetail
+    0x0258, // VsMuzzleRangeCircle
+    0x0280, // VsMuzzleRangeUp
+    0x02A8, // VsHitBoneNameNone
+    0x02D0, // VsHitBoneHitMissMatch
+    0x02F8, // VsBulletID
+    0x0320, // VsVehicleTimeStampError
+    0x0348, // VsWatchTimeStampError
+    0x0390, // VsBoneInfo
+    0x03B8, // VsJumpMaxHeight
+    0x03E0, // VsJumpMaxHeight15
+    0x0408, // VsJumpMaxHeight2
+    0x0430, // VsShootRpgShootTimeVerify
+    0x0458, // VsShootLockShootTimeVerify
+    0x0480, // VsShootRpgHitNewVerify
+    0x04A8, // VsShootTimeConDelta
+    0x04D0, // VsServerNoOldShoot
+    0x04F8, // VsClientNotConnectShoot
+    0x0520, // VsShootRpgShootIntervalVerify
+    0x0560, // VsImpactPointAndBulletDisBig
+    0x0588, // VsShootVerifyInvalid
+    0x05B8, // VsImpactActorPosWithNoHisPos
+    0x05E0, // FarJump
+    0x0608, // VsShootAngleInVaild
+    0x0630, // VsMuzzleAndTailPosInVaild
+    0x0658, // VsMuzzleAndImpactPassWall
+    0x0680, // VsMuzzleAndTailPassWall
+    0x06A8, // VsImpactActorPosOffsetBig
+    0x06D0, // VsImpactPointChangeSmall
+    0x06F8, // VsImpactBulletPosOffsetBig
+    0x0720, // VsTotalImactCharacterNum
+    0x0860, // DSSpeedOver10FailedCnt
+    0x0888, // DSSpeedOver15FailedCnt
+    0x08B0, // DSSpeedOver20FailedCnt
+    0x1AE8, // LargeRotateLockShooting
+    0x1B10, // SmallRotateLockShooting
+    0x1B38, // OneClipShootCount
+    0x1B60, // ClientWeaponFastReload
+    0x1B88, // WalkSpeedFailedCnt
+    0x1DE0, // DSCheckClientTimeMoveDistance2D
+    0x1F40, // ReplayMaxSingleShotDamage
+    0x1F68, // UndergroundCount
+    0x20F8, // DistanceToGroundAnomaly
+    0x2120, // SingleShotDamageAnomaly
+    0x2148, // DSSpeedOver10BurstCount
+    0x21C8, // BandaCount
+    0x21F0, // ParachuteSpeedBurst
+    0x2270, // ClientTimestampBurst
+    0x27A8, // VerifySwitchCameraRotation
+    0x27D0, // VerifySwitchPeekShootThroughWall
+    0x27F8, // VerifySwitchCameraLocation
+    0x2820, // VerifySwitchAutoAimByLockView
+    0x2848, // VerifySwitchControlRotation
+    0x2870, // VerifySwitchRecoilFaildCount
+    0x2898, // VerifySwitchMarcoPolo
+    0x28C0, // VerifySwitchMarcoPolo2
+    0x28E8, // VerifySwitchMarcoPolo3
+    0x2910, // VerifySwitchMeshScaleDiff
+    0x2938, // VerifySwitchOfflineMove
+    0x2960, // VerifySwitchFastAimShootHit
+    0x2988, // VerifySwitchNoRecoilOnWeaponShoot
+    0x29B0, // VerifySwitchLessRecoilOnWeaponShoot
+    0x29D8, // VerifySwitchNoRecoilOnKickBack
+    0x2A00, // VerifySwitchLessRecoilOnKickBack
+    0x2A28, // VerifySwitchDivingBoost
+    0x2A50, // VerifySwitchRecoilCurveFailed
+    0x2A78, // PlayerQuickProne
+    0x2E00, // VsTeammateRescue
+    0x2E28, // VsTeammateRescueVictim
+    0x2E50, // VsTeammateRecall
+    0x2E78, // VsTeammateRecallVictim
+    0x2EA0, // VsAutoClicker
+    0x2ED8, // VsAbnormalShootingRotation
 };
 
 static void ScrubAntiCheatDetailData(uintptr_t pc) {
     uintptr_t mgr = Mem::Read<uintptr_t>(pc + Offsets::PC_AntiCheatManager);
     if (!IsComponentClassMatch(mgr, "PlayerAntiCheatManager")) return;
     for (uint32_t off : kAntiCheatDetailFields) {
-        if (Mem::Read<uint32_t>(mgr + off) != 0) {
-            Mem::Write<uint32_t>(mgr + off, 0);
+        uintptr_t obj = mgr + off;
+        uintptr_t vt = Mem::Read<uintptr_t>(obj);
+        if (vt < 0x100000000ULL || vt >= 0x8000000000ULL) continue;
+        if (Mem::Read<uint32_t>(obj + 0x10) != 0) {
+            Mem::Write<uint32_t>(obj + 0x10, 0);
         }
     }
 }
