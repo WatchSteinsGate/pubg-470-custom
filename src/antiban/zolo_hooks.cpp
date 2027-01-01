@@ -18,22 +18,73 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <cstring>
 #include <cctype>
+#include <cstdarg>
+#include <atomic>
 #include <mutex>
 #include <vector>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/mount.h>
+#include <dirent.h>
 
 namespace Antiban {
 
-static const SpoofedOSVersion kOSVersions[] = {
-    { 12, 4, 0, "12.4",   "16G77",  "18.7.0", "Darwin Kernel Version 18.7.0: Mon Jul 15 20:04:00 PDT 2019; root:xnu-4903.270.47~4/RELEASE_ARM64_T8010" },
-    { 12, 4, 1, "12.4.1", "16G102", "18.7.0", "Darwin Kernel Version 18.7.0: Tue Aug 20 16:57:14 PDT 2019; root:xnu-4903.272.1~1/RELEASE_ARM64_T8010" },
-    { 12, 3, 1, "12.3.1", "16F203", "18.6.0", "Darwin Kernel Version 18.6.0: Thu Apr 25 22:14:04 PDT 2019; root:xnu-4903.262.2~2/RELEASE_ARM64_T8010" },
-    { 12, 2, 0, "12.2",   "16E227", "18.5.0", "Darwin Kernel Version 18.5.0: Mon Mar 11 20:40:32 PDT 2019; root:xnu-4903.252.2~2/RELEASE_ARM64_T8010" },
-    { 12, 1, 4, "12.1.4", "16D57",  "18.2.0", "Darwin Kernel Version 18.2.0: Mon Nov 12 20:24:46 PST 2018; root:xnu-4903.242.2~1/RELEASE_ARM64_T8010" },
+// Device/OS fingerprint must agree with the physical device: iPhone15,3 (A17 Pro, T8120)
+// running iOS 27.3 (24C69). anogs collects iDevHwModel from sysctlbyname("hw.machine")
+// (0x38B34), iDevSysVer from -[UIDevice systemVersion] (0x3B040) and reports them together as
+// "model:%s;ver:%s" (0x6F8D8). The old 12.x table made that "model:iPhone15,3;ver:12.4",
+// a combination that never shipped. The values below default to the real device but are
+// refreshed from the live system at first use so UIDevice, NSProcessInfo and sysctl kern.*
+// all stay mutually consistent (and stay correct if the device is updated).
+static char g_osVersionStr[32]  = "27.3";
+static char g_osBuildStr[32]    = "24C69";
+static char g_osDarwinRel[32]   = "26.3.0";
+static char g_osDarwinKernel[256] =
+    "Darwin Kernel Version 26.3.0: root:xnu-12440.3.1~1/RELEASE_ARM64_T8120";
+static SpoofedOSVersion g_osVersion = {
+    27, 3, 0, g_osVersionStr, g_osBuildStr, g_osDarwinRel, g_osDarwinKernel
 };
 
+static void CopyOSString(char* dst, size_t dstSize, const char* src) {
+    if (!dst || dstSize == 0 || !src) return;
+    strncpy(dst, src, dstSize - 1);
+    dst[dstSize - 1] = '\0';
+}
+
+static bool ReadRealSysctlString(const char* name, char* out, size_t outSize) {
+    if (!out || outSize < 2) return false;
+    size_t len = outSize;
+    if (sysctlbyname(name, out, &len, nullptr, 0) != 0 || len == 0) return false;
+    out[outSize - 1] = '\0';
+    return out[0] != '\0';
+}
+
+static void InitSpoofedOSVersion() {
+    char buf[256] = {};
+    if (ReadRealSysctlString("kern.osproductversion", buf, sizeof(buf))) {
+        CopyOSString(g_osVersionStr, sizeof(g_osVersionStr), buf);
+    }
+    if (ReadRealSysctlString("kern.osversion", buf, sizeof(buf))) {
+        CopyOSString(g_osBuildStr, sizeof(g_osBuildStr), buf);
+    }
+    if (ReadRealSysctlString("kern.osrelease", buf, sizeof(buf))) {
+        CopyOSString(g_osDarwinRel, sizeof(g_osDarwinRel), buf);
+    }
+    if (ReadRealSysctlString("kern.version", buf, sizeof(buf))) {
+        CopyOSString(g_osDarwinKernel, sizeof(g_osDarwinKernel), buf);
+    }
+    int major = 0, minor = 0, patch = 0;
+    if (sscanf(g_osVersionStr, "%d.%d.%d", &major, &minor, &patch) >= 2 && major > 0) {
+        g_osVersion.major = major;
+        g_osVersion.minor = minor;
+        g_osVersion.patch = patch;
+    }
+}
+
 const SpoofedOSVersion& GetSpoofedOSVersion() {
-    static size_t idx = arc4random_uniform(static_cast<uint32_t>(sizeof(kOSVersions) / sizeof(kOSVersions[0])));
-    return kOSVersions[idx];
+    static std::once_flag once;
+    std::call_once(once, InitSpoofedOSVersion);
+    return g_osVersion;
 }
 
 static bool IsSuspiciousImage(const char* name) {
@@ -68,6 +119,10 @@ static int (*g_orig_dladdr)(const void*, Dl_info*) = &dladdr;
 
 static IMP (*g_orig_method_get_implementation)(Method) = &method_getImplementation;
 static IMP (*g_orig_class_get_method_implementation)(Class, SEL) = &class_getMethodImplementation;
+static IMP (*g_orig_method_set_implementation)(Method, IMP) = &method_setImplementation;
+static IMP (*g_orig_class_replace_method)(Class, SEL, IMP, const char*) = &class_replaceMethod;
+static BOOL (*g_orig_class_add_method)(Class, SEL, IMP, const char*) = &class_addMethod;
+static long (*g_orig_syscall)(long, ...) = reinterpret_cast<long (*)(long, ...)>(&syscall);
 
 struct SwizzledMethodEntry {
     Method m;
@@ -91,8 +146,7 @@ static int CopySpoofString(void* oldp, size_t* oldlenp, const char* str) {
     return -1;
 }
 
-static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
-    int ret = g_orig_sysctl ? g_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+static void ApplySysctlSpoof(int* name, u_int namelen, void* oldp, size_t* oldlenp) {
     if (namelen == 4 && name && name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID && oldp) {
         uint32_t* pflag = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(oldp) + 0x20);
         *pflag &= ~0x800u;
@@ -101,6 +155,11 @@ static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, voi
         else if (name[1] == KERN_OSVERSION) CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().buildStr);
         else if (name[1] == KERN_VERSION) CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinKernel);
     }
+}
+
+static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+    int ret = g_orig_sysctl ? g_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+    ApplySysctlSpoof(name, namelen, oldp, oldlenp);
     return ret;
 }
 
@@ -120,40 +179,71 @@ static int HookUname(struct utsname* buf) {
 
 static bool IsBlockedPath(const char* path) {
     if (!path) return false;
-    return strstr(path, "mrpcs_abort.dat") ||
-           strstr(path, "CoreAudioKitSupport") ||
-           strstr(path, "CustomCheat") ||
-           strstr(path, "PxExtObjc") ||
-           strstr(path, "Cydia") ||
-           strstr(path, "MobileSubstrate") ||
-           strstr(path, "ellekit") ||
-           strstr(path, "libhooker") ||
-           strstr(path, "substitute") ||
-           strstr(path, "frida") ||
-           strstr(path, "Frida") ||
-           strstr(path, "jbroot") ||
-           strstr(path, "/var/jb") ||
-           strstr(path, "Sileo") ||
-           strstr(path, "Zebra") ||
-           strstr(path, "unzipmrpcs.data") ||
-           strstr(path, "iedsafe") ||
-           strstr(path, "ios.crashsight");
+    static const char* kBlocked[] = {
+        "mrpcs_abort.dat", "CoreAudioKitSupport", "CustomCheat", "PxExtObjc",
+        "Cydia", "MobileSubstrate", "ellekit", "libhooker", "substitute",
+        "frida", "Frida", "jbroot", "/var/jb", "Sileo", "Zebra",
+        "unzipmrpcs.data", "iedsafe", "ios.crashsight",
+        ".z_idfv", "UISceneOverlayHostView", "CADisplayTouchObserver",
+        "SecureOverlayField", "AnogsHooks", "Dobby",
+    };
+    for (const char* s : kBlocked) {
+        if (strcasestr(path, s)) return true;
+    }
+    return false;
 }
 
-static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
-    int ret = g_orig_sysctlbyname ? g_orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : sysctlbyname(name, oldp, oldlenp, newp, newlen);
-    if (ret == 0 && name && oldp && oldlenp && *oldlenp >= sizeof(int)) {
+static void ApplySysctlByNameSpoof(const char* name, void* oldp, size_t* oldlenp) {
+    if (name && oldp && oldlenp && *oldlenp >= sizeof(int)) {
         if (strcmp(name, "hw.optional.breakpoint") == 0 || strcmp(name, "hw.optional.watchpoint") == 0) {
             *static_cast<int*>(oldp) = 0;
         } else if (strcmp(name, "kern.osversion") == 0) {
             CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().buildStr);
+        } else if (strcmp(name, "kern.osproductversion") == 0) {
+            CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().versionStr);
         } else if (strcmp(name, "kern.osrelease") == 0) {
             CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinRel);
         } else if (strcmp(name, "kern.version") == 0) {
             CopySpoofString(oldp, oldlenp, GetSpoofedOSVersion().darwinKernel);
         }
     }
+}
+
+static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
+    int ret = g_orig_sysctlbyname ? g_orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    if (ret == 0) ApplySysctlByNameSpoof(name, oldp, oldlenp);
     return ret;
+}
+
+// XNU syscall numbers used by the anogs VM (arm64 iOS).
+static constexpr long kSyscallSysctl = 202;
+static constexpr long kSyscallSysctlByName = 274;
+
+// anogs calls syscall() through its GOT with AAPCS64 Apple variadic convention
+// (args on the stack), so the hook must be variadic too.
+static long HookSyscall(long number, ...) {
+    uint64_t args[8] = {};
+    va_list ap;
+    va_start(ap, number);
+    for (int i = 0; i < 8; ++i) args[i] = va_arg(ap, uint64_t);
+    va_end(ap);
+
+    if (number == kSyscallSysctl) {
+        long ret = g_orig_syscall ? g_orig_syscall(number, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]) : -1;
+        ApplySysctlSpoof(reinterpret_cast<int*>(args[0]), static_cast<u_int>(args[1]),
+                         reinterpret_cast<void*>(args[2]), reinterpret_cast<size_t*>(args[3]));
+        return ret;
+    }
+    if (number == kSyscallSysctlByName) {
+        long ret = g_orig_syscall ? g_orig_syscall(number, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]) : -1;
+        if (ret == 0) {
+            ApplySysctlByNameSpoof(reinterpret_cast<const char*>(args[0]),
+                                   reinterpret_cast<void*>(args[2]), reinterpret_cast<size_t*>(args[3]));
+        }
+        return ret;
+    }
+    if (!g_orig_syscall) return -1;
+    return g_orig_syscall(number, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
 }
 
 static int HookAccess(const char* path, int mode) {
@@ -162,6 +252,65 @@ static int HookAccess(const char* path, int mode) {
         return -1;
     }
     return g_orig_access ? g_orig_access(path, mode) : -1;
+}
+
+static int (*g_orig_open)(const char*, int, mode_t) = nullptr;
+static int (*g_orig_openat)(int, const char*, int, mode_t) = nullptr;
+static FILE* (*g_orig_fopen)(const char*, const char*) = nullptr;
+static int (*g_orig_stat)(const char*, struct stat*) = nullptr;
+static int (*g_orig_lstat)(const char*, struct stat*) = nullptr;
+static int (*g_orig_statfs)(const char*, struct statfs*) = nullptr;
+static ssize_t (*g_orig_readlink)(const char*, char*, size_t) = nullptr;
+static DIR* (*g_orig_opendir)(const char*) = nullptr;
+static struct dirent* (*g_orig_readdir)(DIR*) = nullptr;
+
+static int HookOpen(const char* path, int flags, mode_t mode) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    return g_orig_open ? g_orig_open(path, flags, mode) : ::open(path, flags, mode);
+}
+
+static int HookOpenAt(int dirfd, const char* path, int flags, mode_t mode) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    return g_orig_openat ? g_orig_openat(dirfd, path, flags, mode) : ::openat(dirfd, path, flags, mode);
+}
+
+static FILE* HookFopen(const char* path, const char* mode) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return nullptr; }
+    return g_orig_fopen ? g_orig_fopen(path, mode) : ::fopen(path, mode);
+}
+
+static int HookStat(const char* path, struct stat* st) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    return g_orig_stat ? g_orig_stat(path, st) : -1;
+}
+
+static int HookLstat(const char* path, struct stat* st) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    return g_orig_lstat ? g_orig_lstat(path, st) : -1;
+}
+
+static int HookStatfs(const char* path, struct statfs* buf) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    return g_orig_statfs ? g_orig_statfs(path, buf) : -1;
+}
+
+static ssize_t HookReadlink(const char* path, char* buf, size_t bufsiz) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    return g_orig_readlink ? g_orig_readlink(path, buf, bufsiz) : -1;
+}
+
+static DIR* HookOpendir(const char* path) {
+    if (IsBlockedPath(path)) { errno = ENOENT; return nullptr; }
+    return g_orig_opendir ? g_orig_opendir(path) : nullptr;
+}
+
+static struct dirent* HookReaddir(DIR* dirp) {
+    if (!g_orig_readdir) return nullptr;
+    for (;;) {
+        struct dirent* e = g_orig_readdir(dirp);
+        if (!e) return nullptr;
+        if (!IsBlockedPath(e->d_name)) return e;
+    }
 }
 
 static uid_t HookGetUid() {
@@ -248,6 +397,90 @@ static IMP HookClassGetMethodImplementation(Class cls, SEL name) {
     return g_orig_class_get_method_implementation ? g_orig_class_get_method_implementation(cls, name) : class_getMethodImplementation(cls, name);
 }
 
+static bool IsCallerInAnogs(const void* retAddr) {
+    if (!retAddr) return false;
+    static std::atomic<uintptr_t> s_anogsStart{0};
+    static std::atomic<uintptr_t> s_anogsEnd{0};
+    uintptr_t start = s_anogsStart.load(std::memory_order_acquire);
+    if (!start) {
+        uint32_t cnt = Mem::RawDyldImageCount();
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const char* nm = Mem::RawDyldGetImageName(i);
+            if (!nm || !strstr(nm, "anogs")) continue;
+            const struct mach_header* mh = Mem::RawDyldGetImageHeader(i);
+            if (!mh || mh->magic != MH_MAGIC_64) continue;
+            const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(mh64 + 1);
+            intptr_t slide = 0;
+            uintptr_t minAddr = UINTPTR_MAX;
+            uintptr_t maxAddr = 0;
+            for (uint32_t c = 0; c < mh64->ncmds; ++c) {
+                const auto* lc = reinterpret_cast<const struct load_command*>(p);
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+                    if (strcmp(seg->segname, "__TEXT") == 0) {
+                        slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(seg->vmaddr);
+                    }
+                    if (strcmp(seg->segname, "__PAGEZERO") != 0 && seg->vmsize > 0) {
+                        if (seg->vmaddr < minAddr) minAddr = seg->vmaddr;
+                        if (seg->vmaddr + seg->vmsize > maxAddr) maxAddr = seg->vmaddr + seg->vmsize;
+                    }
+                }
+                p += lc->cmdsize;
+            }
+            if (minAddr < maxAddr) {
+                start = static_cast<uintptr_t>(static_cast<intptr_t>(minAddr) + slide);
+                uintptr_t end = static_cast<uintptr_t>(static_cast<intptr_t>(maxAddr) + slide);
+                s_anogsEnd.store(end, std::memory_order_release);
+                s_anogsStart.store(start, std::memory_order_release);
+                break;
+            }
+        }
+    }
+    uintptr_t pc = reinterpret_cast<uintptr_t>(retAddr);
+    return start != 0 && pc >= start && pc < s_anogsEnd.load(std::memory_order_acquire);
+}
+
+// Returns the IMP we replaced for a Method / (Class,SEL) we swizzled, or nullptr.
+// Subclasses of a swizzled class are matched too so anogs cannot shadow the
+// swizzle on e.g. a UIDevice subclass with class_addMethod.
+static IMP LookupProtectedSwizzleOrig(Method m, Class cls, SEL sel) {
+    std::lock_guard<std::mutex> lk(g_swizzleMtx);
+    for (const auto& e : g_swizzledMethods) {
+        if (!e.origImp) continue;
+        if (m && e.m == m) return e.origImp;
+        if (cls && sel && e.sel == sel) {
+            for (Class c = cls; c; c = class_getSuperclass(c)) {
+                if (c == e.cls) return e.origImp;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static IMP HookMethodSetImplementation(Method m, IMP imp) {
+    if (IsCallerInAnogs(__builtin_return_address(0))) {
+        if (IMP orig = LookupProtectedSwizzleOrig(m, nullptr, nullptr)) return orig;
+    }
+    return g_orig_method_set_implementation ? g_orig_method_set_implementation(m, imp) : method_setImplementation(m, imp);
+}
+
+static IMP HookClassReplaceMethod(Class cls, SEL name, IMP imp, const char* types) {
+    if (IsCallerInAnogs(__builtin_return_address(0))) {
+        if (IMP orig = LookupProtectedSwizzleOrig(nullptr, cls, name)) return orig;
+    }
+    return g_orig_class_replace_method ? g_orig_class_replace_method(cls, name, imp, types)
+                                       : class_replaceMethod(cls, name, imp, types);
+}
+
+static BOOL HookClassAddMethod(Class cls, SEL name, IMP imp, const char* types) {
+    if (IsCallerInAnogs(__builtin_return_address(0))) {
+        if (LookupProtectedSwizzleOrig(nullptr, cls, name)) return NO;
+    }
+    return g_orig_class_add_method ? g_orig_class_add_method(cls, name, imp, types)
+                                   : class_addMethod(cls, name, imp, types);
+}
+
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
@@ -286,7 +519,12 @@ static void ScrubAnoBuffer(char* buf, size_t len) {
         "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
         "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
         "Support7ha", "Utility8z53", "Utilityyrq",
-        "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
+        "jailbreak", "jailbroken", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb",
+        "libsubstrate", "FlyJB", "Choicy", "Liberty", "SSLKillSwitch",
+        "Dopamine", "Taurine", "palera1n", "checkra1n", "unc0ver",
+        "rootless", "rootful",
+        ".z_idfv", "z_idfv", "UISceneOverlayHostView", "SecureOverlayField",
+        "CADisplayTouchObserver", "identifierForVendor", "advertisingIdentifier"
     };
     for (const char* s : kScrub) {
         size_t nlen = strlen(s);
@@ -398,6 +636,15 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "uname",                         reinterpret_cast<void*>(&HookUname),                    reinterpret_cast<void**>(&g_orig_uname) },
         { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),      reinterpret_cast<void**>(&g_orig_sec_item_copy_matching) },
         { "access",                        reinterpret_cast<void*>(&HookAccess),                   reinterpret_cast<void**>(&g_orig_access) },
+        { "open",                          reinterpret_cast<void*>(&HookOpen),                     reinterpret_cast<void**>(&g_orig_open) },
+        { "openat",                        reinterpret_cast<void*>(&HookOpenAt),                   reinterpret_cast<void**>(&g_orig_openat) },
+        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                    reinterpret_cast<void**>(&g_orig_fopen) },
+        { "stat",                          reinterpret_cast<void*>(&HookStat),                     reinterpret_cast<void**>(&g_orig_stat) },
+        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                    reinterpret_cast<void**>(&g_orig_lstat) },
+        { "statfs",                        reinterpret_cast<void*>(&HookStatfs),                   reinterpret_cast<void**>(&g_orig_statfs) },
+        { "readlink",                      reinterpret_cast<void*>(&HookReadlink),                 reinterpret_cast<void**>(&g_orig_readlink) },
+        { "opendir",                       reinterpret_cast<void*>(&HookOpendir),                  reinterpret_cast<void**>(&g_orig_opendir) },
+        { "readdir",                       reinterpret_cast<void*>(&HookReaddir),                  reinterpret_cast<void**>(&g_orig_readdir) },
         { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                   nullptr },
         { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),         reinterpret_cast<void**>(&g_orig_mach_timebase_info) },
         { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                   reinterpret_cast<void**>(&g_orig_gmtime) },
@@ -406,6 +653,10 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                   reinterpret_cast<void**>(&g_orig_dladdr) },
         { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),  reinterpret_cast<void**>(&g_orig_method_get_implementation) },
         { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation), reinterpret_cast<void**>(&g_orig_class_get_method_implementation) },
+        { "method_setImplementation",      reinterpret_cast<void*>(&HookMethodSetImplementation),  reinterpret_cast<void**>(&g_orig_method_set_implementation) },
+        { "class_replaceMethod",           reinterpret_cast<void*>(&HookClassReplaceMethod),       reinterpret_cast<void**>(&g_orig_class_replace_method) },
+        { "class_addMethod",               reinterpret_cast<void*>(&HookClassAddMethod),           reinterpret_cast<void**>(&g_orig_class_add_method) },
+        { "syscall",                       reinterpret_cast<void*>(&HookSyscall),                   reinterpret_cast<void**>(&g_orig_syscall) },
         { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
         { "AnoSDKIoctl",                   reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
         { "AnoSDKIoctlOld",                reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },

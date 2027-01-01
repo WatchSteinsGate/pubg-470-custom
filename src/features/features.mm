@@ -618,6 +618,42 @@ static FVector PickSmartBone3D(const UE4::PlayerSnapshot& p, int boneMode, bool 
     return p.bones[bIdx];
 }
 
+// Ghost aim: returns the historical (rewound) bone pose of a backtracked actor so the aimbot
+// locks the rewound hitbox instead of the live body. outWasVisible is the visibility state
+// captured with the ghost sample (lets checkVisible be bypassed for a shot that was valid).
+static bool PickGhostBone3D(const UE4::PlayerSnapshot& p, int boneMode,
+                            const FMinimalViewInfo& pov, float screenW, float screenH,
+                            float cx, float cy, FVector& outBone3D, FVector2D& outPt,
+                            bool& outWasVisible)
+{
+    Backtrack::GhostPose gp;
+    if (!Backtrack::GetGhostPose(p.actor, gp)) return false;
+    outWasVisible = gp.wasVisible;
+
+    const FVector* ghostBones[4] = { &gp.head, &gp.neck, &gp.chest, &gp.pelvis }; // B_HEAD..B_PELVIS
+    int bIdx = 0;
+    if (boneMode == 1) bIdx = 1;
+    else if (boneMode == 2) bIdx = 2;
+    else if (boneMode == 3) bIdx = 3;
+    else if (boneMode == 4) {
+        float bestD = 1e9f;
+        int bestVis = -1;
+        for (int i = 0; i < 4; ++i) {
+            FVector2D s{};
+            if (!WorldToScreen(*ghostBones[i], pov, screenW, screenH, s)) continue;
+            float d = std::hypotf(s.X - cx, s.Y - cy);
+            if (d < bestD) { bestD = d; bestVis = i; }
+        }
+        if (bestVis >= 0) bIdx = bestVis;
+    }
+    outBone3D = *ghostBones[bIdx];
+    if (!WorldToScreen(outBone3D, pov, screenW, screenH, outPt)) {
+        outBone3D = gp.chest;
+        if (!WorldToScreen(outBone3D, pov, screenW, screenH, outPt)) return false;
+    }
+    return true;
+}
+
 AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localPawn,
     const FMinimalViewInfo& pov,
     const std::vector<UE4::PlayerSnapshot>& players, float screenW, float screenH)
@@ -658,11 +694,20 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
         if (!p.onScreen || p.isTeammate) continue;
         if (aim.skipBot && p.isBot) continue;
         if (aim.skipKnock && p.isKnocked) continue;
-        if (aim.checkVisible && !p.isVisible) continue;
         if (p.distanceMeters > aim.aimDistance) continue;
 
         FVector2D pt{};
-        FVector b3 = PickSmartBone3D(p, aim.targetBone, aim.checkVisible, cx, cy, pt);
+        FVector b3{};
+        bool usedGhost = false;
+        bool ghostWasVisible = false;
+        if (PickGhostBone3D(p, aim.targetBone, pov, screenW, screenH, cx, cy, b3, pt, ghostWasVisible)) {
+            // Ghost pose is the rewound hitbox: bypass visibility when the sample was visible.
+            usedGhost = !aim.checkVisible || p.isVisible || ghostWasVisible;
+        }
+        if (!usedGhost) {
+            if (aim.checkVisible && !p.isVisible) continue;
+            b3 = PickSmartBone3D(p, aim.targetBone, aim.checkVisible, cx, cy, pt);
+        }
         float dx = pt.X - cx, dy = pt.Y - cy;
         float d = std::sqrtf(dx * dx + dy * dy);
         if (d < bestD) { bestD = d; bestP = &p; bestPt = pt; bestBone3D = b3; }
@@ -813,10 +858,18 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (p.actor != s_lockedActor || !p.onScreen || p.isTeammate) continue;
             if (ca.ignoreBots && p.isBot) break;
             if (ca.ignoreKnock && p.isKnocked) break;
-            if (ca.checkVisible && !p.isVisible) break;
             if (p.distanceMeters > ca.maxDistance) break;
             FVector2D pt{};
-            FVector b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
+            FVector b3{};
+            bool usedGhost = false;
+            bool ghostWasVisible = false;
+            if (PickGhostBone3D(p, effectiveBone(p), pov, screenW, screenH, cx, cy, b3, pt, ghostWasVisible)) {
+                usedGhost = !ca.checkVisible || p.isVisible || ghostWasVisible;
+            }
+            if (!usedGhost) {
+                if (ca.checkVisible && !p.isVisible) break;
+                b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
+            }
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
             if (d <= ca.fovRadius * 1.35f) {
                 target = &p; targetPt = pt; targetBone3D = b3;
@@ -840,10 +893,18 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (!p.onScreen || p.isTeammate) continue;
             if (ca.ignoreBots && p.isBot) continue;
             if (ca.ignoreKnock && p.isKnocked) continue;
-            if (ca.checkVisible && !p.isVisible) continue;
             if (p.distanceMeters > ca.maxDistance) continue;
             FVector2D pt{};
-            FVector b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
+            FVector b3{};
+            bool usedGhost = false;
+            bool ghostWasVisible = false;
+            if (PickGhostBone3D(p, effectiveBone(p), pov, screenW, screenH, cx, cy, b3, pt, ghostWasVisible)) {
+                usedGhost = !ca.checkVisible || p.isVisible || ghostWasVisible;
+            }
+            if (!usedGhost) {
+                if (ca.checkVisible && !p.isVisible) continue;
+                b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
+            }
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
             if (d > ca.fovRadius) continue;
 

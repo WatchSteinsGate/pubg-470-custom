@@ -14,6 +14,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -63,20 +64,89 @@ struct ActorPosSample {
     Clock::time_point ts{};
     FVector worldPos{};
     FVector chestPos{};
+    FVector headPos{};
+    FVector neckPos{};
+    FVector pelvisPos{};
     bool visible = false;
 };
 
+// Dense fixed-size ring of position samples (~14ms apart => ~450ms of history at 32 slots).
+struct SampleRing {
+    static constexpr size_t kCapacity = 32;
+    std::array<ActorPosSample, kCapacity> slots{};
+    size_t head = 0;   // next write index
+    size_t count = 0;
+
+    size_t Size() const { return count; }
+    bool Empty() const { return count == 0; }
+    void Clear() { head = 0; count = 0; }
+    void Push(const ActorPosSample& s) {
+        slots[head] = s;
+        head = (head + 1) % kCapacity;
+        if (count < kCapacity) ++count;
+    }
+    // 0 = oldest retained sample, Size()-1 = newest
+    const ActorPosSample& At(size_t i) const {
+        return slots[(head + kCapacity - count + i) % kCapacity];
+    }
+    const ActorPosSample& Back() const { return At(count - 1); }
+};
+
 struct ActorHistory {
-    std::deque<ActorPosSample> samples;
+    SampleRing samples;
     FVector lastLivePos{};
     bool currentlyRewound = false;
     FVector appliedRewindPos{};
+    GhostPose appliedGhost{};
     Clock::time_point lastSeen{};
     Clock::time_point restoredAt{};
     FVector restoredPos{};
 };
 
+static constexpr int64_t kSampleIntervalMs = 14;
+static constexpr float kMinRewindAgeMs = 25.0f;
+static constexpr float kMaxRewindAgeMs = 185.0f;
+static constexpr float kAgeScanStepMs = 10.0f;
+static constexpr float kSelectRadiusPx = 260.0f;
+static constexpr float kLockRadiusMul = 1.3f;
+static constexpr float kSwitchMarginPx = 40.0f;
+
+// Linear interpolation of root/chest/head between the two bracketing ring samples at an exact age.
+// Returns false when the requested age falls outside the recorded history span.
+static bool SampleAtAge(const ActorHistory& h, Clock::time_point now, float ageMs, ActorPosSample& out) {
+    const size_t n = h.samples.Size();
+    if (n < 2) return false;
+    Clock::time_point target = now - std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<float, std::milli>(ageMs));
+    const ActorPosSample* older = nullptr;
+    const ActorPosSample* newer = nullptr;
+    for (size_t i = 0; i < n; ++i) {
+        const ActorPosSample& s = h.samples.At(i);
+        if (s.ts <= target) {
+            older = &s;
+        } else {
+            newer = &s;
+            break;
+        }
+    }
+    if (!older || !newer) return false;
+    float spanMs = std::chrono::duration<float, std::milli>(newer->ts - older->ts).count();
+    float t = (spanMs > 0.01f)
+        ? std::chrono::duration<float, std::milli>(target - older->ts).count() / spanMs
+        : 0.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+
+    out.ts = target;
+    out.worldPos = older->worldPos + (newer->worldPos - older->worldPos) * t;
+    out.chestPos = older->chestPos + (newer->chestPos - older->chestPos) * t;
+    out.headPos = older->headPos + (newer->headPos - older->headPos) * t;
+    out.visible = older->visible && newer->visible;
+    return true;
+}
+
 static std::unordered_map<uintptr_t, ActorHistory> g_actorHist;
+static uintptr_t g_btLockActor = 0;
 static std::vector<RewindVisual> g_rewindVisuals;
 static uintptr_t g_rewoundActor = 0;
 static std::atomic<bool> g_rewinding{false};
@@ -617,6 +687,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
         g_rewinding.store(false, std::memory_order_relaxed);
         g_actorHist.clear();
         g_rewoundActor = 0;
+        g_btLockActor = 0;
         g_hadCombat = false;
         g_hadRewindFire = false;
         g_lastLocalHp = -1.0f;
@@ -627,6 +698,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
         g_holding.store(false, std::memory_order_release);
         g_flushing.store(g_queuedCount.load(std::memory_order_relaxed) > 0, std::memory_order_release);
         RestoreAllRewoundActors();
+        g_btLockActor = 0;
         g_hadCombat = false;
         g_hadRewindFire = false;
         g_lastLocalHp = localHp;
@@ -676,26 +748,22 @@ void Tick(uintptr_t world, uintptr_t localPawn,
                     p.worldPos.DistToMeters(h.restoredPos) < 0.35f;
                 h.lastLivePos = p.worldPos;
                 h.currentlyRewound = false;
-                bool shouldSample = !justRestored && h.samples.empty();
+                bool shouldSample = !justRestored && h.samples.Empty();
                 if (!shouldSample && !justRestored) {
-                    auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - h.samples.back().ts).count();
-                    if (dtMs >= 14) shouldSample = true;
+                    auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - h.samples.Back().ts).count();
+                    if (dtMs >= kSampleIntervalMs) shouldSample = true;
                 }
                 if (shouldSample) {
                     ActorPosSample smp;
                     smp.ts = now;
                     smp.worldPos = p.worldPos;
                     smp.chestPos = p.bones[UE4::B_CHEST];
+                    smp.headPos = p.bones[UE4::B_HEAD];
+                    smp.neckPos = p.bones[UE4::B_NECK];
+                    smp.pelvisPos = p.bones[UE4::B_PELVIS];
                     smp.visible = p.isVisible;
-                    h.samples.push_back(smp);
+                    h.samples.Push(smp);
                 }
-            }
-
-            // Prune samples older than maxWindowMs + 60ms margin
-            while (!h.samples.empty()) {
-                float age = std::chrono::duration<float, std::milli>(now - h.samples.front().ts).count();
-                if (age > maxWindowMs + 60.0f) h.samples.pop_front();
-                else break;
             }
         }
 
@@ -726,71 +794,132 @@ void Tick(uintptr_t world, uintptr_t localPawn,
             triggerActive = true;
         }
 
-        // 3. Pick best rewind candidate near crosshair & compute optimal historical sample:
-        //    - If enemy just ducked behind cover (!p.isVisible), prioritize their LAST VISIBLE sample
-        //      within clampDelay ms so you still hit them behind the wall/tree!
-        //    - Otherwise pick the historical sample within [35ms .. clampDelay ms] closest to your crosshair!
+        // 3. Pick the best rewind candidate per enemy by scanning exact ages (10ms steps) over the
+        //    dense sample ring, interpolating root/chest/head between the bracketing samples:
+        //    - Enemy visible: pick the age whose interpolated chest is closest to the crosshair.
+        //    - Enemy ducked behind cover (!p.isVisible): cover rewind — use the NEWEST sample where
+        //      they were still visible inside the rewind window.
         float cx = screenW * 0.5f;
         float cy = screenH * 0.5f;
-        uintptr_t chosenActor = 0;
-        FVector chosenRewindPos{};
-        float bestCrosshairDist = 260.0f; // generous screen radius around crosshair
+        const float maxAgeMs = (maxWindowMs < kMaxRewindAgeMs) ? maxWindowMs : kMaxRewindAgeMs;
+
+        struct BtCandidate {
+            uintptr_t actor = 0;
+            FVector rewindPos{};
+            float dPx = 1e9f;
+            GhostPose ghost{};
+            float ageMs = 0.0f;
+        };
+        std::vector<BtCandidate> candidates;
+        candidates.reserve(players.size());
 
         for (const auto& p : players) {
             if (!p.actor || p.isTeammate || p.isKnocked || p.distanceMeters > bt.maxRangeM) continue;
             // Skip vehicle / high-speed targets to avoid large ShootVertify hit displacement
             if (std::hypotf(p.velocity.X, p.velocity.Y) > 950.0f) continue;
             auto it = g_actorHist.find(p.actor);
-            if (it == g_actorHist.end() || it->second.samples.size() < 2) continue;
+            if (it == g_actorHist.end() || it->second.samples.Size() < 2) continue;
             auto& h = it->second;
 
-            const ActorPosSample* bestSample = nullptr;
-            float bestSampleScore = 1e9f;
+            const bool coverRewind = !p.isVisible;
+            ActorPosSample bestSmp{};
+            float bestAgeMs = 0.0f;
+            float bestScore = 1e9f;
+            bool found = false;
 
-            for (const auto& smp : h.samples) {
-                float ageMs = std::chrono::duration<float, std::milli>(now - smp.ts).count();
-                if (ageMs < 25.0f || ageMs > maxWindowMs || ageMs > 185.0f) continue;
+            for (float ageMs = kMinRewindAgeMs; ageMs <= maxAgeMs + 0.01f; ageMs += kAgeScanStepMs) {
+                ActorPosSample smp;
+                if (!SampleAtAge(h, now, ageMs, smp)) continue;
+                if (coverRewind && !smp.visible) continue;
                 // Must have actually moved at least 25cm from live pos, and stay within 1.85m
                 // server lag-compensation envelope so ShootVertify/ProjectileVertify never flags hit deltas.
                 float rewindDistM = smp.worldPos.DistToMeters(h.lastLivePos);
                 if (rewindDistM < 0.25f || rewindDistM > 1.85f) continue;
-
-                if (!p.isVisible && !smp.visible) {
-                    continue;
-                }
-
                 FVector2D scr{};
                 if (!WorldToScreen(smp.chestPos, pov, screenW, screenH, scr)) continue;
                 float dPx = std::hypotf(scr.X - cx, scr.Y - cy);
+                if (coverRewind) {
+                    // Ages ascend from newest to oldest: first visible hit is the newest visible sample.
+                    bestSmp = smp;
+                    bestAgeMs = ageMs;
+                    found = true;
+                    break;
+                }
                 float score = dPx - (smp.visible ? 35.0f : 0.0f);
-                if (score < bestSampleScore) {
-                    bestSampleScore = score;
-                    bestSample = &smp;
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestSmp = smp;
+                    bestAgeMs = ageMs;
+                    found = true;
                 }
             }
 
-            if (bestSample) {
-                float ageMs = std::chrono::duration<float, std::milli>(now - bestSample->ts).count();
-                FVector2D scr{};
-                float dPx = WorldToScreen(bestSample->chestPos, pov, screenW, screenH, scr)
-                    ? std::hypotf(scr.X - cx, scr.Y - cy) : 999.0f;
+            if (!found) continue;
 
-                RewindVisual vis;
-                vis.actor = p.actor;
-                vis.livePos = h.lastLivePos;
-                vis.rewindPos = bestSample->worldPos;
-                vis.ageMs = ageMs;
-                vis.wasVisible = bestSample->visible;
-                vis.activeRewind = false;
-                g_rewindVisuals.push_back(vis);
+            FVector2D scr{};
+            float dPx = WorldToScreen(bestSmp.chestPos, pov, screenW, screenH, scr)
+                ? std::hypotf(scr.X - cx, scr.Y - cy) : 999.0f;
 
-                if (triggerActive && dPx < bestCrosshairDist) {
-                    bestCrosshairDist = dPx;
-                    chosenActor = p.actor;
-                    chosenRewindPos = bestSample->worldPos;
-                }
-            }
+            RewindVisual vis;
+            vis.actor = p.actor;
+            vis.livePos = h.lastLivePos;
+            vis.rewindPos = bestSmp.worldPos;
+            vis.ageMs = bestAgeMs;
+            vis.wasVisible = bestSmp.visible;
+            vis.activeRewind = false;
+            g_rewindVisuals.push_back(vis);
+
+            BtCandidate cand;
+            cand.actor = p.actor;
+            cand.rewindPos = bestSmp.worldPos;
+            cand.dPx = dPx;
+            cand.ageMs = bestAgeMs;
+            cand.ghost.head = bestSmp.headPos;
+            cand.ghost.neck = bestSmp.neckPos;
+            cand.ghost.chest = bestSmp.chestPos;
+            cand.ghost.pelvis = bestSmp.pelvisPos;
+            cand.ghost.ageMs = bestAgeMs;
+            cand.ghost.wasVisible = bestSmp.visible;
+            candidates.push_back(cand);
         }
+
+        // 3b. Target lock hysteresis: keep the locked actor while it stays inside a 1.3x crosshair
+        //     radius, and only switch when another candidate is more than 40px closer.
+        uintptr_t chosenActor = 0;
+        FVector chosenRewindPos{};
+        GhostPose chosenGhost{};
+        const BtCandidate* lockedCand = nullptr;
+        const BtCandidate* bestCand = nullptr;
+        for (const auto& c : candidates) {
+            if (c.actor == g_btLockActor) lockedCand = &c;
+            if (!bestCand || c.dPx < bestCand->dPx) bestCand = &c;
+        }
+        const float lockRadiusPx = kSelectRadiusPx * kLockRadiusMul;
+        const BtCandidate* selected = nullptr;
+        if (lockedCand && lockedCand->dPx <= lockRadiusPx) {
+            selected = lockedCand;
+            if (bestCand && bestCand->actor != lockedCand->actor &&
+                bestCand->dPx < lockedCand->dPx - kSwitchMarginPx) {
+                selected = bestCand;
+            }
+        } else {
+            selected = bestCand;
+        }
+        if (selected) {
+            float allowedPx = (selected->actor == g_btLockActor) ? lockRadiusPx : kSelectRadiusPx;
+            if (selected->dPx <= allowedPx) {
+                chosenActor = selected->actor;
+                chosenRewindPos = selected->rewindPos;
+                chosenGhost = selected->ghost;
+                g_btLockActor = selected->actor;
+            } else {
+                g_btLockActor = 0;
+            }
+        } else {
+            g_btLockActor = 0;
+        }
+        // Without an active rewind trigger, no actor may stay rewound (lock state persists).
+        if (!triggerActive) chosenActor = 0;
 
         // 4. Restore any previously rewound actor that is no longer the chosen target
         for (auto& kv : g_actorHist) {
@@ -808,6 +937,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
             if (SetActorLocationFast(chosenActor, chosenRewindPos)) {
                 h.currentlyRewound = true;
                 h.appliedRewindPos = chosenRewindPos;
+                h.appliedGhost = chosenGhost;
                 g_rewoundActor = chosenActor;
                 g_rewinding.store(true, std::memory_order_release);
                 for (auto& v : g_rewindVisuals) {
@@ -955,6 +1085,17 @@ bool ShouldSuppressAimbotLead(uintptr_t targetActor) {
         return g_rewinding.load(std::memory_order_relaxed) && (targetActor == g_rewoundActor);
     }
     return g_holding.load(std::memory_order_relaxed);
+}
+
+bool GetGhostPose(uintptr_t actor, GhostPose& out) {
+    const auto& bt = Config::Get().backtrack;
+    if (!bt.enabled || !bt.ghostAim) return false;
+    if (!actor || actor != g_rewoundActor) return false;
+    if (!g_rewinding.load(std::memory_order_acquire)) return false;
+    auto it = g_actorHist.find(actor);
+    if (it == g_actorHist.end() || !it->second.currentlyRewound) return false;
+    out = it->second.appliedGhost;
+    return true;
 }
 
 int GetQueuedPacketCount() {

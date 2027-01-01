@@ -1523,6 +1523,7 @@ typedef void (^CycleBlock)(int idx);
 
     ty = [self addSectionHeader:pBt y:ty title:@"Asymmetric & Aimbot Sync" accent:ColPurple()];
     ty = [self addToggleRow:pBt y:ty title:@"Aimbot Zero-Lead Sync" sub:@"Disable forward lead when target is rewound/frozen so shots connect dead-center" on:bt.syncAimbot cb:^(BOOL v){ Config::Get().backtrack.syncAimbot = v; }];
+    ty = [self addToggleRow:pBt y:ty title:@"Ghost Aim (Lock Rewound Pose)" sub:@"Aimbot locks the rewound historical hitbox instead of the live body" on:bt.ghostAim cb:^(BOOL v){ Config::Get().backtrack.ghostAim = v; }];
     ty = [self addToggleRow:pBt y:ty title:@"Instant Flush On Damage" sub:@"Smart UDP: drop delay immediately if your HP drops (no late trades)" on:bt.flushOnDamage cb:^(BOOL v){ Config::Get().backtrack.flushOnDamage = v; }];
     ty = [self addToggleRow:pBt y:ty title:@"Smart Peeker Guard" sub:@"Smart UDP: only delay retreating/strafing targets, never enemies peeking you" on:bt.smartPeekGuard cb:^(BOOL v){ Config::Get().backtrack.smartPeekGuard = v; }];
 

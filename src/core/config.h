@@ -161,6 +161,7 @@ struct BacktrackConfig {
     bool flushOnDamage = true;     // Smart Packet Delay: instantly flush queue if local HP drops
     bool smartPeekGuard = true;    // Smart Packet Delay: only hold on strafing/retreating enemies (never late-peek)
     bool syncAimbot = true;        // suppress forward velocity lead when target is rewound/frozen
+    bool ghostAim = true;          // aimbot locks the rewound ghost pose (historical bones) instead of live bones
     int style = 0;                 // 0=Client Rewind (0ms Self-Lag, default), 1=Smart Packet Delay (Pure UDP)
     int mode = 0;                  // 0=Combat (Fire), 1=Range / ADS, 2=Always
     float delayMs = 180.0f;        // rewind history window / packet delay (40..420ms)

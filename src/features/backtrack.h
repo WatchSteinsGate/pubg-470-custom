@@ -11,6 +11,16 @@ struct PlayerSnapshot;
 
 namespace Backtrack {
 
+// Historical bone pose of the currently rewound actor (the hitbox the aimbot should lock)
+struct GhostPose {
+    FVector head{};
+    FVector neck{};
+    FVector chest{};
+    FVector pelvis{};
+    float ageMs = 0.0f;
+    bool wasVisible = false;
+};
+
 // Historical ghost sample for UI rendering (shows where enemy can be rewound / hit)
 struct RewindVisual {
     uintptr_t actor = 0;
@@ -44,6 +54,9 @@ void FlushNow();
 bool IsHolding();
 bool IsRewinding();
 bool ShouldSuppressAimbotLead(uintptr_t targetActor);
+// Returns the historical bone pose for the actor currently being rewound (style 0 only).
+// Valid while actor == rewound actor and rewind is active; requires cfg.backtrack.enabled && ghostAim.
+bool GetGhostPose(uintptr_t actor, GhostPose& out);
 int  GetQueuedPacketCount();
 int  GetActiveDelayMs();
 const std::vector<RewindVisual>& GetRewindVisuals();
