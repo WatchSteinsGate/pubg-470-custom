@@ -3,6 +3,8 @@
 #include "safe_mem.h"
 #include "../../offsets.h"
 #include <unordered_map>
+#include <unordered_set>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 
@@ -22,6 +24,10 @@ bool IsLiveUFunction(uintptr_t fn) {
     uintptr_t vt = Mem::Read<uintptr_t>(fn);
     if (!Mem::IsValidPtr(vt)) return false;
     if (g_uFunctionVtable == 0) {
+        // Only lock the UFunction class vtable from an object that really is a UFunction
+        // (a stale pointer to freed memory must not poison it for the rest of the session).
+        uintptr_t cls = Mem::Read<uintptr_t>(fn + Offsets::UObject_ClassPrivate);
+        if (!Mem::IsValidPtr(cls) || GetObjectName(cls) != "Function") return false;
         g_uFunctionVtable = vt;
         return true;
     }
@@ -145,82 +151,29 @@ static const char* const kBlockedReportSubstrings[] = {
     "ServerReportAudioDebugData",
     "ServerReportNetCullDeviceGrade",
     "ServerReportVehicleDrag",
-    // Remaining flow records / per-event report senders
-    "ReportAimFlow",
-    "ReportDSCircleFlow",
-    "ReportDSPlayerDieCircleFlow",
-    "ReportIDCardDestroyFlow",
-    "ReportIDCardPickUpFlow",
-    "ReportIDCardProduceFlow",
-    "ReportTeammateClientLocationError",
-    "ReportJumpFailureReason",
-    "ReportActorAndPlayerStateLocError",
-    "ReportNetContinuousSaturate",
-    "ReportPVSException",
-    "ReportLandArea",
-    "ReportLandLocType",
-    "ReportSecretAreaID",
-    "ReportFatalDamage",
-    "ReportSelfE",
-    "ReportToSVR",
-    "ReportToServer",
-    "ReportVoiceTimeToServer",
-    "ReportWatchGamePlayerInfoButtonClick",
-    "ReportAutonomousMoveSpeedParam",
-    "ReportAvatarException",
-    "ReportAvatarInfo",
-    "ReportAntiCheatDetailData",
-    "ReportAudioDebugData",
-    "ReportOpPanelExceptionData",
-    "ReportExceptionOnVehicle",
-    // Server-side evidence RPCs
-    "ServerSendGameEndFlow",
-    "ServerSendGameStartFlow",
-    "ServerReportWatchGamePlayerInfoButtonClick",
-    "ServerVerifyViewTarget",
-    "ServerCheckClientError",
-    "ServerCheckClientFlyingHeightLastDuration",
-    // Server->client evidence collection triggers
-    "ClientCircleFlow",
-    "ClientGameEndFlow",
-    "ClientGameStartFlow",
-    "ClientJumpFlow",
-    "ClientSecMrpcsFlow",
-    "ClientSecPlayerKillFlow",
-    "ClientReportTeammateDisappearInfo",
-    "ClientUploadFuzzyObjectVerifyFail",
-    "ClientCheckCameraModeException",
-    "ClientCheckShootDirException1",
-    "ClientCheckShootDirException2",
-    // Flow record / anti-cheat data senders
-    "SendEndFlowRecord",
-    "SendStartFlowRecord",
-    "TssAntiFlow",
-    "VerifyClientLaserTraceData",
-    "VerifyClientTimeStamp",
-    "VerifyServerSkillData",
-    "SecAttackFlow",
-    "SecMrpcsFlow",
-    "SecPlayerKillFlow",
 };
 
 struct BlockedFuncCacheEntry {
     std::string fullName;
     int32_t nameId;
+    uintptr_t outer;
 };
-static std::unordered_map<uintptr_t, BlockedFuncCacheEntry> g_blockedFuncCache;
 
-static const std::string& GetCachedFuncFullName(uintptr_t func) {
-    int32_t nameId = Mem::Read<int32_t>(func + 0x18);
-    auto it = g_blockedFuncCache.find(func);
-    if (it != g_blockedFuncCache.end() && it->second.nameId == nameId) return it->second.fullName;
-    if (g_blockedFuncCache.size() > 8192) g_blockedFuncCache.clear();
-    BlockedFuncCacheEntry entry{ GetObjectFullName(func), nameId };
-    return g_blockedFuncCache.insert_or_assign(func, std::move(entry)).first->second.fullName;
-}
-
+// Called from the render thread (our ProcessEvent helper) and from the UE4 game thread
+// (ProcessEventGuardThunk), so the cache is per-thread and the reference never escapes
+// the call that produced it.
 static bool IsBlockedReportFunction(uintptr_t func) {
-    const std::string& full = GetCachedFuncFullName(func);
+    if (!Mem::IsValidPtr(func)) return false;
+    int32_t nameId = Mem::Read<int32_t>(func + 0x18);
+    uintptr_t outer = Mem::Read<uintptr_t>(func + 0x20);
+    thread_local std::unordered_map<uintptr_t, BlockedFuncCacheEntry> tlCache;
+    auto it = tlCache.find(func);
+    if (it == tlCache.end() || it->second.nameId != nameId || it->second.outer != outer) {
+        if (tlCache.size() > 8192) tlCache.clear();
+        BlockedFuncCacheEntry entry{ GetObjectFullName(func), nameId, outer };
+        it = tlCache.insert_or_assign(func, std::move(entry)).first;
+    }
+    const std::string& full = it->second.fullName;
     for (const char* s : kBlockedReportSubstrings) {
         if (full.find(s) != std::string::npos) return true;
     }
@@ -237,17 +190,28 @@ struct ProcessEventGuardEntry {
     uintptr_t vtable;
     uintptr_t orig;
 };
-static ProcessEventGuardEntry g_peGuards[256];
-static size_t g_peGuardCount = 0;
+static constexpr size_t kMaxPeGuards = 1024;
+static ProcessEventGuardEntry g_peGuards[kMaxPeGuards];
+static std::atomic<size_t> g_peGuardCount{0};
+static uintptr_t g_peDefaultOrig = 0;
+
+static const std::string& GetClassHierarchyNames(uintptr_t cls);
 
 static void ProcessEventGuardThunk(uintptr_t obj, uintptr_t func, void* params) {
     if (IsBlockedReportFunction(func)) return;
+    if (!Mem::IsValidPtr(obj)) return;
     uintptr_t vtable = Mem::Read<uintptr_t>(obj);
-    for (size_t i = 0; i < g_peGuardCount; ++i) {
+    size_t count = g_peGuardCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
         if (g_peGuards[i].vtable == vtable) {
             reinterpret_cast<ProcessEventGuardFn>(g_peGuards[i].orig)(obj, func, params);
             return;
         }
+    }
+    // UObject::ProcessEvent is shared by every class unless overridden, so falling back to
+    // the first captured original is safer than silently swallowing the game's call.
+    if (g_peDefaultOrig) {
+        reinterpret_cast<ProcessEventGuardFn>(g_peDefaultOrig)(obj, func, params);
     }
 }
 
@@ -259,21 +223,37 @@ void InstallProcessEventGuard() {
     int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
     if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return;
 
+    // Two full sweeps cover the class set loaded at injection time; afterwards only re-arm
+    // occasionally so late-loaded classes are still picked up without a permanent per-frame
+    // walk of the whole GUObjectArray.
     static int32_t s_cursor = 0;
-    if (s_cursor >= count) s_cursor = 0;
-    int32_t end = s_cursor + 4000;
+    static int32_t s_pass = 0;
+    static int32_t s_idle = 0;
+    if (s_pass >= 2) {
+        if (++s_idle < 900) return;
+        s_idle = 0; s_pass = 0; s_cursor = 0;
+    }
+    if (s_cursor >= count) { s_cursor = 0; if (++s_pass >= 2) return; }
+    int32_t end = s_cursor + 2048;
     if (end > count) end = count;
+
+    static std::unordered_set<uintptr_t> s_skipClasses;
+    if (s_skipClasses.size() > 8192) s_skipClasses.clear();
 
     for (int32_t i = s_cursor; i < end; ++i) {
         uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
         if (!Mem::IsValidPtr(obj)) continue;
         uintptr_t cls = Mem::Read<uintptr_t>(obj + Offsets::UObject_ClassPrivate);
         if (!Mem::IsValidPtr(cls)) continue;
-        std::string clsName = GetObjectName(cls);
-        if (clsName.find("BaseCharacter") == std::string::npos &&
-            clsName.find("SecuryInfoComponent") == std::string::npos &&
-            clsName.find("PlayerSecurityInfoCollector") == std::string::npos &&
-            clsName.find("TssManager") == std::string::npos) {
+        if (s_skipClasses.find(cls) != s_skipClasses.end()) continue;
+        // Match the whole superclass chain: report RPCs live on subclasses such as
+        // STExtraPlayerCharacter, whose own class name does not contain "BaseCharacter".
+        const std::string& chain = GetClassHierarchyNames(cls);
+        if (chain.find("BaseCharacter") == std::string::npos &&
+            chain.find("SecuryInfoComponent") == std::string::npos &&
+            chain.find("PlayerSecurityInfoCollector") == std::string::npos &&
+            chain.find("TssManager") == std::string::npos) {
+            s_skipClasses.insert(cls);
             continue;
         }
         uintptr_t vtable = Mem::Read<uintptr_t>(obj);
@@ -283,20 +263,27 @@ void InstallProcessEventGuard() {
         if (!Mem::IsValidPtr(curFn)) continue;
         if (curFn == reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk)) continue;
 
+        size_t guardCount = g_peGuardCount.load(std::memory_order_relaxed);
         bool seen = false;
-        for (size_t k = 0; k < g_peGuardCount; ++k) {
+        for (size_t k = 0; k < guardCount; ++k) {
             if (g_peGuards[k].vtable == vtable) { seen = true; break; }
         }
-        if (seen || g_peGuardCount >= 256) continue;
+        if (seen || guardCount >= kMaxPeGuards) continue;
 
-        vm_address_t page = slotAddr & ~(static_cast<vm_address_t>(vm_page_size) - 1);
-        if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+        vm_address_t pageStart = slotAddr & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+        vm_address_t pageLast = (slotAddr + sizeof(uintptr_t) - 1) & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+        vm_size_t protLen = static_cast<vm_size_t>(pageLast - pageStart) + vm_page_size;
+        if (vm_protect(mach_task_self(), pageStart, protLen, FALSE,
                        VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
             continue;
         }
-        g_peGuards[g_peGuardCount] = { vtable, curFn };
-        g_peGuardCount++;
-        *reinterpret_cast<uintptr_t*>(slotAddr) = reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk);
+        g_peGuards[guardCount].vtable = vtable;
+        g_peGuards[guardCount].orig = curFn;
+        if (!g_peDefaultOrig) g_peDefaultOrig = curFn;
+        g_peGuardCount.store(guardCount + 1, std::memory_order_release);
+        __atomic_store_n(reinterpret_cast<uintptr_t*>(slotAddr),
+                         reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk), __ATOMIC_RELEASE);
+        vm_protect(mach_task_self(), pageStart, protLen, FALSE, VM_PROT_READ);
     }
     s_cursor = end;
 }
