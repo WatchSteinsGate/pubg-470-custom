@@ -202,7 +202,7 @@ static IMP (*g_orig_class_get_method_implementation)(Class, SEL) = &class_getMet
 static IMP (*g_orig_method_set_implementation)(Method, IMP) = &method_setImplementation;
 static IMP (*g_orig_class_replace_method)(Class, SEL, IMP, const char*) = &class_replaceMethod;
 static BOOL (*g_orig_class_add_method)(Class, SEL, IMP, const char*) = &class_addMethod;
-static long (*g_orig_syscall)(long, ...) = reinterpret_cast<long (*)(long, ...)>(&syscall);
+static int (*g_orig_syscall)(int, ...) = &syscall;
 
 struct SwizzledMethodEntry {
     Method m;
@@ -301,7 +301,7 @@ static constexpr long kSyscallSysctlByName = 274;
 
 // anogs calls syscall() through its GOT with AAPCS64 Apple variadic convention
 // (args on the stack), so the hook must be variadic too.
-static long HookSyscall(long number, ...) {
+static long HookSyscall(int number, ...) {
     uint64_t args[8] = {};
     va_list ap;
     va_start(ap, number);
@@ -557,16 +557,16 @@ static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
         if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) {
-            return reinterpret_cast<void*>(g_orig_dyld_get_image_vmaddr_slide ? g_orig_dyld_get_image_vmaddr_slide : &_dyld_get_image_vmaddr_slide);
+            return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
         }
         if (strcmp(symbol, "_dyld_get_image_header") == 0) {
-            return reinterpret_cast<void*>(g_orig_dyld_get_image_header ? g_orig_dyld_get_image_header : &_dyld_get_image_header);
+            return reinterpret_cast<void*>(&HookDyldGetImageHeader);
         }
         if (strcmp(symbol, "dladdr") == 0) {
             return reinterpret_cast<void*>(&HookDladdr);
         }
         if (strcmp(symbol, "_dyld_image_count") == 0) {
-            return reinterpret_cast<void*>(g_orig_dyld_image_count ? g_orig_dyld_image_count : &_dyld_image_count);
+            return reinterpret_cast<void*>(&HookDyldImageCount);
         }
         if (strcmp(symbol, "method_getImplementation") == 0) {
             return reinterpret_cast<void*>(&HookMethodGetImplementation);
@@ -728,6 +728,10 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
         { "class_replaceMethod",           reinterpret_cast<void*>(&HookClassReplaceMethod),       reinterpret_cast<void**>(&g_orig_class_replace_method) },
         { "class_addMethod",               reinterpret_cast<void*>(&HookClassAddMethod),           reinterpret_cast<void**>(&g_orig_class_add_method) },
         { "syscall",                       reinterpret_cast<void*>(&HookSyscall),                   reinterpret_cast<void**>(&g_orig_syscall) },
+        { "_dyld_image_count",             reinterpret_cast<void*>(&HookDyldImageCount),            nullptr },
+        { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),          nullptr },
+        { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),        nullptr },
+        { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),   nullptr },
         { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                    reinterpret_cast<void**>(&g_orig_dlsym) },
         { "AnoSDKIoctl",                   reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
         { "AnoSDKIoctlOld",                reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },
@@ -749,9 +753,10 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide) {
             vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
             bool unlocked = false;
             for (size_t k = 0; k < cnt; ++k) {
+                if (indOff + k >= dysymtab->nindirectsyms) break;
                 uint32_t symIdx = indSyms[indOff + k];
-                if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||
-                    symIdx == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+                if (symIdx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+                if (symIdx >= symtab->nsyms) continue;
                 const char* symName = strs + syms[symIdx].n_un.n_strx;
                 if (symName[0] != '_') continue;
                 const char* bare = symName + 1;
@@ -849,9 +854,10 @@ void RebindShadowAnoSdkInImage(const struct mach_header* mh, intptr_t slide) {
             vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
             bool unlocked = false;
             for (size_t k = 0; k < cnt; ++k) {
+                if (indOff + k >= dysymtab->nindirectsyms) break;
                 uint32_t symIdx = indSyms[indOff + k];
-                if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||
-                    symIdx == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS)) continue;
+                if (symIdx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
+                if (symIdx >= symtab->nsyms) continue;
                 const char* symName = strs + syms[symIdx].n_un.n_strx;
                 if (symName[0] != '_') continue;
                 const char* bare = symName + 1;
@@ -965,9 +971,11 @@ static void RebindDyldBindTable(const uint8_t* table, size_t size,
         void* hook = DyldHookForSymbol(sym);
         if (hook) {
             vm_address_t page = static_cast<vm_address_t>(addr) & ~(vm_page_size - 1);
+            const vm_prot_t restoreProt = (seg->initprot & VM_PROT_WRITE)
+                ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
             if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
                 *reinterpret_cast<void**>(addr) = hook;
-                vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
+                vm_protect(mach_task_self(), page, vm_page_size, FALSE, restoreProt);
             }
         }
     };
@@ -994,19 +1002,19 @@ static void RebindDyldBindTable(const uint8_t* table, size_t size,
             case 0x60: SkipDyldSleb(p, end); break;
             case 0x70: segIndex = imm; segOffset = ReadDyldUleb(p, end); break;
             case 0x80: segOffset += ReadDyldUleb(p, end); break;
-            case 0x90: {
+            case 0x90:
+                bindSlot();
+                segOffset += 8;
+                break;
+            case 0xA0: {
                 uint64_t skip = ReadDyldUleb(p, end);
                 bindSlot();
                 segOffset += 8 + skip;
                 break;
             }
-            case 0xA0:
-                bindSlot();
-                segOffset += 8 + static_cast<uint64_t>(imm) * 8;
-                break;
             case 0xB0:
                 bindSlot();
-                segOffset += 8;
+                segOffset += 8 + static_cast<uint64_t>(imm) * 8;
                 break;
             case 0xC0: {
                 uint64_t count = ReadDyldUleb(p, end);

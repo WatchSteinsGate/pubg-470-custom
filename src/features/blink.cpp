@@ -33,6 +33,7 @@ struct QueuedPacket {
     sockaddr_storage destAddr{};
     socklen_t destLen = 0;
     Clock::time_point releaseAt{};
+    Clock::time_point captureAt{};   // when the engine produced the packet (paced drain schedule)
 };
 
 // User-visible Blink enabled state (true during both hold AND Pulse gap phases)
@@ -59,6 +60,23 @@ static float g_lastHp = -1.0f;
 
 static constexpr size_t kMaxQueuedPackets = 4096;
 static constexpr size_t kMaxQueuedBytes   = 8 * 1024 * 1024; // 8MB cap
+
+// Paced release: the server tolerates at most 0.6s of extra client time per 3s window
+// (1.2x wall clock) before logging a time discrepancy; MoveCheat 1.4x and RealtimeMoveSpeed
+// 1.48x are looser. Release at 1.15x so the accepted client-time rate stays at ~75% of the
+// discrepancy budget regardless of how long the hold was.
+static constexpr double kMaxReleasePace = 1.20;   // hard ceiling: 3s * 0.20 = 0.6s budget
+static inline double ReleasePace() {
+    double p = Config::Get().blink.releasePace;
+    if (p < 1.05) p = 1.05;
+    if (p > kMaxReleasePace) p = kMaxReleasePace;
+    return p;
+}
+
+// Hard ceilings on accumulated Blink lag (holds beyond this rely on catching up over tens of
+// seconds, which keeps the server-side position lag visible to the movement checks for too long).
+static constexpr float kSafeHoldSecOriginal = 1.5f;   // default auto-flush when slider is 0
+static constexpr float kMaxHoldSec          = 2.0f;   // hard clamp on any user timer
 
 using SendToFn  = ssize_t (*)(int, const void*, size_t, int, const struct sockaddr*, socklen_t);
 using SendFn    = ssize_t (*)(int, const void*, size_t, int);
@@ -161,7 +179,7 @@ static inline bool IsLocalFiringNow() {
     return Mem::SafeRead(pawn + Offsets::Char_bIsFiring, &isFiring, sizeof(isFiring)) && isFiring != 0;
 }
 
-static void StartStrictFifoFlush(bool pacedStutter);
+static void StartStrictFifoFlush();
 
 static inline bool IsFSocketBSDSendToCaller(uintptr_t lr) {
     static uintptr_t s_start = 0;
@@ -174,18 +192,6 @@ static inline bool IsFSocketBSDSendToCaller(uintptr_t lr) {
         }
     }
     return s_start != 0 && lr >= s_start && lr < s_end;
-}
-
-static void FlushQueuedPacketsOriginalAsync(std::deque<QueuedPacket>&& batch) {
-    if (batch.empty()) return;
-    auto sharedBatch = std::make_shared<std::deque<QueuedPacket>>(std::move(batch));
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        g_flushingOrig.store(true, std::memory_order_release);
-        for (const auto& pkt : *sharedBatch) {
-            TransmitPacket(pkt);
-        }
-        g_flushingOrig.store(false, std::memory_order_release);
-    });
 }
 
 static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
@@ -239,7 +245,7 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
             IsLocalFiringNow()) {
             g_active.store(false, std::memory_order_release);
             g_capturing.store(false, std::memory_order_release);
-            StartStrictFifoFlush(Config::Get().blink.mode == 2);
+            StartStrictFifoFlush();
         }
     }
 
@@ -251,6 +257,7 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
             pkt.kind = QueuedPacket::Kind::SendTo;
             pkt.sockfd = sockfd;
             pkt.flags = flags;
+            pkt.captureAt = Clock::now();
             pkt.payload.assign(static_cast<const uint8_t*>(buf),
                                static_cast<const uint8_t*>(buf) + len);
             if (dest_addr && addrlen > 0 && addrlen <= sizeof(pkt.destAddr)) {
@@ -270,18 +277,21 @@ static ssize_t HookSend(int sockfd, const void* buf, size_t len, int flags) {
     SendFn orig = g_orig_send ? g_orig_send : &send;
     if (Config::Get().blink.mode != 3 ||
         g_flushingOrig.load(std::memory_order_acquire) ||
-        !g_capturing.load(std::memory_order_acquire) ||
+        (!g_capturing.load(std::memory_order_acquire) &&
+         !g_draining.load(std::memory_order_acquire)) ||
         !buf || len == 0 || len > 65536 ||
         !IsGameUdpSocket(sockfd, nullptr)) {
         return orig(sockfd, buf, len, flags);
     }
 
     std::lock_guard<std::mutex> lk(g_queueMtx);
-    if (g_capturing.load(std::memory_order_acquire)) {
+    if (g_capturing.load(std::memory_order_acquire) ||
+        g_draining.load(std::memory_order_acquire)) {
         QueuedPacket pkt;
         pkt.kind = QueuedPacket::Kind::Send;
         pkt.sockfd = sockfd;
         pkt.flags = flags;
+        pkt.captureAt = Clock::now();
         pkt.payload.assign(static_cast<const uint8_t*>(buf),
                            static_cast<const uint8_t*>(buf) + len);
         if (TryEnqueueLocked(std::move(pkt))) {
@@ -295,7 +305,8 @@ static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
     SendMsgFn orig = g_orig_sendmsg ? g_orig_sendmsg : &sendmsg;
     if (Config::Get().blink.mode != 3 ||
         g_flushingOrig.load(std::memory_order_acquire) ||
-        !g_capturing.load(std::memory_order_acquire) ||
+        (!g_capturing.load(std::memory_order_acquire) &&
+         !g_draining.load(std::memory_order_acquire)) ||
         !msg || msg->msg_iovlen <= 0 || !msg->msg_iov) {
         return orig(sockfd, msg, flags);
     }
@@ -322,11 +333,13 @@ static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
     }
 
     std::lock_guard<std::mutex> lk(g_queueMtx);
-    if (g_capturing.load(std::memory_order_acquire)) {
+    if (g_capturing.load(std::memory_order_acquire) ||
+        g_draining.load(std::memory_order_acquire)) {
         QueuedPacket pkt;
         pkt.kind = (sa && msg->msg_namelen > 0) ? QueuedPacket::Kind::SendTo : QueuedPacket::Kind::Send;
         pkt.sockfd = sockfd;
         pkt.flags = flags;
+        pkt.captureAt = Clock::now();
         pkt.payload = std::move(flat);
         if (sa && msg->msg_namelen > 0 && msg->msg_namelen <= sizeof(pkt.destAddr)) {
             std::memcpy(&pkt.destAddr, sa, msg->msg_namelen);
@@ -343,20 +356,16 @@ static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
 // While g_draining is true, any new outgoing game UDP packet generated by the engine is
 // appended to the TAIL of g_queue instead of leapfrogging older packets, completely
 // eliminating UE4 NetConnection InPacketId out-of-order rejection and instant snapback!
-static void StartStrictFifoFlush(bool pacedStutter) {
+//
+// Release is paced by each packet's capture timestamp (never burst-dumped): a packet captured
+// T seconds after the oldest held packet is transmitted at epoch + T / pace. The server
+// therefore sees at most `pace` seconds of client time per wall-clock second, so the
+// time-discrepancy (0.6s/3s budget), MoveCheat path-length (1.4x) and RealtimeMoveSpeed (1.48x)
+// checks all stay below their thresholds no matter how long the hold ran.
+static void StartStrictFifoFlush() {
     if (!g_drainSerialQ) {
         g_drainSerialQ = dispatch_queue_create("com.custom.blink.fifo", DISPATCH_QUEUE_SERIAL);
     }
-
-    float pps = Config::Get().blink.drainRatePps;
-    if (pps < 60.0f) pps = 60.0f;
-    if (pps > 320.0f) pps = 320.0f;
-    // Stutter mode paces at configured pps; Pulse/Classic burst-flush immediately with a 500us
-    // yield every 16 packets so g_draining clears in <10ms and live server sync resumes cleanly.
-    const size_t burstChunk = pacedStutter ? 2 : 16;
-    const uint64_t burstDelayNs = pacedStutter
-        ? static_cast<uint64_t>((2.0 / static_cast<double>(pps)) * 1e9)
-        : 500000ULL;
 
     {
         std::lock_guard<std::mutex> lk(g_queueMtx);
@@ -369,9 +378,14 @@ static void StartStrictFifoFlush(bool pacedStutter) {
     }
 
     dispatch_async(g_drainSerialQ, ^{
-        size_t sentInBurst = 0;
+        const double pace = ReleasePace();
+        const Clock::time_point epoch = Clock::now();
+        Clock::time_point base{};
+        bool haveBase = false;
         while (true) {
             QueuedPacket pkt;
+            bool havePkt = false;
+            Clock::time_point due{};
             {
                 std::lock_guard<std::mutex> lk(g_queueMtx);
                 // If Blink was cancelled or re-entered hold mode, stop draining cleanly
@@ -387,21 +401,34 @@ static void StartStrictFifoFlush(bool pacedStutter) {
                     g_queuedCount.store(0, std::memory_order_relaxed);
                     break;
                 }
-                pkt = std::move(g_queue.front());
-                g_queue.pop_front();
-                g_queuedBytes = (g_queuedBytes >= pkt.payload.size())
-                    ? (g_queuedBytes - pkt.payload.size()) : 0;
-                g_queuedCount.store(static_cast<int>(g_queue.size()), std::memory_order_relaxed);
+                const QueuedPacket& front = g_queue.front();
+                if (!haveBase) {
+                    base = front.captureAt;
+                    haveBase = true;
+                }
+                const double offsetSec = std::chrono::duration<double>(front.captureAt - base).count();
+                const int64_t offsetUs = static_cast<int64_t>((offsetSec / pace) * 1e6);
+                due = epoch + std::chrono::microseconds(offsetUs);
+                if (Clock::now() >= due) {
+                    pkt = std::move(g_queue.front());
+                    g_queue.pop_front();
+                    g_queuedBytes = (g_queuedBytes >= pkt.payload.size())
+                        ? (g_queuedBytes - pkt.payload.size()) : 0;
+                    g_queuedCount.store(static_cast<int>(g_queue.size()), std::memory_order_relaxed);
+                    havePkt = true;
+                }
             }
 
-            TransmitPacket(pkt);
+            if (havePkt) {
+                TransmitPacket(pkt);
+                continue;
+            }
 
-            if (burstDelayNs > 0 && ++sentInBurst >= burstChunk) {
-                sentInBurst = 0;
-                struct timespec ts;
-                ts.tv_sec = static_cast<time_t>(burstDelayNs / 1000000000ULL);
-                ts.tv_nsec = static_cast<long>(burstDelayNs % 1000000000ULL);
-                nanosleep(&ts, nullptr);
+            // Not due yet: sleep outside the lock in short slices so a cancel / re-hold is noticed fast.
+            auto remain = std::chrono::duration_cast<std::chrono::microseconds>(due - Clock::now());
+            if (remain > std::chrono::milliseconds(4)) remain = std::chrono::milliseconds(4);
+            if (remain.count() > 0) {
+                std::this_thread::sleep_for(remain);
             }
         }
     });
@@ -543,25 +570,14 @@ void SetActive(bool active, const FVector& currentWorldPos, float currentHp) {
             g_lastHp = -1.0f;
         }
         if (wasActive) {
-            if (Config::Get().blink.mode == 3) {
-                std::deque<QueuedPacket> toFlush;
-                {
-                    std::lock_guard<std::mutex> lk(g_queueMtx);
-                    g_capturing.store(false, std::memory_order_release);
-                    g_draining.store(false, std::memory_order_release);
-                    toFlush.swap(g_queue);
-                    g_queuedBytes = 0;
-                    g_queuedCount.store(0, std::memory_order_relaxed);
-                }
-                FlushQueuedPacketsOriginalAsync(std::move(toFlush));
-            } else if (Config::Get().blink.mode == 4) {
+            if (Config::Get().blink.mode == 4) {
                 // Lag Sync: scheduled packets drain themselves on their own timers — nothing to flush.
                 g_capturing.store(false, std::memory_order_release);
                 g_draining.store(false, std::memory_order_release);
             } else {
-                // Mode 2 (Stutter) uses paced strict-FIFO drain; Mode 0 (Pulse) & Mode 1 (Classic) burst-flush
-                bool useStutterDrain = (Config::Get().blink.mode == 2);
-                StartStrictFifoFlush(useStutterDrain);
+                // Every hold mode (Pulse / Classic / Stutter / Original) releases through the same
+                // capture-time paced strict-FIFO drain — no mode ever burst-dumps the backlog.
+                StartStrictFifoFlush();
             }
         } else {
             g_capturing.store(false, std::memory_order_release);
@@ -690,7 +706,7 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     if (cfg.mode == 0) {
         float pulseSec = cfg.pulseIntervalMs * 0.001f;
         if (pulseSec < 0.15f) pulseSec = 0.15f;
-        if (pulseSec > 1.80f) pulseSec = 1.80f;
+        if (pulseSec > 0.60f) pulseSec = 0.60f;
         bool hitDistCap = (cfg.maxDistanceM > 2.0f && movedM >= cfg.maxDistanceM);
         if (elapsed >= pulseSec || hitDistCap) {
             int gapMs = static_cast<int>(cfg.pulseGapMs);
@@ -703,17 +719,19 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
             }
             g_inPulseGap.store(true, std::memory_order_release);
             // Burst-flush this short micro-blink in strict FIFO order
-            StartStrictFifoFlush(false);
+            StartStrictFifoFlush();
         }
         return;
     }
 
-    // Mode 1 (Classic Hold) & Mode 3 (Original 4dd4813): auto-flush only on optional maxDurationSec.
-    // Original defaults to 4dd4813's 7.0s auto-flush when the slider is left at 0 (Unlimited).
+    // Mode 1 (Classic Hold) & Mode 3 (Original 4dd4813): auto-release at maxDurationSec,
+    // defaulting to a short safe cap and hard-clamped so a hold can never create a multi-second
+    // server-side lag. The release itself is paced by StartStrictFifoFlush (1.15x wall clock).
     if (cfg.mode == 1 || cfg.mode == 3) {
         float maxSec = cfg.maxDurationSec;
-        if (cfg.mode == 3 && maxSec <= 0.5f) maxSec = 7.0f;
-        if (maxSec > 0.5f && elapsed >= maxSec) {
+        if (maxSec <= 0.5f) maxSec = kSafeHoldSecOriginal;
+        if (maxSec > kMaxHoldSec) maxSec = kMaxHoldSec;
+        if (elapsed >= maxSec) {
             SetActive(false, currentWorldPos);
         }
         return;

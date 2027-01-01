@@ -150,11 +150,12 @@ struct BlinkConfig {
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
     bool cancelOnDamage = false;   // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
     int  mode = 3;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain), 3=Original (4dd4813, default), 4=Lag Sync (constant delay, no burst)
-    float maxDurationSec = 0.0f;   // Classic Hold: 0.0s = Unlimited; Original: 0.0s = 4dd4813 default 7.0s auto-flush; >0.5 = user timer
+    float maxDurationSec = 0.0f;   // 0.0s = per-mode safe default (Original/Classic 1.5s); hard-clamped to 2.0s (hold beyond that = multi-second server lag)
     float maxDistanceM = 6.0f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
-    float pulseIntervalMs = 280.0f;// Pulse mode: hold duration per micro-blink before auto-bursting (ms)
+    float pulseIntervalMs = 280.0f;// Pulse mode: hold duration per micro-blink before auto-releasing (clamped 150..600ms)
     float pulseGapMs = 280.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
-    float drainRatePps = 120.0f;   // Stutter mode: strictly ordered FIFO drain rate (packets/sec)
+    float drainRatePps = 120.0f;   // legacy: FIFO drain is now paced by packet capture timestamps (see releasePace)
+    float releasePace = 1.15f;     // paced release rate: client-seconds released per wall-second (clamped 1.05..1.20; 1.20 = 0.6s per 3s discrepancy budget)
     float syncDelayMs = 180.0f;    // Lag Sync mode: fixed per-packet delay (clamped 40..240ms, stays under MovementTimeDiscrepancyMaxTimeMargin 0.25s)
 };
 
@@ -184,6 +185,19 @@ struct HitMarkerConfig {
     float markerSize = 1.0f;       // Hit-marker X scale (0.6..2.0)
 };
 
+struct AutoHealConfig {
+    bool enabled = false;
+    float hpThreshold = 75.0f;
+    bool useBandage = true;
+    bool useFirstAid = true;
+    bool useMedkit = true;
+    bool usePills = true;
+    bool useDrink = true;
+    int minDelayMs = 150;
+    int maxDelayMs = 450;
+    int cooldownMs = 5000;
+};
+
 struct CheatConfig {
     bool menuOpen = false;
     bool hideRecording = true;
@@ -197,6 +211,7 @@ struct CheatConfig {
     BlinkConfig blink;
     BacktrackConfig backtrack;
     HitMarkerConfig hitmarker;
+    AutoHealConfig autoHeal;
 };
 
 inline CheatConfig& Get() {

@@ -14,6 +14,7 @@
 #include "../features/features.h"
 #include "../features/blink.h"
 #include "../features/backtrack.h"
+#include "../features/autoheal.h"
 #include "../features/skin_tables.h"
 #include "../../offsets.h"
 #include "../antiban/antiban.h"
@@ -1100,6 +1101,19 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Stun Grenade" sub:nil on:it.stun cb:^(BOOL v){ Config::Get().item.stun = v; }];
     y = [self addToggleRow:p y:y title:@"Molotov" sub:nil on:it.molotov cb:^(BOOL v){ Config::Get().item.molotov = v; }];
 
+    auto& ah = Config::Get().autoHeal;
+    y = [self addSectionHeader:p y:y title:@"Auto Heal"];
+    y = [self addToggleRow:p y:y title:@"Enable Auto Heal" sub:@"Use meds automatically when HP drops below threshold" on:ah.enabled cb:^(BOOL v){ Config::Get().autoHeal.enabled = v; }];
+    y = [self addSliderRow:p y:y title:@"HP Threshold" min:10 max:100 val:ah.hpThreshold fmt:@"%.0f%%" cb:^(float v){ Config::Get().autoHeal.hpThreshold = v; }];
+    y = [self addToggleRow:p y:y title:@"Med Kit" sub:@"601006" on:ah.useMedkit cb:^(BOOL v){ Config::Get().autoHeal.useMedkit = v; }];
+    y = [self addToggleRow:p y:y title:@"First Aid" sub:@"601005" on:ah.useFirstAid cb:^(BOOL v){ Config::Get().autoHeal.useFirstAid = v; }];
+    y = [self addToggleRow:p y:y title:@"Bandage" sub:@"601004" on:ah.useBandage cb:^(BOOL v){ Config::Get().autoHeal.useBandage = v; }];
+    y = [self addToggleRow:p y:y title:@"Energy Drink" sub:@"601001" on:ah.useDrink cb:^(BOOL v){ Config::Get().autoHeal.useDrink = v; }];
+    y = [self addToggleRow:p y:y title:@"Painkiller" sub:@"601003" on:ah.usePills cb:^(BOOL v){ Config::Get().autoHeal.usePills = v; }];
+    y = [self addSliderRow:p y:y title:@"Min Delay" min:0 max:1000 val:(float)ah.minDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().autoHeal.minDelayMs = (int)v; }];
+    y = [self addSliderRow:p y:y title:@"Max Delay" min:0 max:2000 val:(float)ah.maxDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().autoHeal.maxDelayMs = (int)v; }];
+    y = [self addSliderRow:p y:y title:@"Cooldown" min:1000 max:10000 val:(float)ah.cooldownMs fmt:@"%.0fms" cb:^(float v){ Config::Get().autoHeal.cooldownMs = (int)v; }];
+
     y = [self addSectionHeader:p y:y title:@"Vehicles"];
     y = [self addToggleRow:p y:y title:@"Draw Vehicles" sub:@"Show vehicle markers" on:it.drawVehicles cb:^(BOOL v){ Config::Get().item.drawVehicles = v; }];
     y = [self addSliderRow:p y:y title:@"Vehicle Distance" min:50 max:300 val:it.vehicleDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.vehicleDistance = v; }];
@@ -1459,11 +1473,11 @@ typedef void (^CycleBlock)(int idx);
     by = [self addSectionHeader:pBlink y:by title:@"Blink Mode & Strict FIFO Sync" accent:ColCyan()];
     by = [self addComboRow:pBlink y:by title:@"Blink Mode" opts:@[@"Pulse (Auto-Blink)", @"Classic (Hold & Burst)", @"Stutter (FIFO Drain)", @"Original (4dd4813)", @"Lag Sync (Constant Delay)"] idx:bl.mode cb:^(int i){ Config::Get().blink.mode = i; }];
     by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:350.0f max:1800.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:150.0f max:600.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Sync Gap" min:80.0f max:400.0f val:bl.pulseGapMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseGapMs = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Unlim; Original 7s)" min:0.0f max:30.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.5f) ? 0.0f : v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Safe Default 1.5s)" min:0.0f max:2.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.5f) ? 0.0f : v; }];
     by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:6.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Stutter Drain Rate" min:100.0f max:320.0f val:bl.drainRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.drainRatePps = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Release Pace (max 1.20x)" min:1.05f max:1.20f val:bl.releasePace fmt:@"%.2fx" cb:^(float v){ Config::Get().blink.releasePace = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Lag Sync Delay" min:40.0f max:240.0f val:bl.syncDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.syncDelayMs = v; }];
 
     // Compact usage note card
@@ -1474,7 +1488,7 @@ typedef void (^CycleBlock)(int idx);
     tipCard.layer.borderColor = ColBorder().CGColor;
     UILabel *tipLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 5.0f, cardW - 20.0f, 44.0f)];
     tipLbl.numberOfLines = 3;
-    tipLbl.text = @"Original (4dd4813, default): holds all game UDP & burst-flushes on release, 7s auto-flush, no fire auto-flush. Pulse: short auto micro-blinks. Classic/Stutter: ordered FIFO drain. Hold bubble (0.65s) to cancel.";
+    tipLbl.text = @"Original (4dd4813, default): holds all game UDP, auto-releases at 1.5s (hard cap 2.0s), no fire auto-flush. All hold modes release through one capture-time paced FIFO at 1.15x wall-clock (never a burst dump), keeping time discrepancy < 0.6s/3s and speed/path < 1.4x. Hold bubble (0.65s) to cancel.";
     tipLbl.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightRegular];
     tipLbl.textColor = ColTextSub();
     [tipCard addSubview:tipLbl];
@@ -1671,6 +1685,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                                  cfg.mem.ipadView || cfg.mem.hitX || cfg.mem.smallCrosshair ||
                                  cfg.mem.noWeaponShake || cfg.mem.fastChute ||
                                  cfg.backtrack.enabled;
+    AutoHeal::Tick(world, pc, localPawn);
     if (localPawn) {
         if (needAntibanZero) Antiban::TickUE4AntiCheat(world, pc, localPawn);
         Features::ApplyMemoryFeatures(world, pc, localPawn);

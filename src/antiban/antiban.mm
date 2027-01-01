@@ -49,6 +49,38 @@ bool HasBundleMarker(const char* name) {
     return stat(marker, &st) == 0;
 }
 
+// Remove anogs on-disk artifacts at dylib load, before anogs initialises.
+// anogs keeps its rollout state (mrpcs_abort.dat), config caches and abort
+// markers in the app container; stale copies survive a normal app quit and
+// are read back on the next launch. Runs from the dylib constructor (dyld
+// initializer), which precedes anogs/UE4 init in the main executable.
+static void CleanAnogsArtifactsEarly() {
+    static const char* const kArtifacts[] = {
+        "mrpcs_abort.dat", "tss_ano.dat", "attv4.dat", "atsv4.dat",
+        "bmc.dat", "comm.dat", "kvcache8.dat", "mdfg.dat",
+        "a64.dat", "a64.sig", "tmp.xx.dat", "tmp_tlc6.d", "cs_dl_only.dat",
+    };
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString*>* roots = [NSMutableArray array];
+    NSString* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (docs.length) [roots addObject:docs];
+    NSString* home = NSHomeDirectory();
+    if (home.length) {
+        [roots addObject:[home stringByAppendingPathComponent:@"Library/Caches"]];
+        [roots addObject:[home stringByAppendingPathComponent:@"Library/Application Support"]];
+    }
+    for (NSString* root in roots) {
+        for (NSString* item in [fm contentsOfDirectoryAtPath:root error:nil]) {
+            for (const char* n : kArtifacts) {
+                if ([item isEqualToString:[NSString stringWithUTF8String:n]]) {
+                    [fm removeItemAtPath:[root stringByAppendingPathComponent:item] error:nil];
+                    break;
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Zolo 112 anogs.__HOOK_DATA slot handlers
 // ============================================================================
@@ -543,6 +575,7 @@ void InitOnLoad() {
         g_skipAnogsSlots = HasBundleMarker("antiban_no_slots");
         g_skipRebinds    = HasBundleMarker("antiban_no_rebind");
         g_skipObjc       = HasBundleMarker("antiban_no_objc");
+        if (!HasBundleMarker("antiban_no_cleanup")) CleanAnogsArtifactsEarly();
         if (g_antibanOff) return;
         if (!g_skipAnogsSlots) ApplySafeAnogsPatches();
         PatchHiddenImageLoadCommands();

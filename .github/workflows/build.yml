@@ -33,6 +33,7 @@ jobs:
             src/features/features.mm \
             src/features/blink.cpp \
             src/features/backtrack.cpp \
+            src/features/autoheal.cpp \
             src/ui/overlay.mm \
             -o CustomCheat.dylib
           llvm-strip -x CustomCheat.dylib || true
