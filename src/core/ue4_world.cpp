@@ -79,7 +79,7 @@ uintptr_t GetLocalPawn(uintptr_t world) {
 
     // 1) Engine.Controller.K2_GetPawn()
     static uintptr_t fnGetPawn = 0;
-    if (!fnGetPawn) fnGetPawn = UE4Names::GetCachedFunction("Function Engine.Controller.K2_GetPawn");
+    if (!fnGetPawn || !UE4Names::IsLiveUFunction(fnGetPawn)) fnGetPawn = UE4Names::GetCachedFunction("Function Engine.Controller.K2_GetPawn");
     if (fnGetPawn) {
         uintptr_t pawnRet = 0;
         UE4Names::ProcessEvent(pc, fnGetPawn, &pawnRet);

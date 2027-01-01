@@ -12,6 +12,20 @@ static bool g_warmedUp = false;
 static std::unordered_map<std::string, uintptr_t> g_funcCache;
 static std::unordered_map<uintptr_t, std::string> g_classChainCache;
 static std::unordered_map<std::string, uint64_t> g_fnameCache;
+static uintptr_t g_uFunctionVtable = 0;
+
+// All UFunction instances share the UFunction class vtable. If a cached UFunction was
+// freed/reused (map change, package unload) its first word no longer matches, so skip it.
+bool IsLiveUFunction(uintptr_t fn) {
+    if (!Mem::IsValidPtr(fn)) return false;
+    uintptr_t vt = Mem::Read<uintptr_t>(fn);
+    if (!Mem::IsValidPtr(vt)) return false;
+    if (g_uFunctionVtable == 0) {
+        g_uFunctionVtable = vt;
+        return true;
+    }
+    return vt == g_uFunctionVtable;
+}
 
 uintptr_t GetGNamesArray() {
     if (Mem::IsValidPtr(g_gnames)) return g_gnames;
@@ -98,6 +112,7 @@ uintptr_t FindObject(const char* fullName) {
 
 void ProcessEvent(uintptr_t obj, uintptr_t func, void* params) {
     if (!Mem::IsValidPtr(obj) || !Mem::IsValidPtr(func)) return;
+    if (!IsLiveUFunction(func)) return;
     uintptr_t vtable = Mem::Read<uintptr_t>(obj);
     if (!Mem::IsValidPtr(vtable)) return;
     uintptr_t fnPtr = Mem::Read<uintptr_t>(vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t));
@@ -218,9 +233,15 @@ uintptr_t GetCachedFunction(const char* fullName) {
     if (!fullName) return 0;
     WarmupNameAndObjectCaches();
     auto it = g_funcCache.find(fullName);
-    if (it != g_funcCache.end() && it->second != 0) return it->second;
+    if (it != g_funcCache.end() && it->second != 0) {
+        if (IsLiveUFunction(it->second)) return it->second;
+        g_funcCache.erase(it);
+    }
     uintptr_t fn = FindObject(fullName);
-    if (fn != 0) g_funcCache[fullName] = fn;
+    if (fn != 0) {
+        IsLiveUFunction(fn);
+        g_funcCache[fullName] = fn;
+    }
     return fn;
 }
 
@@ -279,7 +300,7 @@ static uint64_t FindFNameByString(const char* str) {
 bool GetBoneWorldPos(uintptr_t character, const char* boneName, float outVec3[3]) {
     if (!Mem::IsValidPtr(character) || !boneName || !outVec3) return false;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraPlayerCharacter.GetBonePos");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraPlayerCharacter.GetBonePos");
     if (!s_fn) return false;
     uint64_t fname = FindFNameByString(boneName);
     if (!fname) return false;
@@ -300,7 +321,7 @@ bool GetBoneWorldPos(uintptr_t character, const char* boneName, float outVec3[3]
 bool GetActorWorldPos(uintptr_t actor, float outVec3[3]) {
     if (!Mem::IsValidPtr(actor) || !outVec3) return false;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Actor.K2_GetActorLocation");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function Engine.Actor.K2_GetActorLocation");
     if (s_fn) {
         struct { float x, y, z; } ret{};
         ProcessEvent(actor, s_fn, &ret);
@@ -319,7 +340,7 @@ bool GetActorWorldPos(uintptr_t actor, float outVec3[3]) {
 int32_t GetWeaponID(uintptr_t weapon) {
     if (!Mem::IsValidPtr(weapon)) return 0;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraShootWeapon.GetWeaponID");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraShootWeapon.GetWeaponID");
     if (s_fn) {
         int32_t retId = 0;
         ProcessEvent(weapon, s_fn, &retId);
@@ -332,7 +353,7 @@ int32_t GetWeaponID(uintptr_t weapon) {
 bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor) {
     if (!Mem::IsValidPtr(pc) || !Mem::IsValidPtr(targetActor)) return true;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Controller.LineOfSightTo");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function Engine.Controller.LineOfSightTo");
     if (!s_fn) return true;
     struct Params {
         uintptr_t Other;
@@ -350,7 +371,7 @@ bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor) {
 bool IsLocallyControlled(uintptr_t pawn) {
     if (!Mem::IsValidPtr(pawn)) return false;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Pawn.IsLocallyControlled");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function Engine.Pawn.IsLocallyControlled");
     if (!s_fn) return false;
     uint8_t ret = 0;
     ProcessEvent(pawn, s_fn, &ret);
@@ -360,7 +381,7 @@ bool IsLocallyControlled(uintptr_t pawn) {
 uintptr_t GetPawnController(uintptr_t pawn) {
     if (!Mem::IsValidPtr(pawn)) return 0;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Pawn.GetController");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function Engine.Pawn.GetController");
     if (!s_fn) return 0;
     uintptr_t ret = 0;
     ProcessEvent(pawn, s_fn, &ret);
@@ -370,7 +391,7 @@ uintptr_t GetPawnController(uintptr_t pawn) {
 bool IsSameTeamWithLocal(uintptr_t character) {
     if (!Mem::IsValidPtr(character)) return false;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraBaseCharacter.IsSameTeamWithLocal");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraBaseCharacter.IsSameTeamWithLocal");
     if (!s_fn) return false;
     uint8_t ret[16]{};
     ProcessEvent(character, s_fn, ret);
@@ -380,7 +401,7 @@ bool IsSameTeamWithLocal(uintptr_t character) {
 int32_t GetCharacterTeamID(uintptr_t character) {
     if (!Mem::IsValidPtr(character)) return -1;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function Gameplay.UAECharacter.GetTeamID");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function Gameplay.UAECharacter.GetTeamID");
     if (s_fn) {
         int32_t ret[4]{};
         ProcessEvent(character, s_fn, ret);
@@ -392,7 +413,7 @@ int32_t GetCharacterTeamID(uintptr_t character) {
 int32_t GetCharacterCampID(uintptr_t character) {
     if (!Mem::IsValidPtr(character)) return -1;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function Gameplay.UAECharacter.GetCampID");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function Gameplay.UAECharacter.GetCampID");
     if (s_fn) {
         int32_t ret[4]{};
         ProcessEvent(character, s_fn, ret);
@@ -404,7 +425,7 @@ int32_t GetCharacterCampID(uintptr_t character) {
 bool GetActorVelocity(uintptr_t actor, float outVel[3]) {
     if (!Mem::IsValidPtr(actor) || !outVel) return false;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function Engine.Actor.GetVelocity");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function Engine.Actor.GetVelocity");
     if (!s_fn) return false;
     struct { float x, y, z; } ret{};
     ProcessEvent(actor, s_fn, &ret);
@@ -415,7 +436,7 @@ bool GetActorVelocity(uintptr_t actor, float outVel[3]) {
 uintptr_t GetCurrentVehicle(uintptr_t character) {
     if (!Mem::IsValidPtr(character)) return 0;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraBaseCharacter.GetCurrentVehicle");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraBaseCharacter.GetCurrentVehicle");
     if (!s_fn) return 0;
     uintptr_t ret = 0;
     ProcessEvent(character, s_fn, &ret);
@@ -425,7 +446,7 @@ uintptr_t GetCurrentVehicle(uintptr_t character) {
 float GetWeaponBulletFireSpeed(uintptr_t weapon) {
     if (!Mem::IsValidPtr(weapon)) return 0.0f;
     static uintptr_t s_fn = 0;
-    if (!s_fn) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraShootWeapon.GetBulletFireSpeedFromEntity");
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraShootWeapon.GetBulletFireSpeedFromEntity");
     if (!s_fn) return 0.0f;
     float ret[4]{};
     ProcessEvent(weapon, s_fn, ret);
