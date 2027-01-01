@@ -35,6 +35,14 @@ struct PlayerSnapshot {
     float distanceMeters = 0.0f;
     char name[48] = {};
     char weaponName[32] = {};
+    // Loadout / combat state (refreshed ~2Hz per actor in CollectWorld)
+    uint8_t armorLv = 0;
+    uint8_t helmetLv = 0;
+    uint8_t bagLv = 0;
+    int16_t ammoClip = 0;
+    int16_t ammoMax = 0;
+    bool isReloading = false;
+    bool isADS = false;
     FVector worldPos;
     FVector velocity;
     FVector bones[B_COUNT];
@@ -69,7 +77,31 @@ struct WorldObjectSnapshot {
     FVector worldPos;
     FVector2D screenPos;
     bool onScreen = false;
+    // Grenade ESP (fuse countdown, blast ring, trajectory preview)
+    int32_t grenadeId = 0;
+    float fuseRemain = -1.0f;      // seconds to detonation at sampleTimeSec (-1 = unknown)
+    float fuseTotal = 0.0f;        // observed max fuse for expansion ratio
+    float blastRadiusCm = 0.0f;    // blast radius at detonation
+    double sampleTimeSec = 0.0;    // steady_clock seconds when fuseRemain was sampled
+    FVector velocity;
+    FVector landingPos;
+    bool landingValid = false;
+    int32_t trajCount = 0;
+    FVector trajPts[24];
 };
+
+// Damage feedback emitted by CollectWorld when an enemy's Health drops
+struct DamageEvent {
+    uintptr_t actor = 0;
+    FVector worldPos;
+    float amount = 0.0f;
+    bool killed = false;
+};
+
+// Events spawned during the most recent CollectWorld() call (cleared each call)
+const std::vector<DamageEvent>& GetDamageEvents();
+// Running kill confirm count for the current match (reset on level change)
+int32_t GetKillCount();
 
 uintptr_t GetGameBase();
 uintptr_t GetGWorld();

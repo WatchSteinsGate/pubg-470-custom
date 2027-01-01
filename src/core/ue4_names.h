@@ -32,6 +32,7 @@ uintptr_t GetCachedFunction(const char* fullName);
 bool GetBoneWorldPos(uintptr_t character, const char* boneName, float outVec3[3]);
 bool GetActorWorldPos(uintptr_t actor, float outVec3[3]);
 int32_t GetWeaponID(uintptr_t weapon);
+float GetGrenadeRemainingTime(uintptr_t actor);
 bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor);
 bool IsLocallyControlled(uintptr_t pawn);
 uintptr_t GetPawnController(uintptr_t pawn);

@@ -141,6 +141,8 @@ static bool SampleAtAge(const ActorHistory& h, Clock::time_point now, float ageM
     out.worldPos = older->worldPos + (newer->worldPos - older->worldPos) * t;
     out.chestPos = older->chestPos + (newer->chestPos - older->chestPos) * t;
     out.headPos = older->headPos + (newer->headPos - older->headPos) * t;
+    out.neckPos = older->neckPos + (newer->neckPos - older->neckPos) * t;
+    out.pelvisPos = older->pelvisPos + (newer->pelvisPos - older->pelvisPos) * t;
     out.visible = older->visible && newer->visible;
     return true;
 }
@@ -821,6 +823,9 @@ void Tick(uintptr_t world, uintptr_t localPawn,
             if (it == g_actorHist.end() || it->second.samples.Size() < 2) continue;
             auto& h = it->second;
 
+            // While the actor is pinned at its rewound position no new samples are pushed; anchor
+            // the age scan to the newest sample so the history window does not age out mid-hold.
+            Clock::time_point refNow = h.currentlyRewound ? h.samples.Back().ts : now;
             const bool coverRewind = !p.isVisible;
             ActorPosSample bestSmp{};
             float bestAgeMs = 0.0f;
@@ -829,7 +834,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
 
             for (float ageMs = kMinRewindAgeMs; ageMs <= maxAgeMs + 0.01f; ageMs += kAgeScanStepMs) {
                 ActorPosSample smp;
-                if (!SampleAtAge(h, now, ageMs, smp)) continue;
+                if (!SampleAtAge(h, refNow, ageMs, smp)) continue;
                 if (coverRewind && !smp.visible) continue;
                 // Must have actually moved at least 25cm from live pos, and stay within 1.85m
                 // server lag-compensation envelope so ShootVertify/ProjectileVertify never flags hit deltas.
@@ -928,6 +933,8 @@ void Tick(uintptr_t world, uintptr_t localPawn,
                     SetActorLocationFast(kv.first, kv.second.lastLivePos);
                 }
                 kv.second.currentlyRewound = false;
+                kv.second.restoredAt = now;
+                kv.second.restoredPos = kv.second.lastLivePos;
             }
         }
 
@@ -955,6 +962,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
     // Style 1: Smart Asymmetric Incoming UDP Delay (Pure Network, 0 Mem Writes)
     // ========================================================================
     RestoreAllRewoundActors();
+    g_btLockActor = 0;
     InitHooks();
 
     // Asymmetric Fix #1: Instant Flush On Damage!

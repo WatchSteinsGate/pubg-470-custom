@@ -91,6 +91,9 @@ namespace Offsets {
     constexpr uintptr_t Bullet_Ammo           = 0x658;  // int32
     constexpr uintptr_t ShootEntity_Crosshair = 0xD28;  // 2x float (8 bytes)
 
+    constexpr uintptr_t Grenade_ItemID        = 0x67C;  // STExtraGrenadeBase define ID (602001..602004)
+    constexpr float     Grenade_GravityZ      = 980.0f; // UE cm/s^2 fallback for trajectory preview
+
     constexpr uintptr_t PickUp_ItemID         = 0x758;  // PickUpWrapperActor item ID
     constexpr uintptr_t PickUp_ItemIDAlt      = 0x5FC;  // fallback item ID
     constexpr uintptr_t TombBox_Type          = 0x641;  // 7=LootBox, 1=Airdrop, 0=TombBox

@@ -12,11 +12,16 @@ struct PlayerEspConfig {
     bool name = true;
     bool distance = true;
     bool weapon = true;
+    bool armorLv = false;      // enemy helmet / vest / bag level badges
+    bool ammo = false;         // enemy magazine readout (clip / max)
+    bool reload = false;       // enemy reloading indicator
+    bool ads = false;          // enemy aiming-down-sights indicator
     bool skipBot = false;
     bool showTeammates = false;
     bool enemyCount = true;
     bool arrow360 = true;
     bool grenadeWarning = true;
+    bool grenadeTimer = false;      // fuse countdown + blast radius ring + trajectory/landing marker
     float arrowRadius = 120.0f;
     float espDistance = 300.0f;
 };
@@ -170,6 +175,15 @@ struct BacktrackConfig {
     float maxHoldSec = 1.4f;       // Smart Packet Delay: brief auto-flush cap to prevent server timeout
 };
 
+struct HitMarkerConfig {
+    bool enabled = false;          // Master toggle (default OFF)
+    bool damageNumbers = true;     // Floating damage number over the hit target
+    bool hitMarker = true;         // Crosshair hit-marker X flash
+    bool killConfirm = true;       // Kill confirm banner + kill counter
+    float durationMs = 1000.0f;    // Damage number lifetime (ms)
+    float markerSize = 1.0f;       // Hit-marker X scale (0.6..2.0)
+};
+
 struct CheatConfig {
     bool menuOpen = false;
     bool hideRecording = true;
@@ -182,6 +196,7 @@ struct CheatConfig {
     CustomTouchAimConfig custom;
     BlinkConfig blink;
     BacktrackConfig backtrack;
+    HitMarkerConfig hitmarker;
 };
 
 inline CheatConfig& Get() {

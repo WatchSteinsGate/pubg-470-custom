@@ -350,6 +350,32 @@ int32_t GetWeaponID(uintptr_t weapon) {
     return fallback;
 }
 
+float GetGrenadeRemainingTime(uintptr_t actor) {
+    if (!Mem::IsValidPtr(actor)) return -1.0f;
+    static uintptr_t s_fnBase = 0;
+    static uintptr_t s_fnElite = 0;
+    static bool s_resolved = false;
+    if (!s_resolved) {
+        s_resolved = true;
+        s_fnBase = GetCachedFunction("Function ShadowTrackerExtra.STExtraGrenadeBase.GetGrenadeRemainingTime");
+        s_fnElite = GetCachedFunction("Function ShadowTrackerExtra.EliteProjectile.GetRemainingTimeBeforeExplosion");
+    }
+    uintptr_t fn = 0;
+    if (IsActorA(actor, "STExtraGrenadeBase")) fn = s_fnBase;
+    else if (IsActorA(actor, "EliteProjectile")) fn = s_fnElite;
+    if (!fn) return -1.0f;
+    if (!IsLiveUFunction(fn)) {
+        s_resolved = false;
+        return -1.0f;
+    }
+    float ret[8]{};
+    ProcessEvent(actor, fn, ret);
+    for (int i = 0; i < 8; ++i) {
+        if (ret[i] > 0.01f && ret[i] < 30.0f) return ret[i];
+    }
+    return -1.0f;
+}
+
 bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor) {
     if (!Mem::IsValidPtr(pc) || !Mem::IsValidPtr(targetActor)) return true;
     static uintptr_t s_fn = 0;

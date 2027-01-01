@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <vector>
+#include <chrono>
 #include <unistd.h>
 #include "../core/config.h"
 #include "../core/ue4_world.h"
@@ -310,6 +311,7 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
 @property (nonatomic, strong) CAShapeLayer *aimFovLayer;
 @property (nonatomic, strong) CAShapeLayer *blinkLayer;
 @property (nonatomic, strong) CAShapeLayer *backtrackLayer;
+@property (nonatomic, strong) CAShapeLayer *hitMarkerLayer;
 @property (nonatomic, strong) UIView *menuPanel;
 @property (nonatomic, strong) UIButton *bubbleBtn;
 @property (nonatomic, strong) UIButton *blinkBtn;
@@ -382,6 +384,9 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
         _aimFovLayer    = [self makeShapeLayer:[UIColor colorWithRed:97/255.f green:124/255.f blue:255/255.f alpha:0.85f].CGColor width:1.1f];
         _blinkLayer     = [self makeShapeLayer:[UIColor colorWithRed:0.15f green:0.95f blue:1.00f alpha:0.92f].CGColor width:2.0f];
         _backtrackLayer = [self makeShapeLayer:[UIColor colorWithRed:0.74f green:0.44f blue:1.00f alpha:0.92f].CGColor width:1.5f];
+        _hitMarkerLayer = [self makeShapeLayer:[UIColor whiteColor].CGColor width:2.4f];
+        _hitMarkerLayer.lineCap = kCALineCapRound;
+        _hitMarkerLayer.opacity = 0.0f;
 
         _textPool = [NSMutableArray array];
         for (int i = 0; i < 128; ++i) {
@@ -1011,6 +1016,7 @@ typedef void (^CycleBlock)(int idx);
 
 - (void)populatePlayerTab:(UIScrollView *)p {
     auto& pl = Config::Get().player;
+    auto& hm = Config::Get().hitmarker;
     CGFloat y = 10.0f;
     y = [self addSectionHeader:p y:y title:@"Master & Rendering"];
     y = [self addToggleRow:p y:y title:@"ESP Players" sub:@"Master switch for player visuals" on:pl.enabled cb:^(BOOL v){ Config::Get().player.enabled = v; }];
@@ -1024,6 +1030,10 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Player Name" sub:@"Display name tag" on:pl.name cb:^(BOOL v){ Config::Get().player.name = v; }];
     y = [self addToggleRow:p y:y title:@"Player Distance" sub:@"Range readout in meters" on:pl.distance cb:^(BOOL v){ Config::Get().player.distance = v; }];
     y = [self addToggleRow:p y:y title:@"Player Weapon" sub:@"Equipped weapon label" on:pl.weapon cb:^(BOOL v){ Config::Get().player.weapon = v; }];
+    y = [self addToggleRow:p y:y title:@"Enemy Loadout" sub:@"Armor / helmet / bag level badges" on:pl.armorLv cb:^(BOOL v){ Config::Get().player.armorLv = v; }];
+    y = [self addToggleRow:p y:y title:@"Enemy Ammo" sub:@"Magazine readout (clip / max)" on:pl.ammo cb:^(BOOL v){ Config::Get().player.ammo = v; }];
+    y = [self addToggleRow:p y:y title:@"Enemy Reloading" sub:@"Reload state indicator" on:pl.reload cb:^(BOOL v){ Config::Get().player.reload = v; }];
+    y = [self addToggleRow:p y:y title:@"Enemy ADS" sub:@"Aiming-down-sights indicator" on:pl.ads cb:^(BOOL v){ Config::Get().player.ads = v; }];
     y = [self addToggleRow:p y:y title:@"Skip Bots" sub:@"Hide AI opponents" on:pl.skipBot cb:^(BOOL v){ Config::Get().player.skipBot = v; }];
     y = [self addToggleRow:p y:y title:@"Show Teammates" sub:@"Include squadmates on overlay" on:pl.showTeammates cb:^(BOOL v){ Config::Get().player.showTeammates = v; }];
 
@@ -1032,6 +1042,15 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Arrow 360" sub:@"Offscreen directional indicators" on:pl.arrow360 cb:^(BOOL v){ Config::Get().player.arrow360 = v; }];
     y = [self addSliderRow:p y:y title:@"Arrow Radius" min:80 max:320 val:pl.arrowRadius fmt:@"%.0fpx" cb:^(float v){ Config::Get().player.arrowRadius = v; }];
     y = [self addToggleRow:p y:y title:@"Grenade Warning" sub:@"Live projectile & blast warning" on:pl.grenadeWarning cb:^(BOOL v){ Config::Get().player.grenadeWarning = v; }];
+    y = [self addToggleRow:p y:y title:@"Grenade Timer & Ring" sub:@"Fuse countdown, blast radius ring, trajectory & landing marker" on:pl.grenadeTimer cb:^(BOOL v){ Config::Get().player.grenadeTimer = v; }];
+
+    y = [self addSectionHeader:p y:y title:@"Hit Feedback"];
+    y = [self addToggleRow:p y:y title:@"Hit Markers" sub:@"Master switch for hit feedback" on:hm.enabled cb:^(BOOL v){ Config::Get().hitmarker.enabled = v; }];
+    y = [self addToggleRow:p y:y title:@"Damage Numbers" sub:@"Floating damage readout on target" on:hm.damageNumbers cb:^(BOOL v){ Config::Get().hitmarker.damageNumbers = v; }];
+    y = [self addToggleRow:p y:y title:@"Hit Marker X" sub:@"Crosshair X flash on hit" on:hm.hitMarker cb:^(BOOL v){ Config::Get().hitmarker.hitMarker = v; }];
+    y = [self addToggleRow:p y:y title:@"Kill Confirm" sub:@"Kill banner + match counter" on:hm.killConfirm cb:^(BOOL v){ Config::Get().hitmarker.killConfirm = v; }];
+    y = [self addSliderRow:p y:y title:@"Damage Fade" min:400 max:2500 val:hm.durationMs fmt:@"%.0fms" cb:^(float v){ Config::Get().hitmarker.durationMs = v; }];
+    y = [self addSliderRow:p y:y title:@"Marker Size" min:0.6f max:2.0f val:hm.markerSize fmt:@"%.2fx" cb:^(float v){ Config::Get().hitmarker.markerSize = v; }];
     p.contentSize = CGSizeMake(p.bounds.size.width, y + 14.0f);
 }
 
@@ -1604,6 +1623,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _aimFovLayer.frame = b;
     _blinkLayer.frame = b;
     _backtrackLayer.frame = b;
+    _hitMarkerLayer.frame = b;
     _enemyCountLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 16.0f, 210.0f, 22.0f);
     if (_menuPanel) {
         CGFloat hw = _menuPanel.bounds.size.width * 0.5f;
@@ -1668,8 +1688,10 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     const bool needWorldCollect = cfg.player.enabled ||
                                   cfg.item.drawItem || cfg.item.drawTombBox ||
                                   cfg.item.drawAirdrop || cfg.item.drawVehicles ||
+                                  cfg.player.grenadeWarning || cfg.player.grenadeTimer ||
                                   cfg.aim.enabled || cfg.custom.enabled ||
                                   cfg.backtrack.enabled ||
+                                  cfg.hitmarker.enabled ||
                                   (Blink::IsActive() && cfg.blink.drawOriginMarker);
     bool hasWorld = needWorldCollect
         ? UE4::CollectWorld(W, H, _frameTick, players, objs, pCnt, bCnt, pov)
@@ -1677,6 +1699,34 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     if (!needWorldCollect) {
         players.clear();
         objs.clear();
+    }
+
+    // Hit feedback state: floating damage numbers, crosshair hit marker, kill confirm
+    struct HitFloat { FVector worldPos; float amount; uint32_t spawnTick; bool killed; };
+    static std::vector<HitFloat> s_hitFloats;
+    static uint32_t s_hitMarkerUntil = 0;
+    static uint32_t s_killConfirmUntil = 0;
+    static int32_t s_killConfirmCount = 0;
+    const uint32_t hitMarkerTicks = 14u;
+    const uint32_t killConfirmTicks = 72u;
+    if (hasWorld && cfg.hitmarker.enabled) {
+        for (const auto& ev : UE4::GetDamageEvents()) {
+            if (cfg.hitmarker.damageNumbers && ev.amount > 0.0f) {
+                s_hitFloats.push_back({ ev.worldPos, ev.amount, _frameTick, ev.killed });
+            }
+            if (ev.killed) {
+                s_hitMarkerUntil = _frameTick + hitMarkerTicks + 6u;
+                if (cfg.hitmarker.killConfirm) {
+                    s_killConfirmUntil = _frameTick + killConfirmTicks;
+                    s_killConfirmCount = UE4::GetKillCount();
+                }
+            } else {
+                s_hitMarkerUntil = _frameTick + hitMarkerTicks;
+            }
+        }
+    }
+    if (s_hitFloats.size() > 64) {
+        s_hitFloats.erase(s_hitFloats.begin(), s_hitFloats.begin() + (s_hitFloats.size() - 64));
     }
 
     // Update Dual-Mode Backtrack (Client Rewind 0ms Self-Lag / Smart Asymmetric UDP)
@@ -1720,6 +1770,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGMutablePathRef aimPath    = CGPathCreateMutable();
     CGMutablePathRef blinkPath  = CGPathCreateMutable();
     CGMutablePathRef btPath     = CGPathCreateMutable();
+    CGMutablePathRef hitPath    = CGPathCreateMutable();
 
     int lblIdx = 0;
     auto pushLabel = [&](float x, float y, float lw, float lh, NSString *text, UIColor *col) {
@@ -1824,15 +1875,79 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
             if (cfg.player.weapon && p.weaponName[0]) {
                 pushLabel(p.screenHead.X, topY + boxH + 2.0f, 110.0f, 12.0f, [NSString stringWithUTF8String:p.weaponName], [UIColor colorWithRed:1.0f green:0.82f blue:0.35f alpha:1.0f]);
             }
+            if (cfg.player.armorLv || cfg.player.ammo || cfg.player.reload || cfg.player.ads) {
+                NSMutableString *ks = [NSMutableString string];
+                if (cfg.player.armorLv) {
+                    if (p.helmetLv > 0) [ks appendFormat:@"H%d ", (int)p.helmetLv];
+                    if (p.armorLv > 0) [ks appendFormat:@"V%d ", (int)p.armorLv];
+                    if (p.bagLv > 0) [ks appendFormat:@"B%d ", (int)p.bagLv];
+                }
+                if (cfg.player.ammo && p.ammoMax > 0) [ks appendFormat:@"%d/%d ", (int)p.ammoClip, (int)p.ammoMax];
+                if (cfg.player.reload && p.isReloading) [ks appendString:@"RLD "];
+                if (cfg.player.ads && p.isADS) [ks appendString:@"ADS "];
+                if (ks.length > 0) {
+                    while ([ks hasSuffix:@" "]) [ks deleteCharactersInRange:NSMakeRange(ks.length - 1, 1)];
+                    float ksY = (cfg.player.weapon && p.weaponName[0]) ? (topY + boxH + 15.0f) : (topY + boxH + 2.0f);
+                    pushLabel(p.screenHead.X, ksY, 130.0f, 12.0f, ks, [UIColor colorWithRed:0.72f green:0.90f blue:1.0f alpha:1.0f]);
+                }
+            }
         }
     }
 
     if (hasWorld) {
         for (const auto& o : objs) {
             if (o.kind == UE4::OBJ_GRENADE) {
+                float fuseRemain = o.fuseRemain;
+                if (fuseRemain > 0.0f) {
+                    double nowSec = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                    fuseRemain -= static_cast<float>(nowSec - o.sampleTimeSec);
+                    if (fuseRemain < 0.0f) fuseRemain = 0.0f;
+                }
                 CGPathAddEllipseInRect(alertPath, nullptr, CGRectMake(o.screenPos.X - 10, o.screenPos.Y - 10, 20, 20));
-                pushLabel(o.screenPos.X, o.screenPos.Y - 22.0f, 110.0f, 13.0f,
-                          [NSString stringWithFormat:@"%s (%.0fm)", o.label, o.distanceMeters], [UIColor redColor]);
+                NSString *gLbl = (cfg.player.grenadeTimer && fuseRemain > 0.0f)
+                    ? [NSString stringWithFormat:@"%s %.1fs (%.0fm)", o.label, fuseRemain, o.distanceMeters]
+                    : [NSString stringWithFormat:@"%s (%.0fm)", o.label, o.distanceMeters];
+                pushLabel(o.screenPos.X, o.screenPos.Y - 22.0f, 130.0f, 13.0f, gLbl, [UIColor redColor]);
+
+                if (cfg.player.grenadeTimer && o.blastRadiusCm > 1.0f) {
+                    // Expanding blast-radius ring around the grenade (grows as the fuse burns down)
+                    float total = o.fuseTotal > 0.1f ? o.fuseTotal : 3.0f;
+                    float elapsed = (fuseRemain >= 0.0f) ? (total - fuseRemain) : total;
+                    float ratio = fmaxf(0.05f, fminf(1.0f, elapsed / total));
+                    float radius = o.blastRadiusCm * ratio;
+                    constexpr int kRingSeg = 24;
+                    constexpr float kTwoPi = 6.28318530718f;
+                    FVector2D prev{};
+                    bool prevOk = false;
+                    for (int i = 0; i <= kRingSeg; ++i) {
+                        float a = static_cast<float>(i) / static_cast<float>(kRingSeg) * kTwoPi;
+                        FVector wp = { o.worldPos.X + std::cosf(a) * radius, o.worldPos.Y + std::sinf(a) * radius, o.worldPos.Z };
+                        FVector2D sp{};
+                        bool ok = WorldToScreen(wp, pov, W, H, sp);
+                        if (ok && prevOk) AddLineSeg(alertPath, prev.X, prev.Y, sp.X, sp.Y);
+                        prev = sp;
+                        prevOk = ok;
+                    }
+                    // Predicted trajectory arc + landing marker
+                    if (o.landingValid && o.trajCount >= 2) {
+                        FVector2D prevT{};
+                        bool prevTOk = false;
+                        for (int i = 0; i < o.trajCount; ++i) {
+                            FVector2D ts{};
+                            bool ok = WorldToScreen(o.trajPts[i], pov, W, H, ts);
+                            if (ok && prevTOk) AddLineSeg(alertPath, prevT.X, prevT.Y, ts.X, ts.Y);
+                            prevT = ts;
+                            prevTOk = ok;
+                        }
+                        FVector2D landScr{};
+                        if (WorldToScreen(o.landingPos, pov, W, H, landScr)) {
+                            AddLineSeg(alertPath, landScr.X - 8.0f, landScr.Y, landScr.X + 8.0f, landScr.Y);
+                            AddLineSeg(alertPath, landScr.X, landScr.Y - 8.0f, landScr.X, landScr.Y + 8.0f);
+                            pushLabel(landScr.X, landScr.Y + 8.0f, 80.0f, 12.0f, @"LAND",
+                                      [UIColor colorWithRed:1.0f green:0.55f blue:0.20f alpha:1.0f]);
+                        }
+                    }
+                }
             } else {
                 UIColor *oc = [UIColor colorWithRed:((o.colorHex >> 16) & 0xFF) / 255.f
                                               green:((o.colorHex >> 8) & 0xFF) / 255.f
@@ -1938,6 +2053,60 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
     }
 
+    // Hit feedback: floating damage numbers, crosshair hit marker, kill confirm
+    CGFloat hitMarkerOpacity = 0.0f;
+    UIColor *hitMarkerColor = [UIColor whiteColor];
+    if (cfg.hitmarker.enabled) {
+        uint32_t durTicks = (uint32_t)fmaxf(12.0f, fminf(240.0f, cfg.hitmarker.durationMs * 0.06f));
+        for (size_t i = 0; i < s_hitFloats.size(); ) {
+            const HitFloat& hf = s_hitFloats[i];
+            uint32_t age = _frameTick - hf.spawnTick;
+            if (age >= durTicks) {
+                s_hitFloats[i] = s_hitFloats.back();
+                s_hitFloats.pop_back();
+                continue;
+            }
+            FVector2D sp{};
+            if (WorldToScreen(hf.worldPos, pov, W, H, sp)) {
+                float t = (float)age / (float)durTicks;
+                float alpha = (t < 0.65f) ? 1.0f : fmaxf(0.0f, 1.0f - (t - 0.65f) / 0.35f);
+                UIColor *col = hf.killed
+                    ? [UIColor colorWithRed:1.0f green:0.30f blue:0.26f alpha:alpha]
+                    : [UIColor colorWithRed:1.0f green:0.93f blue:0.55f alpha:alpha];
+                NSString *txt = hf.killed ? [NSString stringWithFormat:@"%.0f  KILL", hf.amount]
+                                          : [NSString stringWithFormat:@"%.0f", hf.amount];
+                pushLabel(sp.X, sp.Y - 18.0f - t * 42.0f, 74.0f, 14.0f, txt, col);
+            }
+            ++i;
+        }
+        if (cfg.hitmarker.hitMarker && s_hitMarkerUntil > _frameTick) {
+            uint32_t rem = s_hitMarkerUntil - _frameTick;
+            float t = 1.0f - fminf(1.0f, (float)rem / (float)(hitMarkerTicks + 6u));
+            float ms = cfg.hitmarker.markerSize;
+            float gap = (5.0f + t * 4.0f) * ms;
+            float len = (10.0f - t * 4.0f) * ms;
+            float cx = W * 0.5f, cy = H * 0.5f;
+            for (int q = 0; q < 4; ++q) {
+                float sx = (q == 0 || q == 2) ? -1.0f : 1.0f;
+                float sy = (q < 2) ? -1.0f : 1.0f;
+                AddLineSeg(hitPath, cx + sx * gap, cy + sy * gap,
+                           cx + sx * (gap + len), cy + sy * (gap + len));
+            }
+            hitMarkerOpacity = fmaxf(0.0f, 1.0f - t * t);
+            if (s_killConfirmUntil > _frameTick) {
+                hitMarkerColor = [UIColor colorWithRed:1.0f green:0.26f blue:0.22f alpha:1.0f];
+            }
+        }
+        if (cfg.hitmarker.killConfirm && s_killConfirmUntil > _frameTick) {
+            uint32_t rem = s_killConfirmUntil - _frameTick;
+            float t = 1.0f - (float)rem / (float)killConfirmTicks;
+            float alpha = (t < 0.6f) ? 1.0f : fmaxf(0.0f, 1.0f - (t - 0.6f) / 0.4f);
+            pushLabel(W * 0.5f, H * 0.5f + 42.0f + t * 10.0f, 150.0f, 15.0f,
+                      [NSString stringWithFormat:@"KILL CONFIRMED  x%d", s_killConfirmCount],
+                      [UIColor colorWithRed:1.0f green:0.30f blue:0.26f alpha:alpha]);
+        }
+    }
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (int i = lblIdx; i < _prevLblCount && i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
@@ -1952,6 +2121,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _aimFovLayer.path    = aimPath;
     _blinkLayer.path     = blinkPath;
     _backtrackLayer.path = btPath;
+    _hitMarkerLayer.path = hitPath;
+    _hitMarkerLayer.opacity = hitMarkerOpacity;
+    _hitMarkerLayer.strokeColor = hitMarkerColor.CGColor;
 
     _enemyCountLabel.hidden = !(cfg.player.enabled && cfg.player.enemyCount);
     if (!_enemyCountLabel.hidden) {
@@ -1977,6 +2149,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGPathRelease(aimPath);
     CGPathRelease(blinkPath);
     CGPathRelease(btPath);
+    CGPathRelease(hitPath);
 }
 
 @end

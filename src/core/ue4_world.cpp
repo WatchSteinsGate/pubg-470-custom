@@ -372,7 +372,10 @@ static CachedActorType ClassifyActor(uintptr_t actor) {
         t = CA_TOMBBOX;
     } else if (UE4Names::IsActorA(actor, "AirDrop")) {
         t = CA_AIRDROP;
-    } else if (UE4Names::IsActorA(actor, "STExtraGrenadeBase")) {
+    } else if (UE4Names::IsActorA(actor, "STExtraGrenadeBase") ||
+               UE4Names::IsActorA(actor, "EliteProjectile") ||
+               UE4Names::IsActorA(actor, "VNToxicGrenade") ||
+               UE4Names::IsActorA(actor, "BounceExplosionProjectileBullet")) {
         t = CA_GRENADE;
     }
     if (g_clsTypeCache.size() > 4096) g_clsTypeCache.clear();
@@ -381,7 +384,57 @@ static CachedActorType ClassifyActor(uintptr_t actor) {
 }
 
 static std::vector<WorldObjectSnapshot> g_cachedWorldObjs;
+static std::unordered_map<uintptr_t, float> g_grenadeFuseMax;
 static uintptr_t g_lastLevel = 0;
+
+static double GrenadeNowSec() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static float GrenadeBlastRadiusCm(int32_t gid) {
+    switch (gid) {
+        case 602004: return 500.0f; // Frag
+        case 602001: return 800.0f; // Stun
+        case 602002: return 600.0f; // Smoke
+        case 602003: return 300.0f; // Molotov
+        default: return 400.0f;
+    }
+}
+
+static void BuildGrenadeTrajectory(WorldObjectSnapshot& obj, uintptr_t localPawn, float remainingSec) {
+    obj.blastRadiusCm = GrenadeBlastRadiusCm(obj.grenadeId);
+    float vel[3]{};
+    if (!UE4Names::GetActorVelocity(obj.actor, vel)) return;
+    obj.velocity = { vel[0], vel[1], vel[2] };
+    float vmag = std::sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+    if (vmag < 120.0f) return;
+    float groundZ = obj.worldPos.Z;
+    float lp[3]{};
+    if (localPawn && UE4Names::GetActorWorldPos(localPawn, lp) && lp[2] < groundZ) groundZ = lp[2];
+    float tMax = (remainingSec > 0.05f && remainingSec < 30.0f) ? remainingSec : 5.0f;
+    float dt = tMax / 22.0f;
+    if (dt < 0.03f) dt = 0.03f;
+    if (dt > 0.2f) dt = 0.2f;
+    FVector p = obj.worldPos;
+    FVector v = obj.velocity;
+    obj.trajPts[0] = p;
+    obj.trajCount = 1;
+    obj.landingPos = p;
+    obj.landingValid = true;
+    for (float t = 0.0f; t < tMax && obj.trajCount < 24; t += dt) {
+        v.Z -= Offsets::Grenade_GravityZ * dt;
+        p = p + v * dt;
+        if (p.Z <= groundZ) {
+            p.Z = groundZ;
+            obj.trajPts[obj.trajCount++] = p;
+            obj.landingPos = p;
+            return;
+        }
+        obj.trajPts[obj.trajCount++] = p;
+        obj.landingPos = p;
+    }
+}
+
 struct ActorTeamCache {
     uint32_t tick = 0;
     int32_t teamId = -1;
@@ -403,6 +456,96 @@ struct ActorVelTrack {
     bool hasPrev = false;
 };
 static std::unordered_map<uintptr_t, ActorVelTrack> g_velTrack;
+
+// Per-target health tracking for hit markers / damage numbers.
+struct ActorHitTrack {
+    float lastHealth = -1.0f;
+    FVector lastPos{};
+    uint32_t tick = 0;
+    bool deadCounted = false;
+};
+static std::unordered_map<uintptr_t, ActorHitTrack> g_hitTrack;
+static std::vector<DamageEvent> g_damageEvents;
+static int32_t g_killCount = 0;
+static constexpr uint32_t kHitTrackStaleFrames = 90u;
+
+struct ActorLoadoutCache {
+    uint32_t tick = 0;
+    uint8_t armorLv = 0;
+    uint8_t helmetLv = 0;
+    uint8_t bagLv = 0;
+    int16_t ammoClip = 0;
+    int16_t ammoMax = 0;
+    bool isReloading = false;
+    bool isADS = false;
+};
+static std::unordered_map<uintptr_t, ActorLoadoutCache> g_loadoutCache;
+
+// 501xxx = backpack, 502xxx = helmet, 503xxx = vest (same ID families used by FilterAndLabelItem),
+// plus the 15xxxxxxxx skinned variants (1501.. bag, 1502.. helmet, 1503.. vest).
+static int GearKindFromId(int32_t id) {
+    if (id >= 501001 && id <= 501999) return 1;
+    if (id >= 502001 && id <= 502999) return 2;
+    if (id >= 503001 && id <= 503999) return 3;
+    if (id >= 1501001001 && id <= 1501999999) return 1;
+    if (id >= 1502001001 && id <= 1502999999) return 2;
+    if (id >= 1503001001 && id <= 1503999999) return 3;
+    return 0;
+}
+
+// Every gear family repeats Lv1..Lv3, so the last two ID digits give the tier (xx3 / xx6 => Lv3).
+static uint8_t GearLevelFromId(int32_t id) {
+    int32_t tail = id % 100;
+    if (tail <= 0) return 0;
+    int32_t lv = tail % 3;
+    return static_cast<uint8_t>(lv == 0 ? 3 : lv);
+}
+
+static void RefreshActorsLoadout(uintptr_t actor, ActorLoadoutCache& lc) {
+    lc.armorLv = 0;
+    lc.helmetLv = 0;
+    lc.bagLv = 0;
+    lc.ammoClip = 0;
+    lc.ammoMax = 0;
+    lc.isReloading = false;
+    lc.isADS = false;
+
+    uintptr_t avatar = Mem::Read<uintptr_t>(actor + Offsets::Char_AvatarComp2);
+    if (Mem::IsValidPtr(avatar)) {
+        uintptr_t slots = Mem::Read<uintptr_t>(avatar + Offsets::AvatarComp2_SlotsData);
+        int32_t cnt = Mem::Read<int32_t>(avatar + Offsets::AvatarComp2_SlotsCnt);
+        if (Mem::IsValidPtr(slots) && cnt > 0 && cnt <= 64) {
+            for (int32_t i = 0; i < cnt; ++i) {
+                uintptr_t slot = slots + static_cast<uintptr_t>(i) * Offsets::AvatarComp2_SlotStride;
+                int32_t itemId = Mem::Read<int32_t>(slot + 0x0);
+                int kind = GearKindFromId(itemId);
+                if (kind == 0) continue;
+                uint8_t lv = GearLevelFromId(itemId);
+                if (lv == 0) continue;
+                if (kind == 1) { if (lv > lc.bagLv) lc.bagLv = lv; }
+                else if (kind == 2) { if (lv > lc.helmetLv) lc.helmetLv = lv; }
+                else if (lv > lc.armorLv) lc.armorLv = lv;
+            }
+        }
+    }
+
+    uintptr_t wMgr = Mem::Read<uintptr_t>(actor + Offsets::Char_WeaponMgr);
+    uintptr_t wpn = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
+    if (Mem::IsValidPtr(wpn)) {
+        int32_t clip = Mem::Read<int32_t>(wpn + 0x1038);
+        int32_t maxClip = Mem::Read<int32_t>(wpn + 0x1050);
+        if (clip < 0 || clip > 999) clip = 0;
+        if (maxClip <= 0 || maxClip > 999) maxClip = 0;
+        lc.ammoClip = static_cast<int16_t>(clip);
+        lc.ammoMax = static_cast<int16_t>(maxClip);
+        uintptr_t shootEnt = Mem::Read<uintptr_t>(wpn + Offsets::Weapon_ShootEntity);
+        if (!Mem::IsValidPtr(shootEnt)) shootEnt = Mem::Read<uintptr_t>(wpn + Offsets::Weapon_ShootEntityAlt);
+        if (Mem::IsValidPtr(shootEnt)) {
+            lc.isReloading = (Mem::Read<uint8_t>(shootEnt + 0xD51) & 1) != 0;
+        }
+    }
+    lc.isADS = ((Mem::Read<uint8_t>(actor + 0x5D4) & 1) != 0) || (Mem::Read<uint8_t>(actor + 0x114C) != 0);
+}
 
 static void ComputeOffscreenArrow(const FVector& worldPos, const FMinimalViewInfo& pov,
     float screenW, float screenH, float radiusCfg, FVector2D& outPos, float& outYawDeg)
@@ -434,6 +577,7 @@ bool CollectWorld(
     outObjects.clear();
     outPlayerCount = 0;
     outBotCount = 0;
+    g_damageEvents.clear();
 
     uintptr_t world = GetGWorld();
     if (!world) return false;
@@ -457,17 +601,25 @@ bool CollectWorld(
     uintptr_t level = Mem::Read<uintptr_t>(world + Offsets::UWorld_PersistentLevel);
     if (level != g_lastLevel) {
         g_cachedWorldObjs.clear();
+        g_grenadeFuseMax.clear();
         g_teamCache.clear();
         g_visCache.clear();
         g_velTrack.clear();
+        g_loadoutCache.clear();
+        g_hitTrack.clear();
+        g_damageEvents.clear();
+        g_killCount = 0;
         g_lastLevel = level;
     }
+    if (g_grenadeFuseMax.size() > 64) g_grenadeFuseMax.clear();
     if (g_teamCache.size() > 256) g_teamCache.clear();
     if (g_visCache.size() > 256) g_visCache.clear();
     if (g_velTrack.size() > 256) g_velTrack.clear();
+    if (g_loadoutCache.size() > 256) g_loadoutCache.clear();
+    if (g_hitTrack.size() > 512) g_hitTrack.clear();
 
     bool rescanSlowObjs = ((frameTick & 7u) == 0u);
-    bool wantSlowScan = rescanSlowObjs && (cfg.item.drawItem || cfg.item.drawVehicles || cfg.item.drawTombBox || cfg.item.drawAirdrop || cfg.player.grenadeWarning);
+    bool wantSlowScan = rescanSlowObjs && (cfg.item.drawItem || cfg.item.drawVehicles || cfg.item.drawTombBox || cfg.item.drawAirdrop || cfg.player.grenadeWarning || cfg.player.grenadeTimer);
     if (rescanSlowObjs) g_cachedWorldObjs.clear();
 
     std::vector<uintptr_t> actors;
@@ -487,7 +639,24 @@ bool CollectWorld(
 
         CachedActorType ctype = ClassifyActor(actor);
         if (ctype == CA_PLAYER) {
-            if (Mem::Read<uint8_t>(actor + Offsets::Char_bDead) & 1) continue;
+            if (Mem::Read<uint8_t>(actor + Offsets::Char_bDead) & 1) {
+                auto it = g_hitTrack.find(actor);
+                if (it != g_hitTrack.end()) {
+                    ActorHitTrack& ht = it->second;
+                    if (!ht.deadCounted && ht.lastHealth > 0.0f && (frameTick - ht.tick) <= 4u) {
+                        DamageEvent ev;
+                        ev.actor = actor;
+                        ev.worldPos = ht.lastPos;
+                        ev.amount = ht.lastHealth;
+                        ev.killed = true;
+                        g_damageEvents.push_back(ev);
+                        g_killCount++;
+                    }
+                    ht.deadCounted = true;
+                    ht.tick = 0;
+                }
+                continue;
+            }
             // Smart self-exclude: authoritative UE4 Pawn ownership checks (never hides nearby enemies)
             if (UE4Names::IsLocallyControlled(actor)) continue;
             if (UE4Names::GetPawnController(actor) == pc) continue;
@@ -527,6 +696,34 @@ bool CollectWorld(
             snap.isBot = (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_0) != 0) ||
                          (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_1) != 0) ||
                          (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_2) != 0);
+
+            // Hit feedback: track per-target health and emit a DamageEvent on a drop
+            if (!isTeammate) {
+                auto& ht = g_hitTrack[actor];
+                FVector hitPos = { actorPos.X, actorPos.Y, actorPos.Z + 62.0f };
+                if (ht.tick != 0 && ht.lastHealth >= 0.0f) {
+                    float dmg = ht.lastHealth - hp;
+                    if ((frameTick - ht.tick) <= 8u && dmg > 0.5f) {
+                        DamageEvent ev;
+                        ev.actor = actor;
+                        ev.worldPos = hitPos;
+                        ev.amount = dmg;
+                        bool killed = (hp <= 0.0f);
+                        ev.killed = killed && !ht.deadCounted;
+                        if (ev.killed) {
+                            g_killCount++;
+                            ht.deadCounted = true;
+                        }
+                        g_damageEvents.push_back(ev);
+                    }
+                } else {
+                    ht.deadCounted = false;
+                }
+                if (hp > 0.0f) ht.deadCounted = false;
+                ht.lastHealth = hp;
+                ht.lastPos = hitPos;
+                ht.tick = frameTick ? frameTick : 1;
+            }
             if (cfg.player.skipBot && snap.isBot && !btOn) continue;
 
             snap.worldPos = actorPos;
@@ -545,6 +742,22 @@ bool CollectWorld(
                 uintptr_t cw = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
                 int32_t wid = cw ? UE4Names::GetWeaponID(cw) : 0;
                 if (const char* wn = LookupWeaponName(wid)) std::snprintf(snap.weaponName, sizeof(snap.weaponName), "%s", wn);
+            }
+
+            if (cfg.player.armorLv || cfg.player.ammo || cfg.player.reload || cfg.player.ads) {
+                auto& lc = g_loadoutCache[actor];
+                uint32_t stagger = static_cast<uint32_t>((actor >> 7) & 15u);
+                if (lc.tick == 0 || (frameTick - lc.tick) >= (30u + stagger)) {
+                    lc.tick = frameTick ? frameTick : 1;
+                    RefreshActorsLoadout(actor, lc);
+                }
+                snap.armorLv = lc.armorLv;
+                snap.helmetLv = lc.helmetLv;
+                snap.bagLv = lc.bagLv;
+                snap.ammoClip = lc.ammoClip;
+                snap.ammoMax = lc.ammoMax;
+                snap.isReloading = lc.isReloading;
+                snap.isADS = lc.isADS;
             }
 
             FVector rawVel{};
@@ -732,13 +945,30 @@ bool CollectWorld(
                 std::snprintf(obj.label, sizeof(obj.label), "Airdrop");
                 obj.kind = OBJ_AIRDROP; obj.colorHex = 0xFFFF7043;
                 g_cachedWorldObjs.push_back(obj);
-            } else if (ctype == CA_GRENADE && cfg.player.grenadeWarning && obj.distanceMeters <= 50.0f) {
-                int32_t gid = Mem::Read<int32_t>(actor + 0x67C);
+            } else if (ctype == CA_GRENADE && (cfg.player.grenadeWarning || cfg.player.grenadeTimer) && obj.distanceMeters <= 50.0f) {
+                int32_t gid = Mem::Read<int32_t>(actor + Offsets::Grenade_ItemID);
                 std::snprintf(obj.label, sizeof(obj.label), "%s", gid == 602002 ? "Smoke" : (gid == 602001 ? "Stun" : (gid == 602003 ? "Molotov" : "Boom!")));
                 obj.kind = OBJ_GRENADE; obj.colorHex = 0xFFFF3B30;
+                obj.grenadeId = gid;
+                if (cfg.player.grenadeTimer) {
+                    obj.sampleTimeSec = GrenadeNowSec();
+                    float remain = UE4Names::GetGrenadeRemainingTime(actor);
+                    if (remain > 0.0f) {
+                        float& mx = g_grenadeFuseMax[actor];
+                        if (remain > mx) mx = remain;
+                        obj.fuseRemain = remain;
+                        obj.fuseTotal = mx;
+                    }
+                    BuildGrenadeTrajectory(obj, localPawn, remain);
+                }
                 g_cachedWorldObjs.push_back(obj);
             }
         }
+    }
+
+    for (auto it = g_hitTrack.begin(); it != g_hitTrack.end(); ) {
+        if ((frameTick - it->second.tick) > kHitTrackStaleFrames) it = g_hitTrack.erase(it);
+        else ++it;
     }
 
     for (auto obj : g_cachedWorldObjs) {
@@ -748,5 +978,8 @@ bool CollectWorld(
     }
     return true;
 }
+
+const std::vector<DamageEvent>& GetDamageEvents() { return g_damageEvents; }
+int32_t GetKillCount() { return g_killCount; }
 
 } // namespace UE4
