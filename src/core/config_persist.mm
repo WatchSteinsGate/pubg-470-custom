@@ -97,7 +97,7 @@ void SavePersisted() {
         CheatConfig &c = Get();
         NSMutableDictionary *d = [NSMutableDictionary dictionary];
 
-        SB(hideRecording, hideRecording);
+        SaveB(d, @"hideRecording", c.hideRecording);
 
         SB(player, enabled); SB(player, line); SB(player, box); SB(player, bone);
         SB(player, health); SB(player, name); SB(player, distance); SB(player, weapon);
@@ -178,7 +178,7 @@ void LoadPersisted() {
         if (!d) return;
         CheatConfig &c = Get();
 
-        LB(hideRecording, hideRecording);
+        c.hideRecording = LoadB(d, @"hideRecording", c.hideRecording);
 
         LB(player, enabled); LB(player, line); LB(player, box); LB(player, bone);
         LB(player, health); LB(player, name); LB(player, distance); LB(player, weapon);
