@@ -133,11 +133,30 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
             Offsets::ShootEnt_ShotGunCenterPerc, Offsets::ShootEnt_ShotGunVSpread,
             Offsets::ShootEnt_ShotGunHSpread, Offsets::ShootEnt_VehDevAngle,
         };
-        for (uintptr_t off : kRecoilFactors) {
+        constexpr int kNumRecoilFactors = static_cast<int>(sizeof(kRecoilFactors) / sizeof(kRecoilFactors[0]));
+        static uintptr_t s_lastShootEnt = 0;
+        static float s_base[kNumRecoilFactors] = {};
+        static float s_written[kNumRecoilFactors] = {};
+        float strength = mem.noRecoilStrength;
+        if (strength < 0.0f) strength = 0.0f;
+        if (strength > 1.0f) strength = 1.0f;
+        float keep = 1.0f - strength;
+        if (s_lastShootEnt != shootEnt) {
+            s_lastShootEnt = shootEnt;
+            std::memset(s_base, 0, sizeof(s_base));
+            std::memset(s_written, 0, sizeof(s_written));
+        }
+        for (int i = 0; i < kNumRecoilFactors; ++i) {
+            uintptr_t off = kRecoilFactors[i];
             float v = Mem::Read<float>(shootEnt + off);
-            if (std::isfinite(v) && v != 0.0f && v > -4.0f && v < 4.0f) {
-                WriteIfChanged<float>(shootEnt + off, 0.0f);
+            if (!std::isfinite(v) || v == 0.0f || v <= -4.0f || v >= 4.0f) continue;
+            if (s_base[i] == 0.0f) {
+                s_base[i] = v;
+            } else if (std::fabsf(v - s_written[i]) > 0.02f && std::fabsf(v - s_base[i]) > 0.02f) {
+                s_base[i] = v;
             }
+            s_written[i] = s_base[i] * keep;
+            WriteIfChanged<float>(shootEnt + off, s_written[i]);
         }
     }
 

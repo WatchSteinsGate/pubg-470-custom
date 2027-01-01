@@ -90,11 +90,11 @@ struct ZoloAimConfig {
     bool shotgunAim = false;
     bool drawTargetLine = false;
     bool drawFov = false;
-    int targetBone = 0;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
+    int targetBone = 1;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
     int triggerMode = 0;      // 0=Fire, 1=ADS, 2=Fire or ADS, 3=Always
-    float aimDistance = 150.0f;
-    float fov = 75.0f;
-    float aimSpeed = 4.0f;
+    float aimDistance = 90.0f;
+    float fov = 32.0f;
+    float aimSpeed = 8.0f;
     bool distRecoilComp = false;
     float recoilValue = 1.0f;
     bool macroRecoil = false;
@@ -107,7 +107,8 @@ struct ZoloMemoryConfig {
     bool hitX = false;
     bool smallCrosshair = false; // "Tâm Cộng" (memory weapon crosshair tighten)
     bool noWeaponShake = false;
-    bool noRecoil = false;       // zero recoil/spread multiplier factors on local weapon entity
+    bool noRecoil = false;       // scale recoil/spread multiplier factors on local weapon entity
+    float noRecoilStrength = 0.55f; // fraction removed (0 = off, 1 = full zero); 0.55 keeps ~45% recoil
     bool fastChute = false;
 };
 
@@ -136,37 +137,37 @@ struct CustomTouchAimConfig {
     bool ignoreBots = false;
     bool ignoreKnock = true;
     bool checkVisible = true;
-    int targetBone = 0;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
+    int targetBone = 1;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
     int targetPriority = 0;   // 0=Crosshair (FOV), 1=Closest Distance, 2=Lowest Health, 3=Smart (Hybrid)
-    int triggerMode = 2;      // 0=Fire Only, 1=ADS Only, 2=Fire or ADS, 3=Camera Touch, 4=Always
+    int triggerMode = 0;      // 0=Fire Only, 1=ADS Only, 2=Fire or ADS, 3=Camera Touch, 4=Always
     int touchZone = 0;        // 0=Right Half, 1=Full Screen
-    float fovRadius = 95.0f;  // px
-    float maxDistance = 200.0f;
+    float fovRadius = 42.0f;  // px
+    float maxDistance = 90.0f;
     float xSpeed = 1.0f;
     float ySpeed = 1.0f;
-    float smooth = 5.5f;      // 1.5..15.0
-    float maxStepPx = 18.0f;  // 2..35 px/frame
+    float smooth = 7.5f;      // 1.5..15.0
+    float maxStepPx = 7.0f;   // 2..35 px/frame
     float recoilPull = 0.0f;  // 0..8 px/frame while firing
-    float predScale = 0.75f;  // 0..1.5 velocity prediction
+    float predScale = 0.55f;  // 0..1.5 velocity prediction
     float deadzone = 2.0f;    // 0..10 px
     bool humanize = true;     // ramp + organic curve + bone scatter
     bool autoCalib = true;    // closed-loop per-scope sensitivity gain
     bool longRangeAssist = true; // auto long-range aim: Neck/Chest shift + full ballistic lead + bullet drop + tighter lock
-    float switchDelayMs = 180.0f; // 0..400 ms cooldown after target loss
+    float switchDelayMs = 300.0f; // 0..400 ms cooldown after target loss
 };
 
 struct BlinkConfig {
     bool showBubble = false;       // shows floating Blink bubble on screen (OFF by default)
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
-    bool cancelOnDamage = false;   // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
+    bool cancelOnDamage = true;    // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
     int  mode = 3;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain), 3=Original (4dd4813, default), 4=Lag Sync (constant delay, no burst)
-    float maxDurationSec = 0.0f;   // 0.0s = per-mode safe default (Original/Classic 1.5s); hard-clamped to 2.0s (hold beyond that = multi-second server lag)
-    float maxDistanceM = 6.0f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
-    float pulseIntervalMs = 280.0f;// Pulse mode: hold duration per micro-blink before auto-releasing (clamped 150..600ms)
-    float pulseGapMs = 280.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
+    float maxDurationSec = 0.25f;  // 0.0s = per-mode safe default (Original/Classic 1.5s); hard-clamped to 2.0s (hold beyond that = multi-second server lag)
+    float maxDistanceM = 3.5f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
+    float pulseIntervalMs = 220.0f;// Pulse mode: hold duration per micro-blink before auto-releasing (clamped 150..600ms)
+    float pulseGapMs = 400.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
     float drainRatePps = 120.0f;   // legacy: FIFO drain is now paced by packet capture timestamps (see releasePace)
     float releasePace = 1.15f;     // paced release rate: client-seconds released per wall-second (clamped 1.05..1.20; 1.20 = 0.6s per 3s discrepancy budget)
-    float syncDelayMs = 180.0f;    // Lag Sync mode: fixed per-packet delay (clamped 40..240ms, stays under MovementTimeDiscrepancyMaxTimeMargin 0.25s)
+    float syncDelayMs = 90.0f;     // Lag Sync mode: fixed per-packet delay (clamped 40..240ms, stays under MovementTimeDiscrepancyMaxTimeMargin 0.25s)
 };
 
 struct BacktrackConfig {
@@ -180,10 +181,10 @@ struct BacktrackConfig {
     bool ghostAim = true;          // aimbot locks the rewound ghost pose (historical bones) instead of live bones
     int style = 0;                 // 0=Client Rewind (0ms Self-Lag, default), 1=Smart Packet Delay (Pure UDP)
     int mode = 0;                  // 0=Combat (Fire), 1=Range / ADS, 2=Always
-    float delayMs = 180.0f;        // rewind history window / packet delay (40..420ms)
-    float maxRangeM = 85.0f;       // target distance range to engage backtrack (m)
-    float sustainMs = 450.0f;      // keep active for X ms after last shot
-    float maxHoldSec = 1.4f;       // Smart Packet Delay: brief auto-flush cap to prevent server timeout
+    float delayMs = 90.0f;         // rewind history window / packet delay (40..420ms)
+    float maxRangeM = 45.0f;       // target distance range to engage backtrack (m)
+    float sustainMs = 250.0f;      // keep active for X ms after last shot
+    float maxHoldSec = 0.35f;      // Smart Packet Delay: brief auto-flush cap to prevent server timeout
 };
 
 struct HitMarkerConfig {
@@ -216,6 +217,12 @@ struct ZoneInfoConfig {
     bool airdropState = true;      // airdrop crate state labels (falling / landed / smoke / super)
 };
 
+struct AntiBanConfig {
+    bool blockSafeReports = true;     // Tier 1: evidence/alarm UFunctions fired only on anomalies
+    bool blockFlowRecords = true;     // Tier 2: per-match flow records (report evidence)
+    bool blockRiskyReports = false;   // Tier 3: gameplay/net/state UFunctions - breaks gameplay
+};
+
 struct CheatConfig {
     bool menuOpen = false;
     bool hideRecording = true;
@@ -231,6 +238,7 @@ struct CheatConfig {
     HitMarkerConfig hitmarker;
     AutoHealConfig autoHeal;
     ZoneInfoConfig zone;
+    AntiBanConfig antiban;
 };
 
 inline CheatConfig& Get() {

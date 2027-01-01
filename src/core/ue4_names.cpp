@@ -1,6 +1,7 @@
 #include "ue4_names.h"
 #include "ue4_world.h"
 #include "safe_mem.h"
+#include "config.h"
 #include "../../offsets.h"
 #include <unordered_map>
 #include <unordered_set>
@@ -117,22 +118,48 @@ uintptr_t FindObject(const char* fullName) {
     return 0;
 }
 
-static const char* const kBlockedReportSubstrings[] = {
-    // Player-kill / shoot verification evidence flows
-    "ReportPlayerKillFlow",
+// Tier 1 - anti-cheat alarms / verification helpers that the game only calls once it has
+// already flagged an anomaly (or server-triggered evidence requests). Blocking these never
+// touches normal gameplay or the per-match telemetry the server expects.
+static const char* const kBlockedSafeSubstrings[] = {
     "ShootVertifyFailAlarm",
-    "ServerHandleBulletHitData",
-    "ReportCharacterStateData",
-    "ReportSimulateCharacterLocation",
     "ReportPeerVisualFieldActorList",
-    "ReportClientNetInfo",
-    "SyncClientNetInfo",
-    "ReportSettingData",
-    "SendLog",
-    // Other client-side state/evidence flow reports
+    "ReportAntiCheatInfo",
+    "ServerReportExceptionData",
+    "ServerReportOpPanelExceptionData",
+    "ServerReportAudioDebugData",
+    "ServerReportNetCullDeviceGrade",
+    "ServerReportVehicleDrag",
+    "ReportTeammateClientLocationError",
+    "ReportJumpFailureReason",
+    "ReportActorAndPlayerStateLocError",
+    "ReportNetContinuousSaturate",
+    "ReportPVSException",
+    "ReportWatchGamePlayerInfoButtonClick",
+    "ServerReportWatchGamePlayerInfoButtonClick",
+    "ReportAvatarException",
+    "ReportAvatarInfo",
+    "ReportAntiCheatDetailData",
+    "ReportAudioDebugData",
+    "ReportOpPanelExceptionData",
+    "ReportExceptionOnVehicle",
+    "ServerVerifyViewTarget",
+    "ServerCheckClientError",
+    "ServerCheckClientFlyingHeightLastDuration",
+    "ClientUploadFuzzyObjectVerifyFail",
+    "ClientCheckCameraModeException",
+    "ClientCheckShootDirException1",
+    "ClientCheckShootDirException2",
+    "VerifyClientLaserTraceData",
+};
+
+// Tier 2 - per-match flow records (match start/end, position/attack/aim/hurt/... flows).
+// The server expects these every match, so a client that never sends them is itself a
+// signal; gated OFF by default (enable only for targeted testing).
+static const char* const kBlockedFlowRecordSubstrings[] = {
+    "ReportPlayerKillFlow",
     "ReportVerifyInfoFlow",
     "ReportSecAttackFlow",
-    "ReportAntiCheatInfo",
     "ReportPlayerPositionFlow",
     "ReportJumpFlow",
     "ReportHurtFlow",
@@ -141,28 +168,45 @@ static const char* const kBlockedReportSubstrings[] = {
     "ReportCircleFlow",
     "ReportGameEndFlow",
     "ReportGameStartFlow",
-    "ReportGameBaseInfo",
-    "ReportClientParachuteData",
     "ReportVehicleMoveFlow",
     "ReportRevivalFlow",
-    "ServerReportProtection",
-    "ServerReportExceptionData",
-    "ServerReportOpPanelExceptionData",
-    "ServerReportAudioDebugData",
-    "ServerReportNetCullDeviceGrade",
-    "ServerReportVehicleDrag",
-    // Remaining flow records / per-event report senders
     "ReportAimFlow",
     "ReportDSCircleFlow",
     "ReportDSPlayerDieCircleFlow",
     "ReportIDCardDestroyFlow",
     "ReportIDCardPickUpFlow",
     "ReportIDCardProduceFlow",
-    "ReportTeammateClientLocationError",
-    "ReportJumpFailureReason",
-    "ReportActorAndPlayerStateLocError",
-    "ReportNetContinuousSaturate",
-    "ReportPVSException",
+    "ServerSendGameEndFlow",
+    "ServerSendGameStartFlow",
+    "ClientCircleFlow",
+    "ClientGameEndFlow",
+    "ClientGameStartFlow",
+    "ClientJumpFlow",
+    "ClientSecMrpcsFlow",
+    "ClientSecPlayerKillFlow",
+    "ClientReportTeammateDisappearInfo",
+    "SendEndFlowRecord",
+    "SendStartFlowRecord",
+    "TssAntiFlow",
+    "SecAttackFlow",
+    "SecMrpcsFlow",
+    "SecPlayerKillFlow",
+};
+
+// Tier 3 - UFunctions the normal game needs (hit registration, character/net state,
+// settings, landing, timestamps/skills, generic forwarders). Blocking these breaks
+// gameplay or desyncs the match; gated OFF by default, only for targeted testing.
+static const char* const kBlockedRiskySubstrings[] = {
+    "ServerHandleBulletHitData",
+    "ReportCharacterStateData",
+    "ReportSimulateCharacterLocation",
+    "ReportClientNetInfo",
+    "SyncClientNetInfo",
+    "ReportSettingData",
+    "SendLog",
+    "ReportGameBaseInfo",
+    "ReportClientParachuteData",
+    "ServerReportProtection",
     "ReportLandArea",
     "ReportLandLocType",
     "ReportSecretAreaID",
@@ -171,43 +215,9 @@ static const char* const kBlockedReportSubstrings[] = {
     "ReportToSVR",
     "ReportToServer",
     "ReportVoiceTimeToServer",
-    "ReportWatchGamePlayerInfoButtonClick",
     "ReportAutonomousMoveSpeedParam",
-    "ReportAvatarException",
-    "ReportAvatarInfo",
-    "ReportAntiCheatDetailData",
-    "ReportAudioDebugData",
-    "ReportOpPanelExceptionData",
-    "ReportExceptionOnVehicle",
-    // Server-side evidence RPCs
-    "ServerSendGameEndFlow",
-    "ServerSendGameStartFlow",
-    "ServerReportWatchGamePlayerInfoButtonClick",
-    "ServerVerifyViewTarget",
-    "ServerCheckClientError",
-    "ServerCheckClientFlyingHeightLastDuration",
-    // Server->client evidence collection triggers
-    "ClientCircleFlow",
-    "ClientGameEndFlow",
-    "ClientGameStartFlow",
-    "ClientJumpFlow",
-    "ClientSecMrpcsFlow",
-    "ClientSecPlayerKillFlow",
-    "ClientReportTeammateDisappearInfo",
-    "ClientUploadFuzzyObjectVerifyFail",
-    "ClientCheckCameraModeException",
-    "ClientCheckShootDirException1",
-    "ClientCheckShootDirException2",
-    // Flow record / anti-cheat data senders
-    "SendEndFlowRecord",
-    "SendStartFlowRecord",
-    "TssAntiFlow",
-    "VerifyClientLaserTraceData",
     "VerifyClientTimeStamp",
     "VerifyServerSkillData",
-    "SecAttackFlow",
-    "SecMrpcsFlow",
-    "SecPlayerKillFlow",
 };
 
 struct BlockedFuncCacheEntry {
@@ -219,6 +229,14 @@ struct BlockedFuncCacheEntry {
 // Called from the render thread (our ProcessEvent helper) and from the UE4 game thread
 // (ProcessEventGuardThunk), so the cache is per-thread and the reference never escapes
 // the call that produced it.
+template <size_t N>
+static bool MatchesAnyName(const std::string& full, const char* const (&list)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+        if (full.find(list[i]) != std::string::npos) return true;
+    }
+    return false;
+}
+
 static bool IsBlockedReportFunction(uintptr_t func) {
     if (!Mem::IsValidPtr(func)) return false;
     int32_t nameId = Mem::Read<int32_t>(func + 0x18);
@@ -231,9 +249,10 @@ static bool IsBlockedReportFunction(uintptr_t func) {
         it = tlCache.insert_or_assign(func, std::move(entry)).first;
     }
     const std::string& full = it->second.fullName;
-    for (const char* s : kBlockedReportSubstrings) {
-        if (full.find(s) != std::string::npos) return true;
-    }
+    const Config::AntiBanConfig& ab = Config::Get().antiban;
+    if (ab.blockSafeReports && MatchesAnyName(full, kBlockedSafeSubstrings)) return true;
+    if (ab.blockFlowRecords && MatchesAnyName(full, kBlockedFlowRecordSubstrings)) return true;
+    if (ab.blockRiskyReports && MatchesAnyName(full, kBlockedRiskySubstrings)) return true;
     return false;
 }
 

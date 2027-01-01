@@ -1291,7 +1291,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
         } else {
             float heldSec = std::chrono::duration<float>(now - g_holdStartTime).count();
             float capSec = bt.maxHoldSec;
-            if (capSec < 0.5f) capSec = 0.5f;
+            if (capSec < 0.1f) capSec = 0.1f;
             if (capSec > 1.2f) capSec = 1.2f;
             if (heldSec >= capSec) {
                 g_holding.store(false, std::memory_order_release);

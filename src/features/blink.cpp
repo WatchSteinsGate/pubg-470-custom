@@ -729,7 +729,7 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     // server-side lag. The release itself is paced by StartStrictFifoFlush (1.15x wall clock).
     if (cfg.mode == 1 || cfg.mode == 3) {
         float maxSec = cfg.maxDurationSec;
-        if (maxSec <= 0.5f) maxSec = kSafeHoldSecOriginal;
+        if (maxSec <= 0.05f) maxSec = kSafeHoldSecOriginal;
         if (maxSec > kMaxHoldSec) maxSec = kMaxHoldSec;
         if (elapsed >= maxSec) {
             SetActive(false, currentWorldPos);
@@ -740,7 +740,7 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
     // Mode 2 (Stutter Drain): auto-flush on maxDurationSec or maxDistanceM
     float safeMaxDur = cfg.maxDurationSec;
     if (safeMaxDur > 1.15f) safeMaxDur = 1.15f;
-    if (safeMaxDur > 0.25f && elapsed >= safeMaxDur) {
+    if (safeMaxDur > 0.05f && elapsed >= safeMaxDur) {
         SetActive(false, currentWorldPos);
         return;
     }

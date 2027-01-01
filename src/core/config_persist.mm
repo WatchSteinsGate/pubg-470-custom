@@ -164,6 +164,8 @@ void SavePersisted() {
 
         SB(zone, enabled); SB(zone, airdropState);
 
+        SB(antiban, blockSafeReports); SB(antiban, blockFlowRecords); SB(antiban, blockRiskyReports);
+
         WriteStore(d);
     } @catch (...) {
     }
@@ -244,6 +246,8 @@ void LoadPersisted() {
         LI(autoHeal, minDelayMs); LI(autoHeal, maxDelayMs); LI(autoHeal, cooldownMs);
 
         LB(zone, enabled); LB(zone, airdropState);
+
+        LB(antiban, blockSafeReports); LB(antiban, blockFlowRecords); LB(antiban, blockRiskyReports);
     } @catch (...) {
     }
 }

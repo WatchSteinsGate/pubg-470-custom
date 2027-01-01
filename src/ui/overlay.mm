@@ -1223,7 +1223,8 @@ typedef void (^CycleBlock)(int idx);
     y = [self addSectionHeader:p y:y title:@"Weapon Enhancements"];
     y = [self addToggleRow:p y:y title:@"Hit X" sub:@"High velocity projectile" on:m.hitX cb:^(BOOL v){ Config::Get().mem.hitX = v; }];
     y = [self addToggleRow:p y:y title:@"Small Crosshair" sub:@"Tighter hipfire weapon spread" on:m.smallCrosshair cb:^(BOOL v){ Config::Get().mem.smallCrosshair = v; }];
-    y = [self addToggleRow:p y:y title:@"No Recoil" sub:@"Zero recoil & spread multiplier factors" on:m.noRecoil cb:^(BOOL v){ Config::Get().mem.noRecoil = v; }];
+    y = [self addToggleRow:p y:y title:@"No Recoil" sub:@"Scale recoil & spread multiplier factors (partial by strength)" on:m.noRecoil cb:^(BOOL v){ Config::Get().mem.noRecoil = v; }];
+    y = [self addSliderRow:p y:y title:@"No Recoil Strength" min:0.0f max:1.0f val:m.noRecoilStrength fmt:@"%.2f" cb:^(float v){ Config::Get().mem.noRecoilStrength = v; }];
     y = [self addToggleRow:p y:y title:@"No Weapon Shake" sub:@"Eliminate recoil & camera shake" on:m.noWeaponShake cb:^(BOOL v){ Config::Get().mem.noWeaponShake = v; }];
 
     y = [self addSectionHeader:p y:y title:@"Account & Storage" accent:[UIColor colorWithRed:0.95f green:0.32f blue:0.34f alpha:1.0f]];
@@ -1573,8 +1574,8 @@ typedef void (^CycleBlock)(int idx);
     by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:150.0f max:600.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Sync Gap" min:80.0f max:400.0f val:bl.pulseGapMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseGapMs = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Safe Default 1.5s)" min:0.0f max:2.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.5f) ? 0.0f : v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:6.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Safe Default 1.5s)" min:0.0f max:2.0f val:bl.maxDurationSec fmt:@"%.2fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.05f) ? 0.0f : v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:2.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Release Pace (max 1.20x)" min:1.05f max:1.20f val:bl.releasePace fmt:@"%.2fx" cb:^(float v){ Config::Get().blink.releasePace = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Lag Sync Delay" min:40.0f max:240.0f val:bl.syncDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.syncDelayMs = v; }];
 
@@ -1662,7 +1663,7 @@ typedef void (^CycleBlock)(int idx);
     ty = [self addSliderRow:pBt y:ty title:@"Rewind / Delay Window" min:40.0f max:240.0f val:bt.delayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.delayMs = v; }];
     ty = [self addSliderRow:pBt y:ty title:@"Engage Range" min:15.0f max:200.0f val:bt.maxRangeM fmt:@"%.0fm" cb:^(float v){ Config::Get().backtrack.maxRangeM = v; }];
     ty = [self addSliderRow:pBt y:ty title:@"Combat Sustain" min:150.0f max:1500.0f val:bt.sustainMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.sustainMs = v; }];
-    ty = [self addSliderRow:pBt y:ty title:@"Max Hold (UDP Mode)" min:0.5f max:1.2f val:bt.maxHoldSec fmt:@"%.1fs" cb:^(float v){ Config::Get().backtrack.maxHoldSec = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Max Hold (UDP Mode)" min:0.1f max:1.2f val:bt.maxHoldSec fmt:@"%.1fs" cb:^(float v){ Config::Get().backtrack.maxHoldSec = v; }];
 
     ty = [self addSectionHeader:pBt y:ty title:@"HUD & Visuals" accent:ColPurple()];
     ty = [self addToggleRow:pBt y:ty title:@"Floating BT Bubble" sub:@"Draggable on-screen Backtrack quick toggle" on:bt.showBubble cb:^(BOOL v){
