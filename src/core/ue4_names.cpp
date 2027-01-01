@@ -252,7 +252,6 @@ static void RecordReportBlock(size_t slot) {
 
 ReportBlockStats GetReportBlockStats() {
     ReportBlockStats st{};
-    st.total = g_reportBlockTotal.load(std::memory_order_relaxed);
     st.topName = "";
     for (size_t i = 0; i < kBlockedReportSubstrCount; ++i) {
         uint32_t c = g_reportBlockByName[i].load(std::memory_order_relaxed);
@@ -261,6 +260,8 @@ ReportBlockStats GetReportBlockStats() {
             st.topName = BlockedReportSubstrName(i);
         }
     }
+    st.total = g_reportBlockTotal.load(std::memory_order_acquire);
+    if (st.total < static_cast<uint64_t>(st.topCount)) st.total = st.topCount;
     return st;
 }
 

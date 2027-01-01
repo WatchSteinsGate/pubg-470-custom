@@ -596,7 +596,7 @@ static void ScrubAnoBuffer(char* buf, size_t len) {
         "Dopamine", "Taurine", "palera1n", "checkra1n", "unc0ver",
         "rootless", "rootful",
         ".z_idfv", "z_idfv", "UISceneOverlayHostView", "SecureOverlayField",
-        "CADisplayTouchObserver", "identifierForVendor", "advertisingIdentifier"
+        "FloatingMenu", "CADisplayTouchObserver", "identifierForVendor", "advertisingIdentifier"
     };
     for (const char* s : kScrub) {
         size_t nlen = strlen(s);
@@ -652,9 +652,11 @@ static bool IsServerSwitchCmd(uint64_t p) {
     return false;
 }
 
-// AnoSDKIoctlOld resolves to anogs 0x291A4, which is already hooked through __HOOK_DATA slot 32
-// (HookAnoSDKIoctl does the kZeroMask + cmd 0x12 double-call + scrub). Pure forward here so
-// cmd 0x12 executes twice, not four times.
+// AnoSDKIoctlOld resolves to anogs 0x291A4. On the Zolo-patched anogs that dispatcher is
+// additionally intercepted through __HOOK_DATA slot 32 (HookAnoSDKIoctl in antiban.mm), which
+// does the kZeroMask (cmds 0x12/0x18/0x3a -> status 0) and the cmd 0x12 outBuf string scrub.
+// Stock anogs has no __HOOK_DATA slot table, so that dispatcher hook never installs and this
+// path carries the same shields itself.
 // cmd 0x25 -> anogs 0x291A4 handler 0x29400 returns the TSS anti-data blob (len-prefixed
 // buffer) that the game attaches to kill-flow / bullet-hit reports. Its two callers
 // (NeedAddTssData 0x103bbcb60, FetchGlobalTssData 0x103824c24) pre-zero the out slot and
@@ -664,7 +666,20 @@ static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf
     if (cmd == 0x25) return 0;
     if (IsServerSwitchCmd(a1)) return 0;
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
-    return reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
+    auto orig = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old);
+    uint64_t ret = orig(cmd, a1, outBuf, outLen, a4);
+    if (cmd == 0x18 || cmd == 0x3a) return 0;
+    if (cmd == 0x12) {
+        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen > 0) {
+            ret = orig(cmd, a1, outBuf, outLen, a4);
+            if (outLen >= 4 && outLen <= 0x10000) {
+                ScrubAnoBuffer(outBuf, outLen);
+            }
+        } else {
+            ret = 0;
+        }
+    }
+    return ret;
 }
 
 static void* HookShadowAnoSDKGetReportData() {
@@ -680,6 +695,9 @@ static void* HookShadowAnoSDKGetReportData() {
             // Report payload is the telemetry blob the server reviews after a report.
             // Blank it entirely so the upload carries no device or check data.
             memset(payload, 0, len);
+            // Zero the u16 length prefix too: every game consumer (0x10459a45c, 0x1033a0fa4,
+            // 0x104599c60, 0x10459b428, 0x10459b550) guards len == 0 and copies nothing.
+            Mem::Write<uint16_t>(reinterpret_cast<uintptr_t>(res), 0);
         }
     }
     return res;
@@ -698,6 +716,9 @@ static void* HookShadowAnoSDKGetReportData2(void* a0, void* a1, void* a2) {
             // Report payload is the telemetry blob the server reviews after a report.
             // Blank it entirely so the upload carries no device or check data.
             memset(payload, 0, len);
+            // Zero the u16 length prefix too: every game consumer (0x10459a45c, 0x1033a0fa4,
+            // 0x104599c60, 0x10459b428, 0x10459b550) guards len == 0 and copies nothing.
+            Mem::Write<uint16_t>(reinterpret_cast<uintptr_t>(res), 0);
         }
     }
     return res;
