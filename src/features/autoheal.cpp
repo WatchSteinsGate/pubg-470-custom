@@ -1,5 +1,6 @@
 #include "autoheal.h"
 #include "../core/config.h"
+#include "../core/safe_mem.h"
 #include "../core/ue4_names.h"
 #include "../../offsets.h"
 #include <chrono>
