@@ -26,6 +26,7 @@ jobs:
             -Wl,-platform_version,ios,14.0,16.5 \
             -Wl,-install_name,@rpath/CoreAudioKitSupport.dylib \
             -framework UIKit -framework Foundation -framework CoreFoundation -framework QuartzCore -framework CoreGraphics -framework Security \
+            src/core/config_persist.mm \
             src/core/ue4_world.cpp \
             src/core/ue4_names.cpp \
             src/antiban/antiban.mm \

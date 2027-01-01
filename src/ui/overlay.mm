@@ -6,9 +6,11 @@
 #include <cstdlib>
 #include <cmath>
 #include <vector>
+#include <string>
 #include <chrono>
 #include <unistd.h>
 #include "../core/config.h"
+#include "../core/config_persist.h"
 #include "../core/ue4_world.h"
 #include "../core/ue4_names.h"
 #include "../features/features.h"
@@ -313,6 +315,9 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
 @property (nonatomic, strong) CAShapeLayer *blinkLayer;
 @property (nonatomic, strong) CAShapeLayer *backtrackLayer;
 @property (nonatomic, strong) CAShapeLayer *hitMarkerLayer;
+@property (nonatomic, strong) CAShapeLayer *espItemArrowAirdropLayer;
+@property (nonatomic, strong) CAShapeLayer *espItemArrowTombLayer;
+@property (nonatomic, strong) CAShapeLayer *espItemArrowVehLayer;
 @property (nonatomic, strong) UIView *menuPanel;
 @property (nonatomic, strong) UIButton *bubbleBtn;
 @property (nonatomic, strong) UIButton *blinkBtn;
@@ -389,6 +394,12 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
         _hitMarkerLayer = [self makeShapeLayer:[UIColor whiteColor].CGColor width:2.4f];
         _hitMarkerLayer.lineCap = kCALineCapRound;
         _hitMarkerLayer.opacity = 0.0f;
+        _espItemArrowAirdropLayer = [self makeShapeLayer:[UIColor colorWithRed:1.00f green:0.44f blue:0.26f alpha:0.95f].CGColor width:1.5f];
+        _espItemArrowAirdropLayer.fillColor = [UIColor colorWithRed:1.00f green:0.44f blue:0.26f alpha:0.80f].CGColor;
+        _espItemArrowTombLayer = [self makeShapeLayer:[UIColor colorWithRed:1.00f green:0.84f blue:0.31f alpha:0.95f].CGColor width:1.5f];
+        _espItemArrowTombLayer.fillColor = [UIColor colorWithRed:1.00f green:0.84f blue:0.31f alpha:0.80f].CGColor;
+        _espItemArrowVehLayer = [self makeShapeLayer:[UIColor colorWithRed:0.31f green:0.76f blue:0.97f alpha:0.95f].CGColor width:1.5f];
+        _espItemArrowVehLayer.fillColor = [UIColor colorWithRed:0.31f green:0.76f blue:0.97f alpha:0.80f].CGColor;
 
         _textPool = [NSMutableArray array];
         for (int i = 0; i < 128; ++i) {
@@ -414,7 +425,7 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
         _enemyCountLabel.clipsToBounds = YES;
         [_espCanvas addSubview:_enemyCountLabel];
 
-        _zoneInfoLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width - 232.0f, 16.0f, 222.0f, 48.0f)];
+        _zoneInfoLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width - 232.0f, 44.0f, 222.0f, 48.0f)];
         _zoneInfoLabel.numberOfLines = 2;
         _zoneInfoLabel.textAlignment = NSTextAlignmentRight;
         _zoneInfoLabel.font = [UIFont boldSystemFontOfSize:10.5f];
@@ -510,6 +521,15 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
 - (void)toggleMenu {
     _panelVisible = !_panelVisible;
     _menuPanel.hidden = !_panelVisible;
+    if (!_panelVisible) Config::SavePersisted();
+}
+
+- (void)onSaveTap:(UIButton *)sender {
+    Config::SavePersisted();
+    [sender setTitle:@"SAVED" forState:UIControlStateNormal];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [sender setTitle:@"SAVE" forState:UIControlStateNormal];
+    });
 }
 
 - (void)applyBlinkBubbleStyle:(BOOL)active elapsed:(float)elapsed {
@@ -870,11 +890,23 @@ typedef void (^CycleBlock)(int idx);
     verPill.clipsToBounds = YES;
     [hdr addSubview:verPill];
 
-    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectMake(154.0f, 13.0f, W - 210.0f, 17.0f)];
+    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectMake(154.0f, 13.0f, W - 264.0f, 17.0f)];
     subLbl.text = @"Custom Suite";
     subLbl.font = [UIFont systemFontOfSize:10.5f weight:UIFontWeightMedium];
     subLbl.textColor = ColTextSub();
     [hdr addSubview:subLbl];
+
+    UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    saveBtn.frame = CGRectMake(W - 100.0f, 10.0f, 54.0f, 24.0f);
+    saveBtn.backgroundColor = ColAccentDim();
+    saveBtn.layer.cornerRadius = 6.0f;
+    saveBtn.layer.borderWidth = 0.8f;
+    saveBtn.layer.borderColor = ColAccent().CGColor;
+    [saveBtn setTitle:@"SAVE" forState:UIControlStateNormal];
+    [saveBtn setTitleColor:ColAccent() forState:UIControlStateNormal];
+    saveBtn.titleLabel.font = [UIFont systemFontOfSize:9.5f weight:UIFontWeightBold];
+    [saveBtn addTarget:self action:@selector(onSaveTap:) forControlEvents:UIControlEventTouchUpInside];
+    [hdr addSubview:saveBtn];
 
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     closeBtn.frame = CGRectMake(W - 38.0f, 8.0f, 28.0f, 28.0f);
@@ -1064,6 +1096,8 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Damage Numbers" sub:@"Floating damage readout on target" on:hm.damageNumbers cb:^(BOOL v){ Config::Get().hitmarker.damageNumbers = v; }];
     y = [self addToggleRow:p y:y title:@"Hit Marker X" sub:@"Crosshair X flash on hit" on:hm.hitMarker cb:^(BOOL v){ Config::Get().hitmarker.hitMarker = v; }];
     y = [self addToggleRow:p y:y title:@"Kill Confirm" sub:@"Kill banner + match counter" on:hm.killConfirm cb:^(BOOL v){ Config::Get().hitmarker.killConfirm = v; }];
+    y = [self addToggleRow:p y:y title:@"Kill Feed" sub:@"You killed <name> line" on:hm.killFeed cb:^(BOOL v){ Config::Get().hitmarker.killFeed = v; }];
+    y = [self addToggleRow:p y:y title:@"Knock Banner" sub:@"KNOCKED DOWN when target is only downed" on:hm.knockIndicator cb:^(BOOL v){ Config::Get().hitmarker.knockIndicator = v; }];
     y = [self addSliderRow:p y:y title:@"Damage Fade" min:400 max:2500 val:hm.durationMs fmt:@"%.0fms" cb:^(float v){ Config::Get().hitmarker.durationMs = v; }];
     y = [self addSliderRow:p y:y title:@"Marker Size" min:0.6f max:2.0f val:hm.markerSize fmt:@"%.2fx" cb:^(float v){ Config::Get().hitmarker.markerSize = v; }];
     p.contentSize = CGSizeMake(p.bounds.size.width, y + 14.0f);
@@ -1077,6 +1111,7 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Draw Items" sub:@"Show ground loot labels" on:it.drawItem cb:^(BOOL v){ Config::Get().item.drawItem = v; }];
     y = [self addToggleRow:p y:y title:@"TombBox / LootBox" sub:@"Player death crates" on:it.drawTombBox cb:^(BOOL v){ Config::Get().item.drawTombBox = v; }];
     y = [self addToggleRow:p y:y title:@"Airdrop Crates" sub:@"Supply drops" on:it.drawAirdrop cb:^(BOOL v){ Config::Get().item.drawAirdrop = v; }];
+    y = [self addToggleRow:p y:y title:@"Offscreen Arrows" sub:@"Edge arrows for airdrop / tomb crate / vehicle" on:it.itemArrows cb:^(BOOL v){ Config::Get().item.itemArrows = v; }];
     y = [self addToggleRow:p y:y title:@"Zone Info HUD" sub:@"Safe-zone timer + edge distance" on:zn.enabled cb:^(BOOL v){ Config::Get().zone.enabled = v; }];
     y = [self addToggleRow:p y:y title:@"Airdrop State Labels" sub:@"Falling / landed / smoke / super drop" on:zn.airdropState cb:^(BOOL v){ Config::Get().zone.airdropState = v; }];
     y = [self addSliderRow:p y:y title:@"Item Distance" min:50 max:200 val:it.itemDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.itemDistance = v; }];
@@ -1188,6 +1223,7 @@ typedef void (^CycleBlock)(int idx);
     y = [self addSectionHeader:p y:y title:@"Weapon Enhancements"];
     y = [self addToggleRow:p y:y title:@"Hit X" sub:@"High velocity projectile" on:m.hitX cb:^(BOOL v){ Config::Get().mem.hitX = v; }];
     y = [self addToggleRow:p y:y title:@"Small Crosshair" sub:@"Tighter hipfire weapon spread" on:m.smallCrosshair cb:^(BOOL v){ Config::Get().mem.smallCrosshair = v; }];
+    y = [self addToggleRow:p y:y title:@"No Recoil" sub:@"Zero recoil & spread multiplier factors" on:m.noRecoil cb:^(BOOL v){ Config::Get().mem.noRecoil = v; }];
     y = [self addToggleRow:p y:y title:@"No Weapon Shake" sub:@"Eliminate recoil & camera shake" on:m.noWeaponShake cb:^(BOOL v){ Config::Get().mem.noWeaponShake = v; }];
 
     y = [self addSectionHeader:p y:y title:@"Account & Storage" accent:[UIColor colorWithRed:0.95f green:0.32f blue:0.34f alpha:1.0f]];
@@ -1215,6 +1251,33 @@ typedef void (^CycleBlock)(int idx);
     });
 }
 
+- (void)refreshArmorBtnTitle:(UIButton *)btn {
+    [btn setTitle:[NSString stringWithFormat:@"Armor / Vest Skin ID: %u (0 = off)", Config::Get().skin.armorSkinId] forState:UIControlStateNormal];
+}
+
+- (void)onArmorSkinTap:(UIButton *)btn {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Armor / Vest Skin ID"
+                                                                message:@"Enter a 1503xxxxxx vest skin item ID (0 = off):"
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.text = [NSString stringWithFormat:@"%u", Config::Get().skin.armorSkinId];
+    }];
+    __weak UIButton *weakBtn = btn;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Apply" style:UIAlertActionStyleDefault handler:^(UIAlertAction *_) {
+        Config::Get().skin.armorSkinId = static_cast<uint32_t>([ac.textFields.firstObject.text longLongValue]);
+        [weakBtn setTitle:[NSString stringWithFormat:@"Armor / Vest Skin ID: %u (0 = off)", Config::Get().skin.armorSkinId] forState:UIControlStateNormal];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Reset (0)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *_) {
+        Config::Get().skin.armorSkinId = 0;
+        [weakBtn setTitle:@"Armor / Vest Skin ID: 0 (0 = off)" forState:UIControlStateNormal];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    UIViewController *vc = FindActiveKeyWindow().rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
 - (void)populateSkinTab:(UIScrollView *)p {
     auto& s = Config::Get().skin;
     CGFloat y = 10.0f;
@@ -1226,6 +1289,7 @@ typedef void (^CycleBlock)(int idx);
     y = [self addToggleRow:p y:y title:@"Gun In Backpack" sub:@"Weapon avatar in backpack" on:s.gunInBag cb:^(BOOL v){ Config::Get().skin.gunInBag = v; }];
     y = [self addToggleRow:p y:y title:@"Mod Backpack" sub:@"Apply backpack skin" on:s.modBackpack cb:^(BOOL v){ Config::Get().skin.modBackpack = v; }];
     y = [self addToggleRow:p y:y title:@"Mod Helmet" sub:@"Apply helmet skin" on:s.modHelmet cb:^(BOOL v){ Config::Get().skin.modHelmet = v; }];
+    y = [self addToggleRow:p y:y title:@"Mod Armor" sub:@"Apply vest/armor skin" on:s.modArmor cb:^(BOOL v){ Config::Get().skin.modArmor = v; }];
     y = [self addToggleRow:p y:y title:@"Mod Parachute" sub:@"Apply parachute skin" on:s.modParachute cb:^(BOOL v){ Config::Get().skin.modParachute = v; }];
     y = [self addToggleRow:p y:y title:@"Mod Glider" sub:@"Apply glider / hoverboard skin" on:s.modGlider cb:^(BOOL v){ Config::Get().skin.modGlider = v; }];
     y = [self addToggleRow:p y:y title:@"Skin In Lobby" sub:@"Outfit and vehicle in lobby" on:s.lobbySkin cb:^(BOOL v){ Config::Get().skin.lobbySkin = v; }];
@@ -1243,6 +1307,19 @@ typedef void (^CycleBlock)(int idx);
     [rnd addTarget:self action:@selector(onRandomSkins) forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:rnd];
     y += 46.0f;
+
+    UIButton *armorBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    armorBtn.frame = CGRectMake(12.0f, y, p.bounds.size.width - 24.0f, 34.0f);
+    armorBtn.backgroundColor = ColBgCard();
+    armorBtn.layer.cornerRadius = 8.0f;
+    armorBtn.layer.borderWidth = 0.8f;
+    armorBtn.layer.borderColor = ColBorder().CGColor;
+    [armorBtn setTitleColor:ColTextMain() forState:UIControlStateNormal];
+    armorBtn.titleLabel.font = [UIFont systemFontOfSize:10.5f weight:UIFontWeightSemibold];
+    [self refreshArmorBtnTitle:armorBtn];
+    [armorBtn addTarget:self action:@selector(onArmorSkinTap:) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:armorBtn];
+    y += 40.0f;
 
     _skinPickBtns = [NSMutableArray array];
     CGFloat w = p.bounds.size.width - 24.0f;
@@ -1659,6 +1736,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _blinkLayer.frame = b;
     _backtrackLayer.frame = b;
     _hitMarkerLayer.frame = b;
+    _espItemArrowAirdropLayer.frame = b;
+    _espItemArrowTombLayer.frame = b;
+    _espItemArrowVehLayer.frame = b;
     _enemyCountLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 16.0f, 210.0f, 22.0f);
     _zoneInfoLabel.frame = CGRectMake(b.size.width - 232.0f, 16.0f, 222.0f, 48.0f);
     if (_menuPanel) {
@@ -1705,7 +1785,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
 
     const bool needAntibanZero = cfg.aim.enabled || cfg.custom.enabled ||
                                  cfg.mem.ipadView || cfg.mem.hitX || cfg.mem.smallCrosshair ||
-                                 cfg.mem.noWeaponShake || cfg.mem.fastChute ||
+                                 cfg.mem.noWeaponShake || cfg.mem.noRecoil || cfg.mem.fastChute ||
                                  cfg.backtrack.enabled;
     AutoHeal::Tick(world, pc, localPawn);
     if (localPawn) {
@@ -1738,32 +1818,52 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         objs.clear();
     }
 
-    // Hit feedback state: floating damage numbers, crosshair hit marker, kill confirm
-    struct HitFloat { FVector worldPos; float amount; uint32_t spawnTick; bool killed; };
+    // Hit feedback state: floating damage numbers, crosshair hit marker, kill confirm, kill feed
+    struct HitFloat { FVector worldPos; float amount; float remain; uint32_t spawnTick; bool killed; bool knocked; };
+    struct KillFeedEntry { std::string name; uint32_t spawnTick; };
     static std::vector<HitFloat> s_hitFloats;
+    static std::vector<KillFeedEntry> s_killFeed;
     static uint32_t s_hitMarkerUntil = 0;
     static uint32_t s_killConfirmUntil = 0;
+    static uint32_t s_knockUntil = 0;
+    static uint32_t s_localFireUntil = 0;
     static int32_t s_killConfirmCount = 0;
     const uint32_t hitMarkerTicks = 14u;
     const uint32_t killConfirmTicks = 72u;
+    const uint32_t knockTicks = 46u;
+    const uint32_t killFeedTicks = 150u;
+    if (localPawn && (Mem::Read<uint8_t>(localPawn + Offsets::Char_bIsFiring) & 1)) {
+        s_localFireUntil = _frameTick + (uint32_t)fmaxf(1.0f, cfg.hitmarker.fireWindowMs * 0.033f);
+    }
     if (hasWorld && cfg.hitmarker.enabled) {
+        const bool localFired = s_localFireUntil > _frameTick;
         for (const auto& ev : UE4::GetDamageEvents()) {
             if (cfg.hitmarker.damageNumbers && ev.amount > 0.0f) {
-                s_hitFloats.push_back({ ev.worldPos, ev.amount, _frameTick, ev.killed });
+                s_hitFloats.push_back({ ev.worldPos, ev.amount, ev.remain, _frameTick, ev.killed, ev.knocked });
             }
             if (ev.killed) {
-                s_hitMarkerUntil = _frameTick + hitMarkerTicks + 6u;
+                if (cfg.hitmarker.killFeed) {
+                    s_killFeed.push_back({ std::string(ev.name), _frameTick });
+                    if (s_killFeed.size() > 5) s_killFeed.erase(s_killFeed.begin());
+                }
                 if (cfg.hitmarker.killConfirm) {
                     s_killConfirmUntil = _frameTick + killConfirmTicks;
                     s_killConfirmCount = UE4::GetKillCount();
                 }
-            } else {
+                if (localFired) s_hitMarkerUntil = _frameTick + hitMarkerTicks + 6u;
+            } else if (ev.knocked) {
+                if (cfg.hitmarker.knockIndicator) s_knockUntil = _frameTick + knockTicks;
+                if (localFired) s_hitMarkerUntil = _frameTick + hitMarkerTicks + 3u;
+            } else if (localFired) {
                 s_hitMarkerUntil = _frameTick + hitMarkerTicks;
             }
         }
     }
     if (s_hitFloats.size() > 64) {
         s_hitFloats.erase(s_hitFloats.begin(), s_hitFloats.begin() + (s_hitFloats.size() - 64));
+    }
+    while (!s_killFeed.empty() && (_frameTick - s_killFeed.front().spawnTick) >= killFeedTicks) {
+        s_killFeed.erase(s_killFeed.begin());
     }
 
     // Update Dual-Mode Backtrack (Client Rewind 0ms Self-Lag / Smart Asymmetric UDP)
@@ -1808,6 +1908,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGMutablePathRef blinkPath  = CGPathCreateMutable();
     CGMutablePathRef btPath     = CGPathCreateMutable();
     CGMutablePathRef hitPath    = CGPathCreateMutable();
+    CGMutablePathRef airdropArrowPath = CGPathCreateMutable();
+    CGMutablePathRef tombArrowPath    = CGPathCreateMutable();
+    CGMutablePathRef vehArrowPath     = CGPathCreateMutable();
 
     int lblIdx = 0;
     auto pushLabel = [&](float x, float y, float lw, float lh, NSString *text, UIColor *col) {
@@ -1825,24 +1928,20 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         if (l.hidden) l.hidden = NO;
     };
 
-    if (hasWorld && cfg.player.enabled) {
+    auto addEdgeArrow = [](CGMutablePathRef path, const FVector2D& pos, float yawDeg) {
         constexpr float DEG2RAD = 3.14159265358979323846f / 180.0f;
+        float rad = (yawDeg - 90.0f) * DEG2RAD;
+        float cx = pos.X;
+        float cy = pos.Y;
+        CGPathMoveToPoint(path, nullptr, cx + std::cosf(rad) * 13.0f, cy + std::sinf(rad) * 13.0f);
+        CGPathAddLineToPoint(path, nullptr, cx + std::cosf(rad + 2.45f) * 11.0f, cy + std::sinf(rad + 2.45f) * 11.0f);
+        CGPathAddLineToPoint(path, nullptr, cx + std::cosf(rad - 2.45f) * 11.0f, cy + std::sinf(rad - 2.45f) * 11.0f);
+        CGPathCloseSubpath(path);
+    };
+
+    if (hasWorld && cfg.player.enabled) {
         for (const auto& p : players) {
-            if (p.offscreenArrow && cfg.player.arrow360) {
-                float rad = (p.arrowYaw - 90.0f) * DEG2RAD;
-                float cx = p.arrowPos.X;
-                float cy = p.arrowPos.Y;
-                float tipX = cx + std::cosf(rad) * 13.0f;
-                float tipY = cy + std::sinf(rad) * 13.0f;
-                float w1X = cx + std::cosf(rad + 2.45f) * 11.0f;
-                float w1Y = cy + std::sinf(rad + 2.45f) * 11.0f;
-                float w2X = cx + std::cosf(rad - 2.45f) * 11.0f;
-                float w2Y = cy + std::sinf(rad - 2.45f) * 11.0f;
-                CGPathMoveToPoint(alertPath, nullptr, tipX, tipY);
-                CGPathAddLineToPoint(alertPath, nullptr, w1X, w1Y);
-                CGPathAddLineToPoint(alertPath, nullptr, w2X, w2Y);
-                CGPathCloseSubpath(alertPath);
-            }
+            if (p.offscreenArrow && cfg.player.arrow360) addEdgeArrow(alertPath, p.arrowPos, p.arrowYaw);
             if (!p.onScreen) continue;
 
             float dy = std::fabsf(p.screenFeet.Y - p.screenHead.Y);
@@ -1933,6 +2032,12 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
 
     if (hasWorld) {
         for (const auto& o : objs) {
+            if (o.offscreenArrow) {
+                CGMutablePathRef arrowPath = (o.kind == UE4::OBJ_AIRDROP) ? airdropArrowPath
+                    : (o.kind == UE4::OBJ_VEHICLE) ? vehArrowPath : tombArrowPath;
+                addEdgeArrow(arrowPath, o.arrowPos, o.arrowYaw);
+                continue;
+            }
             if (o.kind == UE4::OBJ_GRENADE) {
                 float fuseRemain = o.fuseRemain;
                 if (fuseRemain > 0.0f) {
@@ -2128,15 +2233,23 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                 continue;
             }
             FVector2D sp{};
-            if (WorldToScreen(hf.worldPos, pov, W, H, sp)) {
+            if (hasWorld && WorldToScreen(hf.worldPos, pov, W, H, sp)) {
                 float t = (float)age / (float)durTicks;
                 float alpha = (t < 0.65f) ? 1.0f : fmaxf(0.0f, 1.0f - (t - 0.65f) / 0.35f);
                 UIColor *col = hf.killed
                     ? [UIColor colorWithRed:1.0f green:0.30f blue:0.26f alpha:alpha]
-                    : [UIColor colorWithRed:1.0f green:0.93f blue:0.55f alpha:alpha];
-                NSString *txt = hf.killed ? [NSString stringWithFormat:@"%.0f  KILL", hf.amount]
-                                          : [NSString stringWithFormat:@"%.0f", hf.amount];
-                pushLabel(sp.X, sp.Y - 18.0f - t * 42.0f, 74.0f, 14.0f, txt, col);
+                    : hf.knocked
+                        ? [UIColor colorWithRed:1.0f green:0.78f blue:0.25f alpha:alpha]
+                        : [UIColor colorWithRed:1.0f green:0.93f blue:0.55f alpha:alpha];
+                NSString *txt = nil;
+                if (hf.killed) {
+                    txt = hf.amount > 0.0f ? [NSString stringWithFormat:@"%.0f  KILL", hf.amount] : @"KILL";
+                } else if (hf.knocked) {
+                    txt = hf.amount > 0.0f ? [NSString stringWithFormat:@"%.0f  KNOCK", hf.amount] : @"KNOCK";
+                } else {
+                    txt = [NSString stringWithFormat:@"%.0f  HP%.0f", hf.amount, hf.remain];
+                }
+                pushLabel(sp.X, sp.Y - 18.0f - t * 42.0f, 96.0f, 14.0f, txt, col);
             }
             ++i;
         }
@@ -2165,6 +2278,26 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
             pushLabel(W * 0.5f, H * 0.5f + 42.0f + t * 10.0f, 150.0f, 15.0f,
                       [NSString stringWithFormat:@"KILL CONFIRMED  x%d", s_killConfirmCount],
                       [UIColor colorWithRed:1.0f green:0.30f blue:0.26f alpha:alpha]);
+        } else if (cfg.hitmarker.knockIndicator && s_knockUntil > _frameTick) {
+            uint32_t rem = s_knockUntil - _frameTick;
+            float t = 1.0f - (float)rem / (float)knockTicks;
+            float alpha = (t < 0.6f) ? 1.0f : fmaxf(0.0f, 1.0f - (t - 0.6f) / 0.4f);
+            pushLabel(W * 0.5f, H * 0.5f + 42.0f + t * 10.0f, 150.0f, 15.0f,
+                      @"KNOCKED DOWN",
+                      [UIColor colorWithRed:1.0f green:0.78f blue:0.25f alpha:alpha]);
+        }
+        if (cfg.hitmarker.killFeed) {
+            float fy = H * 0.16f;
+            for (const auto& kf : s_killFeed) {
+                uint32_t age = _frameTick - kf.spawnTick;
+                if (age >= killFeedTicks) continue;
+                float t = (float)age / (float)killFeedTicks;
+                float alpha = (t < 0.75f) ? 1.0f : fmaxf(0.0f, 1.0f - (t - 0.75f) / 0.25f);
+                pushLabel(W * 0.5f, fy, 220.0f, 14.0f,
+                          [NSString stringWithFormat:@"You killed %s", kf.name.c_str()],
+                          [UIColor colorWithRed:1.0f green:0.42f blue:0.36f alpha:alpha]);
+                fy += 18.0f;
+            }
         }
     }
 
@@ -2194,6 +2327,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _hitMarkerLayer.path = hitPath;
     _hitMarkerLayer.opacity = hitMarkerOpacity;
     _hitMarkerLayer.strokeColor = hitMarkerColor.CGColor;
+    _espItemArrowAirdropLayer.path = airdropArrowPath;
+    _espItemArrowTombLayer.path    = tombArrowPath;
+    _espItemArrowVehLayer.path     = vehArrowPath;
 
     _enemyCountLabel.hidden = !(cfg.player.enabled && cfg.player.enemyCount);
     if (!_enemyCountLabel.hidden) {
@@ -2240,6 +2376,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     CGPathRelease(blinkPath);
     CGPathRelease(btPath);
     CGPathRelease(hitPath);
+    CGPathRelease(airdropArrowPath);
+    CGPathRelease(tombArrowPath);
+    CGPathRelease(vehArrowPath);
 }
 
 @end
@@ -2297,6 +2436,7 @@ static void InitCheatDylib() {
     // Marker files inside the .app bundle disable layers for isolation testing:
     //   antiban_off, antiban_no_slots, antiban_no_rebind, antiban_no_objc, overlay_off
     Antiban::InitOnLoad();
+    Config::LoadPersisted();
     if (!Antiban::HasBundleMarker("overlay_off")) {
         AttachOverlayWhenReady();
     }

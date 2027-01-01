@@ -31,6 +31,8 @@ struct ItemEspConfig {
     bool drawTombBox = false;
     bool drawAirdrop = false;
     bool drawVehicles = false;
+    // Offscreen edge arrows for airdrops / tomb crates / vehicles (default OFF)
+    bool itemArrows = false;
     // Vehicle telemetry ESP (all default OFF)
     bool vehTelemetry = false;   // master toggle: vehicle speed/health/occupants
     bool vehHealthBar = false;   // health-state bar next to vehicle label
@@ -105,6 +107,7 @@ struct ZoloMemoryConfig {
     bool hitX = false;
     bool smallCrosshair = false; // "Tâm Cộng" (memory weapon crosshair tighten)
     bool noWeaponShake = false;
+    bool noRecoil = false;       // zero recoil/spread multiplier factors on local weapon entity
     bool fastChute = false;
 };
 
@@ -116,6 +119,8 @@ struct SkinModConfig {
     bool gunInBag = true;
     bool modBackpack = true;
     bool modHelmet = true;
+    bool modArmor = false;         // armor/vest skin (OFF by default)
+    uint32_t armorSkinId = 0;      // target vest skin item id (0 = off)
     bool modParachute = true;
     bool modGlider = true;
     bool lobbySkin = true;
@@ -184,10 +189,13 @@ struct BacktrackConfig {
 struct HitMarkerConfig {
     bool enabled = false;          // Master toggle (default OFF)
     bool damageNumbers = true;     // Floating damage number over the hit target
-    bool hitMarker = true;         // Crosshair hit-marker X flash
+    bool hitMarker = true;         // Crosshair hit-marker X flash (needs local fire)
     bool killConfirm = true;       // Kill confirm banner + kill counter
+    bool killFeed = true;          // Feed line: You killed <name>
+    bool knockIndicator = true;    // KNOCKDOWN banner when target is downed, not dead
     float durationMs = 1000.0f;    // Damage number lifetime (ms)
     float markerSize = 1.0f;       // Hit-marker X scale (0.6..2.0)
+    float fireWindowMs = 900.0f;   // Hit marker only shows this long after local fire
 };
 
 struct AutoHealConfig {

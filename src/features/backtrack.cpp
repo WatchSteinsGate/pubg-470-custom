@@ -214,18 +214,60 @@ static inline bool IsGameUdpSocket(int sockfd, const struct sockaddr* addr) {
     return true;
 }
 
+static constexpr int64_t kMaxPacketAgeMs = 600;
+static constexpr int64_t kTickWatchdogMs = 400;
+static std::atomic<int64_t> g_lastTickMs{0};
+
+static inline int64_t SteadyNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+// Returns true while Tick is alive and holding. If Tick stops (stall, world unload, menu pause),
+// force a flush so the game UDP socket never stays held indefinitely.
+static inline bool HoldingActive() {
+    if (g_holding.load(std::memory_order_relaxed)) {
+        int64_t nowMs = SteadyNowMs();
+        int64_t last = g_lastTickMs.load(std::memory_order_relaxed);
+        if (last == 0 || (nowMs - last) > kTickWatchdogMs) {
+            g_holding.store(false, std::memory_order_release);
+            g_flushing.store(true, std::memory_order_release);
+        }
+    }
+    return g_holding.load(std::memory_order_relaxed);
+}
+
+static inline bool PacketRipeLocked(const DelayedDatagram& pkt, int delayMs, bool releaseAll,
+                                    Clock::time_point now) {
+    if (releaseAll) return true;
+    auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - pkt.arriveTime).count();
+    return ageMs >= delayMs || ageMs >= kMaxPacketAgeMs;
+}
+
 static inline bool HasReadyPacketLocked(int sockfd, Clock::time_point now) {
     if (g_inQueue.empty()) return false;
     int delayMs = g_activeDelayMs.load(std::memory_order_relaxed);
     bool releaseAll = g_flushing.load(std::memory_order_relaxed) || !g_holding.load(std::memory_order_relaxed);
     for (const auto& pkt : g_inQueue) {
         if (pkt.sockfd != sockfd) continue;
-        if (releaseAll) return true;
-        auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - pkt.arriveTime).count();
-        if (ageMs >= delayMs) return true;
-        return false; // preserve FIFO order per socket
+        return PacketRipeLocked(pkt, delayMs, releaseAll, now); // preserve FIFO order per socket
     }
     return false;
+}
+
+// Milliseconds until the head packet for sockfd becomes ripe, or -1 when nothing is queued for it.
+static inline int NextRipeDelayMsLocked(int sockfd, Clock::time_point now) {
+    if (g_inQueue.empty()) return -1;
+    int delayMs = g_activeDelayMs.load(std::memory_order_relaxed);
+    bool releaseAll = g_flushing.load(std::memory_order_relaxed) || !g_holding.load(std::memory_order_relaxed);
+    for (const auto& pkt : g_inQueue) {
+        if (pkt.sockfd != sockfd) continue;
+        if (releaseAll) return 0;
+        int64_t effective = (delayMs < kMaxPacketAgeMs) ? delayMs : kMaxPacketAgeMs;
+        auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - pkt.arriveTime).count();
+        if (ageMs >= effective) return 0;
+        return static_cast<int>(effective - ageMs);
+    }
+    return -1;
 }
 
 static bool PopReadyPacketLocked(int sockfd, Clock::time_point now, DelayedDatagram& out) {
@@ -234,7 +276,7 @@ static bool PopReadyPacketLocked(int sockfd, Clock::time_point now, DelayedDatag
     for (auto it = g_inQueue.begin(); it != g_inQueue.end(); ++it) {
         if (it->sockfd != sockfd) continue;
         auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->arriveTime).count();
-        if (!releaseAll && ageMs < delayMs) {
+        if (!releaseAll && ageMs < delayMs && ageMs < kMaxPacketAgeMs) {
             return false; // head packet for this socket isn't ripe yet; preserve order
         }
         out = std::move(*it);
@@ -296,7 +338,7 @@ static ssize_t HookRecvFrom(int sockfd, void* buf, size_t len, int flags,
     if (fromUE4 && IsGameUdpSocket(sockfd, nullptr)) {
         g_gameUdpSock.store(sockfd, std::memory_order_relaxed);
     }
-    bool holding = g_holding.load(std::memory_order_relaxed);
+    bool holding = HoldingActive();
     bool hasQueued = g_queuedCount.load(std::memory_order_relaxed) > 0;
     if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !buf || len == 0 || !fromUE4) {
         return orig(sockfd, buf, len, flags, src_addr, addrlen);
@@ -340,7 +382,7 @@ static ssize_t HookRecv(int sockfd, void* buf, size_t len, int flags) {
     if (fromUE4 && IsGameUdpSocket(sockfd, nullptr)) {
         g_gameUdpSock.store(sockfd, std::memory_order_relaxed);
     }
-    bool holding = g_holding.load(std::memory_order_relaxed);
+    bool holding = HoldingActive();
     bool hasQueued = g_queuedCount.load(std::memory_order_relaxed) > 0;
     if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !buf || len == 0 || !fromUE4) {
         return orig(sockfd, buf, len, flags);
@@ -373,7 +415,7 @@ static ssize_t HookRecvMsg(int sockfd, struct msghdr* msg, int flags) {
     RecvMsgFn orig = g_orig_recvmsg ? g_orig_recvmsg : &recvmsg;
     uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     const bool fromUE4 = IsFSocketBSDRecvCaller(lr);
-    bool holding = g_holding.load(std::memory_order_relaxed);
+    bool holding = HoldingActive();
     bool hasQueued = g_queuedCount.load(std::memory_order_relaxed) > 0;
     if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !msg || msg->msg_iovlen <= 0 || !msg->msg_iov || !fromUE4) {
         return orig(sockfd, msg, flags);
@@ -416,73 +458,264 @@ static ssize_t HookRecvMsg(int sockfd, struct msghdr* msg, int flags) {
     return orig(sockfd, msg, flags);
 }
 
+static int CountFdSet(const fd_set* s, int nfds) {
+    int count = 0;
+    int limit = (nfds < FD_SETSIZE) ? nfds : FD_SETSIZE;
+    for (int fd = 0; fd < limit; ++fd) {
+        if (FD_ISSET(fd, s)) ++count;
+    }
+    return count;
+}
+
+static bool AnyFdSet(const fd_set* s, int nfds) {
+    int limit = (nfds < FD_SETSIZE) ? nfds : FD_SETSIZE;
+    for (int fd = 0; fd < limit; ++fd) {
+        if (FD_ISSET(fd, s)) return true;
+    }
+    return false;
+}
+
 static int HookSelect(int nfds, fd_set* readfds, fd_set* writefds, fd_set* errorfds, struct timeval* timeout) {
     SelectFn orig = g_orig_select ? g_orig_select : &select;
-    if (!readfds || nfds <= 0 || g_queuedCount.load(std::memory_order_relaxed) == 0) {
+    int gameFd = g_gameUdpSock.load(std::memory_order_relaxed);
+    if (!readfds || nfds <= 0 || gameFd < 0 || gameFd >= nfds || gameFd >= FD_SETSIZE ||
+        !FD_ISSET(gameFd, readfds)) {
         return orig(nfds, readfds, writefds, errorfds, timeout);
     }
-    fd_set ready{};
-    FD_ZERO(&ready);
-    int readyCnt = 0;
-    Clock::time_point now = Clock::now();
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        int limit = (nfds < FD_SETSIZE) ? nfds : FD_SETSIZE;
-        for (int fd = 0; fd < limit; ++fd) {
-            if (FD_ISSET(fd, readfds) && HasReadyPacketLocked(fd, now)) {
-                FD_SET(fd, &ready);
-                readyCnt++;
+    bool holding = HoldingActive();
+    if (!holding && g_queuedCount.load(std::memory_order_relaxed) == 0) {
+        return orig(nfds, readfds, writefds, errorfds, timeout);
+    }
+
+    const bool hasWrite = writefds != nullptr;
+    const bool hasError = errorfds != nullptr;
+    fd_set otherRead = *readfds;
+    FD_CLR(gameFd, &otherRead);
+
+    Clock::time_point start = Clock::now();
+    Clock::time_point deadline{};
+    bool haveDeadline = false;
+    if (timeout) {
+        int64_t us = static_cast<int64_t>(timeout->tv_sec) * 1000000LL + timeout->tv_usec;
+        if (us < 0) us = 0;
+        deadline = start + std::chrono::microseconds(us);
+        haveDeadline = true;
+    }
+
+    int stalledLoops = 0;
+    for (;;) {
+        Clock::time_point now = Clock::now();
+        holding = HoldingActive();
+        bool drainedAny = false;
+        if (holding) {
+            {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                if (g_inQueue.size() >= kMaxQueuedPkts) g_flushing.store(true, std::memory_order_release);
             }
+            int qBefore = g_queuedCount.load(std::memory_order_relaxed);
+            DrainKernelIntoQueue(gameFd);
+            drainedAny = g_queuedCount.load(std::memory_order_relaxed) != qBefore;
         }
-    }
-    if (readyCnt > 0) {
-        *readfds = ready;
-        if (writefds) FD_ZERO(writefds);
-        if (errorfds) FD_ZERO(errorfds);
-        return readyCnt;
-    }
-    int r = orig(nfds, readfds, writefds, errorfds, timeout);
-    if (r > 0 && g_holding.load(std::memory_order_relaxed)) {
-        int gameFd = g_gameUdpSock.load(std::memory_order_relaxed);
-        if (gameFd >= 0 && gameFd < nfds && gameFd < FD_SETSIZE && FD_ISSET(gameFd, readfds)) {
-            FD_CLR(gameFd, readfds);
-            --r;
+        bool qReady = false;
+        int nextRipeMs = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            qReady = HasReadyPacketLocked(gameFd, now);
+            if (!qReady) nextRipeMs = NextRipeDelayMsLocked(gameFd, now);
         }
+        if (qReady) {
+            fd_set r = otherRead;
+            fd_set w{};
+            fd_set e{};
+            if (hasWrite) w = *writefds;
+            if (hasError) e = *errorfds;
+            timeval zero{0, 0};
+            int r2 = orig(nfds, &r, hasWrite ? &w : nullptr, hasError ? &e : nullptr, &zero);
+            if (r2 < 0) return -1;
+            *readfds = r;
+            FD_SET(gameFd, readfds);
+            if (hasWrite) *writefds = w;
+            if (hasError) *errorfds = e;
+            return r2 + 1;
+        }
+
+        long waitMs = -1;
+        if (haveDeadline) {
+            long rem = static_cast<long>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem <= 0) {
+                FD_ZERO(readfds);
+                if (hasWrite) FD_ZERO(writefds);
+                if (hasError) FD_ZERO(errorfds);
+                return 0;
+            }
+            waitMs = rem;
+        }
+        if (nextRipeMs >= 0 && (waitMs < 0 || nextRipeMs < waitMs)) waitMs = nextRipeMs;
+        if (waitMs == 0) waitMs = 1;
+        timeval tv{};
+        timeval* tvp = nullptr;
+        if (waitMs >= 0) {
+            tv.tv_sec = waitMs / 1000;
+            tv.tv_usec = (waitMs % 1000) * 1000;
+            tvp = &tv;
+        }
+        fd_set r = otherRead;
+        FD_SET(gameFd, &r);
+        fd_set w{};
+        fd_set e{};
+        if (hasWrite) w = *writefds;
+        if (hasError) e = *errorfds;
+        int r2 = orig(nfds, &r, hasWrite ? &w : nullptr, hasError ? &e : nullptr, tvp);
+        if (r2 < 0) return -1;
+        if (r2 == 0) continue;
+
+        bool gameKernelReady = FD_ISSET(gameFd, &r);
+        FD_CLR(gameFd, &r);
+
+        bool anyOther = AnyFdSet(&r, nfds);
+        if (!anyOther && hasWrite) anyOther = AnyFdSet(&w, nfds);
+        if (!anyOther && hasError) anyOther = AnyFdSet(&e, nfds);
+        bool reportGame = gameKernelReady && !holding;
+        if (!anyOther && !reportGame) {
+            if (drainedAny) {
+                stalledLoops = 0;
+                continue;
+            }
+            // Kernel said readable twice in a row without any new datagram (e.g. pending socket
+            // error): pass readability through so the game can handle it instead of spinning.
+            if (++stalledLoops >= 2) reportGame = true;
+            else continue;
+        }
+
+        bool qReady2 = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            qReady2 = HasReadyPacketLocked(gameFd, Clock::now());
+        }
+        *readfds = r;
+        if (qReady2 || reportGame) FD_SET(gameFd, readfds);
+        if (hasWrite) *writefds = w;
+        if (hasError) *errorfds = e;
+        int count = CountFdSet(readfds, nfds);
+        if (hasWrite) count += CountFdSet(writefds, nfds);
+        if (hasError) count += CountFdSet(errorfds, nfds);
+        return count;
     }
-    return r;
 }
 
 static int HookPoll(struct pollfd* fds, nfds_t nfds, int timeout) {
     PollFn orig = g_orig_poll ? g_orig_poll : &poll;
-    if (!fds || nfds == 0 || g_queuedCount.load(std::memory_order_relaxed) == 0) {
+    if (!fds || nfds == 0) return orig(fds, nfds, timeout);
+    int gameFd = g_gameUdpSock.load(std::memory_order_relaxed);
+    int gameIdx = -1;
+    if (gameFd >= 0) {
+        for (nfds_t i = 0; i < nfds; ++i) {
+            if (fds[i].fd == gameFd && (fds[i].events & (POLLIN | POLLPRI))) {
+                gameIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    bool holding = HoldingActive();
+    if (gameIdx < 0 || (!holding && g_queuedCount.load(std::memory_order_relaxed) == 0)) {
         return orig(fds, nfds, timeout);
     }
-    int readyCnt = 0;
-    Clock::time_point now = Clock::now();
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
+
+    std::vector<struct pollfd> tmp(nfds);
+    Clock::time_point start = Clock::now();
+    Clock::time_point deadline{};
+    bool haveDeadline = timeout >= 0;
+    if (haveDeadline) deadline = start + std::chrono::milliseconds(timeout);
+
+    int stalledLoops = 0;
+    for (;;) {
+        Clock::time_point now = Clock::now();
+        holding = HoldingActive();
+        bool drainedAny = false;
+        if (holding) {
+            {
+                std::lock_guard<std::mutex> lk(g_mtx);
+                if (g_inQueue.size() >= kMaxQueuedPkts) g_flushing.store(true, std::memory_order_release);
+            }
+            int qBefore = g_queuedCount.load(std::memory_order_relaxed);
+            DrainKernelIntoQueue(gameFd);
+            drainedAny = g_queuedCount.load(std::memory_order_relaxed) != qBefore;
+        }
+        bool qReady = false;
+        int nextRipeMs = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            qReady = HasReadyPacketLocked(gameFd, now);
+            if (!qReady) nextRipeMs = NextRipeDelayMsLocked(gameFd, now);
+        }
+        if (qReady) {
+            for (nfds_t i = 0; i < nfds; ++i) tmp[i] = fds[i];
+            tmp[gameIdx].fd = -1;
+            tmp[gameIdx].revents = 0;
+            int r = orig(tmp.data(), nfds, 0);
+            if (r < 0) return -1;
+            for (nfds_t i = 0; i < nfds; ++i) fds[i].revents = tmp[i].revents;
+            fds[gameIdx].revents |= POLLIN;
+            return r + 1;
+        }
+
+        long waitMs = -1;
+        if (haveDeadline) {
+            long rem = static_cast<long>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem <= 0) {
+                for (nfds_t i = 0; i < nfds; ++i) fds[i].revents = 0;
+                return 0;
+            }
+            waitMs = rem;
+        }
+        if (nextRipeMs >= 0 && (waitMs < 0 || nextRipeMs < waitMs)) waitMs = nextRipeMs;
+        if (waitMs == 0) waitMs = 1;
+        int outTimeout = (waitMs < 0) ? -1 : static_cast<int>(waitMs);
+        for (nfds_t i = 0; i < nfds; ++i) tmp[i] = fds[i];
+        int r = orig(tmp.data(), nfds, outTimeout);
+        if (r < 0) return -1;
+        if (r == 0) continue;
+
+        bool anyOther = false;
+        bool gameKernelReady = false;
+        uint16_t gameOtherBits = 0;
         for (nfds_t i = 0; i < nfds; ++i) {
-            fds[i].revents = 0;
-            if ((fds[i].events & POLLIN) && fds[i].fd >= 0 && HasReadyPacketLocked(fds[i].fd, now)) {
-                fds[i].revents = POLLIN;
-                readyCnt++;
+            if (static_cast<int>(i) == gameIdx) {
+                if (tmp[i].revents & (POLLIN | POLLPRI)) gameKernelReady = true;
+                gameOtherBits = tmp[i].revents & static_cast<uint16_t>(~(POLLIN | POLLPRI));
+                if (gameOtherBits != 0) anyOther = true;
+                continue;
             }
+            if (tmp[i].revents != 0) anyOther = true;
         }
-    }
-    if (readyCnt > 0) return readyCnt;
-    int r = orig(fds, nfds, timeout);
-    if (r > 0 && g_holding.load(std::memory_order_relaxed)) {
-        int gameFd = g_gameUdpSock.load(std::memory_order_relaxed);
-        if (gameFd >= 0) {
-            for (nfds_t i = 0; i < nfds; ++i) {
-                if (fds[i].fd == gameFd && (fds[i].revents & POLLIN)) {
-                    fds[i].revents &= ~POLLIN;
-                    if (fds[i].revents == 0 && r > 0) --r;
-                }
+        bool reportGame = gameKernelReady && !holding;
+        if (!anyOther && !reportGame) {
+            if (drainedAny) {
+                stalledLoops = 0;
+                continue;
             }
+            if (++stalledLoops >= 2) reportGame = true;
+            else continue;
         }
+
+        bool qReady2 = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mtx);
+            qReady2 = HasReadyPacketLocked(gameFd, Clock::now());
+        }
+        for (nfds_t i = 0; i < nfds; ++i) {
+            fds[i].revents = (static_cast<int>(i) == gameIdx) ? 0 : tmp[i].revents;
+        }
+        fds[gameIdx].revents |= gameOtherBits;
+        if (qReady2 || reportGame) fds[gameIdx].revents |= POLLIN;
+        int count = 0;
+        for (nfds_t i = 0; i < nfds; ++i) {
+            if (fds[i].revents != 0) ++count;
+        }
+        return count;
     }
-    return r;
 }
 
 void RebindInImage(const ::mach_header* mh, intptr_t slide) {
@@ -676,6 +909,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
           float localHp, bool isDead) {
     const auto& bt = Config::Get().backtrack;
     Clock::time_point now = Clock::now();
+    g_lastTickMs.store(SteadyNowMs(), std::memory_order_relaxed);
     g_rewindVisuals.clear();
 
     if (!world || !localPawn) {

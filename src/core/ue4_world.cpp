@@ -236,20 +236,25 @@ static const char* LookupWeaponName(int32_t id) {
         case 101004: return "M416"; case 101005: return "Groza"; case 101006: return "AUG";
         case 101007: return "QBZ"; case 101008: return "M762"; case 101009: return "Mk47";
         case 101010: return "G36C"; case 101012: return "HoneyBadger"; case 101100: return "FAMAS";
+        case 101101: return "ASM Abakan"; case 101102: return "ACE32";
         case 102001: return "UZI"; case 102002: return "UMP"; case 102003: return "Vector";
         case 102004: return "Thompson"; case 102005: return "Bizon"; case 102007: return "MP5K";
+        case 102105: return "P90";
         case 103001: return "Kar98k"; case 103002: return "M24"; case 103003: return "AWM";
         case 103004: return "Win94"; case 103005: return "SKS"; case 103006: return "VSS";
         case 103007: return "Mini14"; case 103008: return "MK14"; case 103009: return "SLR";
-        case 103010: return "QBU"; case 104001: return "S686"; case 104002: return "S1897";
+        case 103010: return "QBU"; case 103100: return "MK12"; case 103102: return "DSR";
+        case 103103: return "M1 Garand";
+        case 104001: return "S686"; case 104002: return "S1897";
         case 104003: return "S12K"; case 104004: return "DBS"; case 104101: return "M1014"; case 104102: return "NS2000";
         case 105001: return "M249"; case 105002: return "DP-28"; case 105010: return "MG3";
         case 106001: return "P92"; case 106002: return "P1911"; case 106003: return "R1895";
         case 106004: return "P18C"; case 106005: return "R45"; case 106006: return "Sawed-off";
-        case 106007: return "Flare"; case 106010: return "Deagle";
+        case 106007: return "Flare"; case 106008: return "Skorpion"; case 106010: return "Deagle";
+        case 106011: return "Dual MP7";
         case 107001: return "Crossbow";
         case 108001: return "Machete"; case 108002: return "Crowbar";
-        case 108003: return "Sickle"; case 108004: return "Pan";
+        case 108003: return "Melee"; case 108004: return "Pan"; case 108005: return "Sickle";
         default: return nullptr;
     }
 }
@@ -787,12 +792,16 @@ bool CollectWorld(
                 auto it = g_hitTrack.find(actor);
                 if (it != g_hitTrack.end()) {
                     ActorHitTrack& ht = it->second;
-                    if (!ht.deadCounted && ht.lastHealth > 0.0f && (frameTick - ht.tick) <= 4u) {
+                    // bDead is the only authoritative elimination flag: HP reaching 0 without it
+                    // is a knockdown, so the kill is only emitted here.
+                    if (!ht.deadCounted && ht.tick != 0 && (frameTick - ht.tick) <= 8u) {
                         DamageEvent ev;
                         ev.actor = actor;
                         ev.worldPos = ht.lastPos;
-                        ev.amount = ht.lastHealth;
+                        ev.amount = ht.lastHealth > 0.0f ? ht.lastHealth : 0.0f;
                         ev.killed = true;
+                        ReadFString(actor + Offsets::Char_PlayerName, ev.name, sizeof(ev.name));
+                        if (ev.name[0] == '\0') std::snprintf(ev.name, sizeof(ev.name), "Enemy");
                         g_damageEvents.push_back(ev);
                         g_killCount++;
                     }
@@ -852,12 +861,11 @@ bool CollectWorld(
                         ev.actor = actor;
                         ev.worldPos = hitPos;
                         ev.amount = dmg;
-                        bool killed = (hp <= 0.0f);
-                        ev.killed = killed && !ht.deadCounted;
-                        if (ev.killed) {
-                            g_killCount++;
-                            ht.deadCounted = true;
-                        }
+                        ev.remain = hp > 0.0f ? hp : 0.0f;
+                        // HP hitting 0 with bDead still clear is a knockdown, not a kill.
+                        ev.knocked = (hp <= 0.0f);
+                        ReadFString(actor + Offsets::Char_PlayerName, ev.name, sizeof(ev.name));
+                        if (ev.name[0] == '\0') std::snprintf(ev.name, sizeof(ev.name), "Enemy");
                         g_damageEvents.push_back(ev);
                     }
                 } else {
@@ -1130,7 +1138,18 @@ bool CollectWorld(
         obj.distanceMeters = pov.Location.DistToMeters(obj.worldPos);
         if (obj.kind == OBJ_VEHICLE) RefreshVehicleTelemetry(obj, frameTick);
         obj.onScreen = WorldToScreen(obj.worldPos, pov, screenW, screenH, obj.screenPos);
-        if (obj.onScreen) outObjects.push_back(obj);
+        if (obj.onScreen) {
+            outObjects.push_back(obj);
+            continue;
+        }
+        if (cfg.item.itemArrows &&
+            (obj.kind == OBJ_AIRDROP || obj.kind == OBJ_TOMBBOX || obj.kind == OBJ_VEHICLE)) {
+            ComputeOffscreenArrow(obj.worldPos, pov, screenW, screenH, cfg.player.arrowRadius, obj.arrowPos, obj.arrowYaw);
+            if (std::fabsf(obj.arrowYaw) > 40.0f) {
+                obj.offscreenArrow = true;
+                outObjects.push_back(obj);
+            }
+        }
     }
     return true;
 }

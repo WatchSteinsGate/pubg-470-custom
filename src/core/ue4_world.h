@@ -73,10 +73,14 @@ struct WorldObjectSnapshot {
     int32_t itemOrVehId = 0;
     float distanceMeters = 0.0f;
     uint32_t colorHex = 0xFFFFFFFF;
-    char label[48] = {};
+    char label[96] = {};
     FVector worldPos;
     FVector2D screenPos;
     bool onScreen = false;
+    // Offscreen edge arrow (itemArrows): screen pos + yaw relative to view
+    FVector2D arrowPos;
+    float arrowYaw = 0.0f;
+    bool offscreenArrow = false;
     // Vehicle telemetry (OBJ_VEHICLE only, refreshed throttled)
     uint8_t vehCategory = 2;   // 0..26 vehicle toggle category
     float speedKmh = 0.0f;     // from actor velocity
@@ -100,7 +104,10 @@ struct DamageEvent {
     uintptr_t actor = 0;
     FVector worldPos;
     float amount = 0.0f;
-    bool killed = false;
+    float remain = 0.0f;       // target HP left after the hit (0 when downed/killed)
+    bool killed = false;       // bDead set: real elimination
+    bool knocked = false;      // HP reached 0 but bDead is not set: knockdown only
+    char name[28] = {};        // target name at event time
 };
 
 // Events spawned during the most recent CollectWorld() call (cleared each call)

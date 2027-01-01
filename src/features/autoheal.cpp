@@ -78,10 +78,13 @@ bool CallUseItem(uintptr_t pc, int32_t itemId) {
         s_fn = UE4Names::GetCachedFunction("Function ShadowTrackerExtra.STExtraPlayerController.UseItem");
     }
     if (!s_fn) return false;
+    // Oversized, zero-initialised parm buffer: ProcessEvent reads ParmsSize bytes from this
+    // block, so keep 64 bytes of valid storage even if UseItem declares more than the item id.
     struct Params {
         int32_t itemId;
-        int32_t pad;
-    } params{ itemId, 0 };
+        uint8_t pad[60];
+    } params{};
+    params.itemId = itemId;
     UE4Names::ProcessEvent(pc, s_fn, &params);
     return true;
 }

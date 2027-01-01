@@ -91,6 +91,21 @@ namespace Offsets {
     constexpr uintptr_t Bullet_Ammo           = 0x658;  // int32
     constexpr uintptr_t ShootEntity_Crosshair = 0xD28;  // 2x float (8 bytes)
 
+    // UShootWeaponEntity recoil / spread multiplier fields (floats). Layout matches the
+    // 0xB90..0xC83 accessory block zeroed by smallCrosshair (PxExtObjc "Tam Cong" range).
+    // Zeroing them removes the attachment/modifier recoil & spread scaling (same approach
+    // as the classic ShootWeaponEntity Accessories*Factor no-recoil write).
+    constexpr uintptr_t ShootEnt_AccVRecoil        = 0xBC8; // AccessoriesVRecoilFactor
+    constexpr uintptr_t ShootEnt_AccRecovery       = 0xBCC; // AccessoriesRecoveryFactor
+    constexpr uintptr_t ShootEnt_AccHRecoil        = 0xBD0; // AccessoriesHRecoilFactor
+    constexpr uintptr_t ShootEnt_AccDeviation      = 0xBF0; // AccessoriesDeviationFactor
+    constexpr uintptr_t ShootEnt_GameDeviation     = 0xC2C; // GameDeviationFactor
+    constexpr uintptr_t ShootEnt_GameDevAccuracy   = 0xC30; // GameDeviationAccuracy
+    constexpr uintptr_t ShootEnt_ShotGunCenterPerc = 0xC34; // ShotGunCenterPerc
+    constexpr uintptr_t ShootEnt_ShotGunVSpread    = 0xC38; // ShotGunVerticalSpread
+    constexpr uintptr_t ShootEnt_ShotGunHSpread    = 0xC3C; // ShotGunHorizontalSpread
+    constexpr uintptr_t ShootEnt_VehDevAngle       = 0xC4C; // VehicleWeaponDeviationAngle
+
     constexpr uintptr_t Grenade_ItemID        = 0x67C;  // STExtraGrenadeBase define ID (602001..602004)
     constexpr float     Grenade_GravityZ      = 980.0f; // UE cm/s^2 fallback for trajectory preview
 

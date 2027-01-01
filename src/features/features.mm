@@ -125,6 +125,22 @@ void ApplyMemoryFeatures(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t localP
         WriteIfChanged<uint32_t>(shootEnt + 0xC7C, 0);
     }
 
+    if (mem.noRecoil) {
+        static constexpr uintptr_t kRecoilFactors[] = {
+            Offsets::ShootEnt_AccVRecoil, Offsets::ShootEnt_AccRecovery,
+            Offsets::ShootEnt_AccHRecoil, Offsets::ShootEnt_AccDeviation,
+            Offsets::ShootEnt_GameDeviation, Offsets::ShootEnt_GameDevAccuracy,
+            Offsets::ShootEnt_ShotGunCenterPerc, Offsets::ShootEnt_ShotGunVSpread,
+            Offsets::ShootEnt_ShotGunHSpread, Offsets::ShootEnt_VehDevAngle,
+        };
+        for (uintptr_t off : kRecoilFactors) {
+            float v = Mem::Read<float>(shootEnt + off);
+            if (std::isfinite(v) && v != 0.0f && v > -4.0f && v < 4.0f) {
+                WriteIfChanged<float>(shootEnt + off, 0.0f);
+            }
+        }
+    }
+
     if (mem.noWeaponShake && Mem::IsValidPtr(attr)) {
         WriteIfChanged<float>(attr + 0x2E8, 0.0f);
         WriteIfChanged<float>(attr + 0x2EC, 0.0f);
@@ -141,13 +157,40 @@ void RandomizeSkins() {
     }
 }
 
-static bool IsSlotHelm(int32_t id) {
-    return (id >= 502001 && id <= 502006) || (id >= 1502001001 && id <= 1502999999);
+enum GearKind {
+    kGearNone = 0,
+    kGearBackpack = 1,
+    kGearHelmet = 2,
+    kGearArmor = 3,
+    kGearAttachment = 4,
+};
+
+// Item-ID families (4.7.0): 501xxx backpack, 502xxx helmet, 503xxx armor/vest,
+// 1501.. / 1502.. / 1503.. skinned variants; 201xxx..209xxx weapon attachments.
+static int GearKindFromId(int32_t id) {
+    if ((id >= 501001 && id <= 501999) || (id >= 1501001001 && id <= 1501999999)) return kGearBackpack;
+    if ((id >= 502001 && id <= 502999) || (id >= 1502001001 && id <= 1502999999)) return kGearHelmet;
+    if ((id >= 503001 && id <= 503999) || (id >= 1503001001 && id <= 1503999999)) return kGearArmor;
+    if (id >= 201001 && id <= 209999) return kGearAttachment;
+    return kGearNone;
 }
 
-static bool IsSlotBag(int32_t id) {
-    return (id >= 501001 && id <= 501015) || (id >= 1501001001 && id <= 1501999999);
+// Gear families repeat Lv1..Lv3 (xx1/xx4 = Lv1, xx2/xx5 = Lv2, xx3/xx6 = Lv3).
+static int GearLevelFromId(int32_t id) {
+    int32_t tail = id % 100;
+    if (tail <= 0) return 0;
+    int32_t lv = tail % 3;
+    return lv == 0 ? 3 : lv;
 }
+
+static bool IsWeaponId(int32_t id) {
+    int32_t cat = id / 1000;
+    return cat >= 101 && cat <= 108;
+}
+
+static bool IsSlotHelm(int32_t id) { return GearKindFromId(id) == kGearHelmet && GearLevelFromId(id) >= 1; }
+static bool IsSlotBag(int32_t id) { return GearKindFromId(id) == kGearBackpack && GearLevelFromId(id) >= 1; }
+static bool IsSlotVest(int32_t id) { return GearKindFromId(id) == kGearArmor && GearLevelFromId(id) >= 1; }
 
 void ApplySkinMod(uintptr_t world, uintptr_t pc, uintptr_t localPawn) {
     const auto& sk = Config::Get().skin;
@@ -158,6 +201,12 @@ void ApplySkinMod(uintptr_t world, uintptr_t pc, uintptr_t localPawn) {
     uint32_t helmId = SelectedSkinID(2);
     uint32_t chuteId = SelectedSkinID(3);
     uint32_t gliderId = SelectedSkinID(4);
+    uint32_t armorId = sk.modArmor ? sk.armorSkinId : 0;
+
+    // EAvatarSlotType (4.7.0 survey): 8 = Backpack, 9 = Helmet, 10 = Armor.
+    constexpr int32_t kSlotBackpack = 8;
+    constexpr int32_t kSlotHelmet = 9;
+    constexpr int32_t kSlotArmor = 10;
 
     if (Mem::IsValidPtr(pc) && (sk.lobbySkin || sk.gunInBag || sk.modWeapon)) {
         uintptr_t lobbyWpnMgr = Mem::Read<uintptr_t>(pc + Offsets::PC_LobbyWeaponMgr);
@@ -202,8 +251,9 @@ void ApplySkinMod(uintptr_t world, uintptr_t pc, uintptr_t localPawn) {
                     uint32_t want = 0;
                     if (sType == 5 && sk.modOutfit) want = outfitId;
                     else if (sType == 2 && sk.modOutfit && outfitId > 0) want = outfitId;
-                    else if (sType == 8 && sk.modHelmet && IsSlotHelm(curId)) want = helmId;
-                    else if (sType == 9 && sk.modBackpack && IsSlotBag(curId)) want = bagId;
+                    else if (sType == kSlotBackpack && sk.modBackpack && IsSlotBag(curId)) want = bagId;
+                    else if (sType == kSlotHelmet && sk.modHelmet && IsSlotHelm(curId)) want = helmId;
+                    else if (sType == kSlotArmor && sk.modArmor && armorId > 0 && IsSlotVest(curId)) want = armorId;
                     else if (sType == 11 && sk.modParachute) want = chuteId;
                     else if (sType == 15 && sk.modGlider) want = gliderId;
                     if (want > 0 && curId != static_cast<int32_t>(want)) {
@@ -233,7 +283,9 @@ void ApplySkinMod(uintptr_t world, uintptr_t pc, uintptr_t localPawn) {
                     if (Mem::IsValidPtr(attData) && attCnt > 0 && attCnt <= 32) {
                         for (int32_t i = 0; i < attCnt; ++i) {
                             uintptr_t slot = attData + static_cast<uintptr_t>(i) * 0x28 + 4;
-                            if (Mem::Read<int32_t>(slot) != static_cast<int32_t>(wantWpn)) {
+                            int32_t entryId = Mem::Read<int32_t>(slot);
+                            if (entryId != 0 && GearKindFromId(entryId) != kGearAttachment && !IsWeaponId(entryId)) continue;
+                            if (entryId != static_cast<int32_t>(wantWpn)) {
                                 Mem::Write<int32_t>(slot, static_cast<int32_t>(wantWpn));
                                 changed = true;
                             }
@@ -446,7 +498,9 @@ static WeaponBallistics GetWeaponBallistics(uintptr_t localPawn) {
         case 103008: wb = { 85300.0f, 0.00065f, 0.82f, 100.0f, false, true  }; break; // Mk14
         case 103009: wb = { 84000.0f, 0.00065f, 0.82f, 100.0f, false, true  }; break; // SLR
         case 103005: wb = { 80000.0f, 0.00070f, 0.82f, 100.0f, false, true  }; break; // SKS
-        case 103013: wb = { 93000.0f, 0.00055f, 0.80f, 100.0f, false, true  }; break; // Mk12
+        case 103102: wb = { 79000.0f, 0.00060f, 0.82f, 100.0f, true,  false }; break; // DSR
+        case 103103: wb = { 87000.0f, 0.00065f, 0.82f, 100.0f, false, true  }; break; // M1 Garand
+        case 103100: wb = { 93000.0f, 0.00055f, 0.80f, 100.0f, false, true  }; break; // Mk12
         case 103006: wb = { 33000.0f, 0.00120f, 0.90f, 100.0f, false, true  }; break; // VSS (subsonic!)
         // 5.56 ARs
         case 101004: wb = { 88000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // M416
@@ -456,6 +510,8 @@ static WeaponBallistics GetWeaponBallistics(uintptr_t localPawn) {
         case 101007: wb = { 87000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // QBZ
         case 101010: wb = { 87000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // G36C
         case 101100: wb = { 92500.0f, 0.00070f, 0.82f, 100.0f, false, false }; break; // FAMAS
+        case 101101: wb = { 87000.0f, 0.00075f, 0.82f, 100.0f, false, false }; break; // ASM Abakan
+        case 101102: wb = { 71500.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // ACE32
         // 7.62 ARs
         case 101001: wb = { 71500.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // AKM
         case 101005: wb = { 71500.0f, 0.00085f, 0.85f, 100.0f, false, false }; break; // Groza
@@ -473,6 +529,9 @@ static WeaponBallistics GetWeaponBallistics(uintptr_t localPawn) {
         case 102004: wb = { 28000.0f, 0.00120f, 0.90f,  50.0f, false, false }; break; // Thompson
         case 102005: wb = { 40800.0f, 0.00110f, 0.90f,  50.0f, false, false }; break; // Bizon
         case 102007: wb = { 40000.0f, 0.00110f, 0.90f,  50.0f, false, false }; break; // MP5K
+        case 102105: wb = { 40000.0f, 0.00110f, 0.90f,  50.0f, false, false }; break; // P90
+        case 106008: wb = { 38000.0f, 0.00120f, 0.90f,  50.0f, false, false }; break; // Skorpion
+        case 106011: wb = { 38000.0f, 0.00120f, 0.90f,  50.0f, false, false }; break; // Dual MP7
         default:
             if (wid / 1000 == 103) wb.isDMR = true;
             else if (wid / 1000 == 102) { wb.speedCm = 38000.0f; wb.zeroDistM = 50.0f; }
