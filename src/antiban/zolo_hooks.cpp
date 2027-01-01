@@ -625,11 +625,39 @@ static void* HookShadowAnoSDKIoctl(uint32_t cmd, void* data) {
     return reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, data);
 }
 
+// anogs 0x291A4 dispatcher also accepts string-verb commands from the game
+// (SetKV|k=v| -> 0xFAA14 flag store; IsEnabled_*; CloseUserTagScan/CloseEmulatorScan/
+// CloseCloudPhoneScan/CloseAntiBlackModule/CloseDevInfoCollect/CloseReportData4Collect,
+// StartSecScan, EnableGameReport, OpenMrpcsBridge/CloseMrpcsBridge). Those are the
+// server->game->anogs remote switches (88 keys read via 0xAEA24); drop them here.
+static bool IsServerSwitchCmd(uint64_t p) {
+    if (!Mem::IsValidPtr(p)) return false;
+    const char* s = reinterpret_cast<const char*>(p);
+    static const char* const kPrefix[] = {
+        "SetKV|", "IsEnabled_", "CloseUserTagScan", "CloseEmulatorScan",
+        "CloseCloudPhoneScan", "CloseAntiBlackModule", "CloseDevInfoCollect",
+        "CloseReportData4Collect", "CloseMrpcsBridge", "OpenMrpcsBridge",
+        "StartSecScan", "EnableGameReport", "OpenVerificationLog",
+    };
+    for (const char* pfx : kPrefix) {
+        size_t n = strlen(pfx);
+        bool ok = true;
+        for (size_t i = 0; i < n; ++i) {
+            char c = s[i];
+            if (c == 0 || tolower(static_cast<unsigned char>(c)) !=
+                          tolower(static_cast<unsigned char>(pfx[i]))) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 // AnoSDKIoctlOld resolves to anogs 0x291A4, which is already hooked through __HOOK_DATA slot 32
 // (HookAnoSDKIoctl does the kZeroMask + cmd 0x12 double-call + scrub). Pure forward here so
 // cmd 0x12 executes twice, not four times.
 static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
     if (!g_orig_shadow_anosdk_ioctl_old) return 0;
+    if (IsServerSwitchCmd(a1)) return 0;
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
     return reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
 }
@@ -644,6 +672,9 @@ static void* HookShadowAnoSDKGetReportData() {
         memcpy(&payload, reinterpret_cast<const uint8_t*>(res) + 2, sizeof(payload));
         if (len >= 4 && len <= 0x4000 && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(payload))) {
             ScrubAnoBuffer(payload, len);
+            // Report payload is the telemetry blob the server reviews after a report.
+            // Blank it entirely so the upload carries no device or check data.
+            memset(payload, 0, len);
         }
     }
     return res;
@@ -659,6 +690,9 @@ static void* HookShadowAnoSDKGetReportData2(void* a0, void* a1, void* a2) {
         memcpy(&payload, reinterpret_cast<const uint8_t*>(res) + 2, sizeof(payload));
         if (len >= 4 && len <= 0x4000 && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(payload))) {
             ScrubAnoBuffer(payload, len);
+            // Report payload is the telemetry blob the server reviews after a report.
+            // Blank it entirely so the upload carries no device or check data.
+            memset(payload, 0, len);
         }
     }
     return res;
