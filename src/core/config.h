@@ -31,6 +31,11 @@ struct ItemEspConfig {
     bool drawTombBox = false;
     bool drawAirdrop = false;
     bool drawVehicles = false;
+    // Vehicle telemetry ESP (all default OFF)
+    bool vehTelemetry = false;   // master toggle: vehicle speed/health/occupants
+    bool vehHealthBar = false;   // health-state bar next to vehicle label
+    bool vehSpeed = false;       // speed readout (km/h)
+    bool vehOccupants = false;   // occupant count readout
 
     // 30 Item categories (matches Zolo 1:1)
     bool ar = true;
@@ -198,6 +203,11 @@ struct AutoHealConfig {
     int cooldownMs = 5000;
 };
 
+struct ZoneInfoConfig {
+    bool enabled = false;          // safe-zone timer + edge distance HUD (default OFF)
+    bool airdropState = true;      // airdrop crate state labels (falling / landed / smoke / super)
+};
+
 struct CheatConfig {
     bool menuOpen = false;
     bool hideRecording = true;
@@ -212,6 +222,7 @@ struct CheatConfig {
     BacktrackConfig backtrack;
     HitMarkerConfig hitmarker;
     AutoHealConfig autoHeal;
+    ZoneInfoConfig zone;
 };
 
 inline CheatConfig& Get() {

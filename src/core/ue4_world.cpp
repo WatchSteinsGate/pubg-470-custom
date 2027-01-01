@@ -311,42 +311,119 @@ static bool FilterAndLabelItem(int32_t id, const Config::ItemEspConfig& ic, char
     return on;
 }
 
-static bool FilterAndLabelVehicle(uint8_t vtype, const Config::ItemEspConfig& ic, char* outLbl, size_t n) {
-    struct VMap { const char* name; int idx; };
-    const char* name = nullptr;
-    int idx = -1;
-    switch (vtype) {
-        case 1: case 2: name = "Motorbike"; idx = 0; break;
-        case 3: case 39: name = "Dacia"; idx = 1; break;
-        case 8: case 9: case 10: case 13: case 42: name = "UAZ"; idx = 2; break;
-        case 4: case 7: case 41: name = "Buggy"; idx = 3; break;
-        case 5: case 6: case 40: name = "Pickup"; idx = 4; break;
-        case 11: name = "Mini Bus"; idx = 5; break;
-        case 14: case 15: name = "Mirado"; idx = 6; break;
-        case 12: name = "PG117"; idx = 7; break;
-        case 16: name = "Aquarail"; idx = 8; break;
-        case 17: name = "Rony"; idx = 9; break;
-        case 18: name = "Scooter"; idx = 10; break;
-        case 19: name = "Snow Mobile"; idx = 11; break;
-        case 20: name = "Tuk Tuk"; idx = 12; break;
-        case 21: name = "Snow Bike"; idx = 13; break;
-        case 22: name = "Surf Board"; idx = 14; break;
-        case 24: name = "Snow Board"; idx = 15; break;
-        case 25: name = "Amphibious"; idx = 16; break;
-        case 26: name = "Lada Niva"; idx = 17; break;
-        case 34: name = "UAV"; idx = 18; break;
-        case 35: case 36: name = "Lamborghini"; idx = 20; break;
-        case 37: name = "Mega Drop"; idx = 19; break;
-        case 38: name = "Gold Mirado"; idx = 21; break;
-        case 43: case 23: name = "UH60"; idx = 23; break;
-        case 46: name = "CoupeRB"; idx = 24; break;
-        case 49: name = "Helicopter"; idx = 26; break;
-        case 51: name = "UTV"; idx = 25; break;
-        default: name = "Vehicle"; idx = 2; break;
-    }
+// ESTExtraVehicleShapeType (4.7.0 declaration order) -> display name + 27-way toggle category.
+struct VehicleShapeInfo {
+    const char* name;
+    uint8_t category;
+};
+
+static const VehicleShapeInfo kVehicleShapeTable[] = {
+    { "Vehicle", 2 },            // 0  VST_Unknown
+    { "Motorbike", 0 },          // 1  VST_Motorbike
+    { "Motorbike SideCart", 0 }, // 2  VST_Motorbike_SideCart
+    { "Dacia", 1 },              // 3  VST_Dacia
+    { "Mini Bus", 5 },           // 4  VST_MiniBus
+    { "Pickup", 4 },             // 5  VST_PickUp
+    { "Pickup", 4 },             // 6  VST_PickUp_1
+    { "Buggy", 3 },              // 7  VST_Buggy_0
+    { "UAZ", 2 },                // 8  VST_UAZ_0
+    { "UAZ", 2 },                // 9  VST_UAZ_1
+    { "UAZ", 2 },                // 10 VST_UAZ_2
+    { "PG117", 7 },              // 11 VST_PG117
+    { "Aquarail", 8 },           // 12 VST_Aquarail
+    { "UAZ", 2 },                // 13 VST_UAZ_3
+    { "Mirado", 6 },             // 14 VST_Mirado
+    { "Mirado", 6 },             // 15 VST_Mirado_1
+    { "Rony", 9 },               // 16 VST_Rony
+    { "Scooter", 10 },           // 17 VST_Scooter
+    { "Snow Mobile", 11 },       // 18 VST_SnowMobile
+    { "Tuk Tuk", 12 },           // 19 VST_TukTukTuk
+    { "Snow Bike", 13 },         // 20 VST_SnowBike
+    { "Surf Board", 14 },        // 21 VST_Surfboard
+    { "Snow Board", 15 },        // 22 VST_Snowboard
+    { "UH60", 23 },              // 23 VST_UH60
+    { "Amphibious", 16 },        // 24 VST_Amphibious
+    { "Lada Niva", 17 },         // 25 VST_LadaNiva
+    { "UAV", 18 },               // 26 VST_UAV
+    { "Loot Truck", 4 },         // 27 VST_LootTruck
+    { "ATG Motorcycle", 0 },     // 28 VST_ATGMotorCycle
+    { "Model Y", 1 },            // 29 VST_ModelY
+    { "ATV", 3 },                // 30 VST_ATV
+    { "SciFi", 1 },              // 31 VST_SciFi
+    { "Lion Dance", 12 },        // 32 VST_LionDance
+    { "UAZ PS", 2 },             // 33 VST_UAZ_PS
+    { "Mega Drop", 19 },         // 34 VST_MegaDrop
+    { "Lamborghini", 20 },       // 35 VST_Lamborghini
+    { "Lamborghini", 20 },       // 36 VST_Lamborghini_1
+    { "Gold Mirado", 21 },       // 37 VST_GoldMirado
+    { "Big Foot", 22 },          // 38 VST_BigFoot
+    { "Heavy Dacia", 1 },        // 39 VST_HeavyDacia
+    { "Heavy Pickup", 4 },       // 40 VST_HeavyPickup
+    { "Heavy Buggy", 3 },        // 41 VST_HeavyBuggy
+    { "Heavy UAZ", 2 },          // 42 VST_HeavyUAZ
+    { "Heavy UH60", 23 },        // 43 VST_HeavyUH60
+    { "Track Vehicle", 22 },     // 44 VST_TrackVehicle
+    { "Motorglider", 26 },       // 45 VST_Motorglider
+    { "CoupeRB", 24 },           // 46 VST_CoupeRB
+    { "Catapult", 25 },          // 47 VST_CatapultMachine
+    { "Medium Tank", 22 },       // 48 VST_MediumTank
+    { "WingMan", 26 },           // 49 VST_WingMan
+    { "Bike", 0 },               // 50 VST_Bike
+    { "UTV", 25 },               // 51 VST_UTV
+    { "Bike w/ Rack", 0 },       // 52 VST_Bike_WithRack
+    { "Light Tank", 22 },        // 53 VST_LightTank
+    { "Heavy Tank", 22 },        // 54 VST_HeavyTank
+};
+
+static bool FilterAndLabelVehicle(uint8_t vtype, const Config::ItemEspConfig& ic, char* outLbl, size_t n, uint8_t* outCat = nullptr) {
+    const VehicleShapeInfo* info = (vtype < sizeof(kVehicleShapeTable) / sizeof(kVehicleShapeTable[0]))
+        ? &kVehicleShapeTable[vtype] : nullptr;
+    int idx = info ? info->category : 2;
     if (idx < 0 || idx >= 27 || !ic.veh[idx]) return false;
-    std::snprintf(outLbl, n, "%s", name);
+    std::snprintf(outLbl, n, "%s", info ? info->name : "Vehicle");
+    if (outCat) *outCat = static_cast<uint8_t>(idx);
     return true;
+}
+
+// Vehicle telemetry getters (speed from actor velocity, throttled health/occupant queries)
+struct VehicleTelemetryCache {
+    uint32_t tick = 0;
+    float speedKmh = 0.0f;
+    uint8_t occupants = 0;
+    int8_t healthState = -1;
+};
+static std::unordered_map<uintptr_t, VehicleTelemetryCache> g_vehTelemetry;
+
+static float ReadVehicleSpeed(uintptr_t actor) {
+    return UE4Names::GetVehicleSpeedMps(actor) * 3.6f;
+}
+
+static uint8_t ReadVehicleOccupants(uintptr_t actor) {
+    int32_t n = UE4Names::GetVehicleOccupantCount(actor);
+    if (n < 0) n = 0;
+    if (n > 8) n = 8;
+    return static_cast<uint8_t>(n);
+}
+
+static int8_t ReadVehicleHealthState(uintptr_t actor) {
+    int32_t st = UE4Names::GetVehicleHealthState(actor);
+    if (st < 0 || st > 4) return -1;
+    return static_cast<int8_t>(st);
+}
+
+static void RefreshVehicleTelemetry(WorldObjectSnapshot& obj, uint32_t frameTick) {
+    if (!Config::Get().item.vehTelemetry) return;
+    auto& c = g_vehTelemetry[obj.actor];
+    uint32_t nowTick = frameTick ? frameTick : 1u;
+    if (c.tick == 0 || (nowTick - c.tick) >= 10u) {
+        c.tick = nowTick;
+        c.speedKmh = ReadVehicleSpeed(obj.actor);
+        c.occupants = ReadVehicleOccupants(obj.actor);
+        c.healthState = ReadVehicleHealthState(obj.actor);
+    }
+    obj.speedKmh = c.speedKmh;
+    obj.occupants = c.occupants;
+    obj.healthState = c.healthState;
 }
 
 enum CachedActorType : uint8_t {
@@ -566,6 +643,71 @@ static void ComputeOffscreenArrow(const FVector& worldPos, const FMinimalViewInf
     outPos.Y = screenH * 0.5f + std::sinf(rad) * r;
 }
 
+static uintptr_t ResolveCircleMgr(uintptr_t world) {
+    if (!Mem::IsValidPtr(world)) return 0;
+    uintptr_t gsList[2] = {
+        Mem::Read<uintptr_t>(world + Offsets::UWorld_GameState),
+        Mem::Read<uintptr_t>(world + 0x420)
+    };
+    for (uintptr_t gs : gsList) {
+        if (!Mem::IsValidPtr(gs)) continue;
+        uintptr_t mgr = Mem::Read<uintptr_t>(gs + Offsets::GameState_CircleMgrComp);
+        if (Mem::IsValidPtr(mgr) && UE4Names::IsActorA(mgr, "CircleMgr")) return mgr;
+    }
+    return 0;
+}
+
+bool GetZoneInfo(uintptr_t world, const FVector& playerPos, ZoneInfo& out) {
+    out = ZoneInfo{};
+    uintptr_t mgr = ResolveCircleMgr(world);
+    if (!mgr) return false;
+
+    out.blueCircle = Mem::Read<FVector>(mgr + Offsets::CircleMgr_BlueCircle);
+    out.whiteCircle = Mem::Read<FVector>(mgr + Offsets::CircleMgr_WhiteCircle);
+    out.circleIndex = Mem::Read<int32_t>(mgr + Offsets::CircleMgr_CircleIndex);
+
+    auto saneCircle = [](const FVector& c) {
+        return std::isfinite(c.X) && std::isfinite(c.Y) && std::isfinite(c.Z)
+            && std::fabsf(c.X) < 2.0e6f && std::fabsf(c.Y) < 2.0e6f
+            && c.Z >= 1.0f && c.Z < 2.0e6f;
+    };
+    out.blueValid = saneCircle(out.blueCircle);
+    out.whiteValid = saneCircle(out.whiteCircle);
+    if (!out.blueValid && !out.whiteValid) return false;
+
+    auto edgeDistM = [&](const FVector& c) {
+        float dx = playerPos.X - c.X;
+        float dy = playerPos.Y - c.Y;
+        return (std::sqrtf(dx * dx + dy * dy) - c.Z) / 100.0f; // + outside, - inside
+    };
+    if (out.blueValid) out.fromBlueEdgeM = edgeDistM(out.blueCircle);
+    if (out.whiteValid) out.fromWhiteEdgeM = edgeDistM(out.whiteCircle);
+
+    // Countdown to next circle phase (CircleMgrComponent::BlueToWhiteLeftTime(false) math).
+    if (out.circleIndex >= 0) {
+        if ((Mem::Read<uint8_t>(mgr + Offsets::CircleMgr_PhaseStateFlag) & 1u) != 0) {
+            int32_t count = Mem::Read<int32_t>(mgr + Offsets::CircleMgr_PhaseCountdown);
+            float ratio = Mem::Read<float>(mgr + Offsets::CircleMgr_PhaseRatio);
+            float t = (1.0f - ratio) * (float)count;
+            if (std::isfinite(t) && t >= 0.0f && t < 7200.0f) out.timeLeftSec = t;
+        } else {
+            int32_t cfgCount = Mem::Read<int32_t>(mgr + Offsets::CircleMgr_ConfigCount);
+            uintptr_t cfgData = Mem::Read<uintptr_t>(mgr + Offsets::CircleMgr_Configs);
+            if (cfgCount > 0 && cfgCount < 64 && out.circleIndex < cfgCount && Mem::IsValidPtr(cfgData)) {
+                float phaseLeft = Mem::Read<float>(mgr + Offsets::CircleMgr_PhaseLeft);
+                float phaseBase = Mem::Read<float>(mgr + Offsets::CircleMgr_PhaseBaseTime);
+                float worldTime = Mem::Read<float>(world + Offsets::UWorld_TimeSeconds);
+                float extra = Mem::Read<float>(cfgData + (uintptr_t)out.circleIndex * Offsets::CircleMgr_PhaseStride +
+                                               Offsets::CircleMgr_PhaseExtraTime);
+                float t = phaseLeft - (worldTime - phaseBase) + extra;
+                if (std::isfinite(t) && t < 7200.0f) out.timeLeftSec = t > 0.0f ? t : 0.0f;
+            }
+        }
+    }
+    out.valid = true;
+    return true;
+}
+
 bool CollectWorld(
     float screenW, float screenH, uint32_t frameTick,
     std::vector<PlayerSnapshot>& outPlayers,
@@ -605,6 +747,7 @@ bool CollectWorld(
         g_teamCache.clear();
         g_visCache.clear();
         g_velTrack.clear();
+        g_vehTelemetry.clear();
         g_loadoutCache.clear();
         g_hitTrack.clear();
         g_damageEvents.clear();
@@ -615,6 +758,7 @@ bool CollectWorld(
     if (g_teamCache.size() > 256) g_teamCache.clear();
     if (g_visCache.size() > 256) g_visCache.clear();
     if (g_velTrack.size() > 256) g_velTrack.clear();
+    if (g_vehTelemetry.size() > 256) g_vehTelemetry.clear();
     if (g_loadoutCache.size() > 256) g_loadoutCache.clear();
     if (g_hitTrack.size() > 512) g_hitTrack.clear();
 
@@ -920,8 +1064,9 @@ bool CollectWorld(
             if (ctype == CA_VEHICLE && cfg.item.drawVehicles && obj.distanceMeters <= cfg.item.vehicleDistance) {
                 if (!Mem::IsValidPtr(Mem::Read<uintptr_t>(actor + Offsets::Vehicle_SubComp))) continue;
                 uint8_t vt = Mem::Read<uint8_t>(actor + Offsets::Vehicle_Type);
-                if (!FilterAndLabelVehicle(vt, cfg.item, obj.label, sizeof(obj.label))) continue;
+                if (!FilterAndLabelVehicle(vt, cfg.item, obj.label, sizeof(obj.label), &obj.vehCategory)) continue;
                 obj.kind = OBJ_VEHICLE; obj.colorHex = 0xFF4FC3F7;
+                RefreshVehicleTelemetry(obj, frameTick);
                 g_cachedWorldObjs.push_back(obj);
             } else if (ctype == CA_PICKUP && cfg.item.drawItem && obj.distanceMeters <= cfg.item.itemDistance) {
                 int32_t id = Mem::Read<int32_t>(actor + Offsets::PickUp_ItemID);
@@ -937,12 +1082,22 @@ bool CollectWorld(
                     obj.kind = OBJ_AIRDROP; obj.colorHex = 0xFFFF7043;
                     g_cachedWorldObjs.push_back(obj);
                 } else if (!isDrop && cfg.item.drawTombBox && obj.distanceMeters <= cfg.item.itemDistance) {
-                    std::snprintf(obj.label, sizeof(obj.label), "%s", bt == 7 ? "LootBox" : "TombBox");
+                    const char* boxKind = bt == 7 ? "LootBox" : (bt == 2 ? "Treasure" : "TombBox");
+                    std::snprintf(obj.label, sizeof(obj.label), "%s", boxKind);
                     obj.kind = OBJ_TOMBBOX; obj.colorHex = 0xFFFFD54F;
                     g_cachedWorldObjs.push_back(obj);
                 }
             } else if (ctype == CA_AIRDROP && cfg.item.drawAirdrop && obj.distanceMeters <= 300.0f) {
-                std::snprintf(obj.label, sizeof(obj.label), "Airdrop");
+                if (cfg.zone.airdropState && UE4Names::IsActorA(actor, "AirDropBoxActor")) {
+                    bool isSuper = (Mem::Read<uint8_t>(actor + Offsets::AirDrop_bIsSuperAirdrop) & 1u) != 0;
+                    bool smoke = (Mem::Read<uint8_t>(actor + Offsets::AirDrop_bIsShowingSmoke) & 1u) != 0;
+                    bool landed = (Mem::Read<uint8_t>(actor + Offsets::AirDrop_bIsHitTheGround) & 1u) != 0;
+                    std::snprintf(obj.label, sizeof(obj.label), "%s %s",
+                        isSuper ? "SuperDrop" : "Airdrop",
+                        landed ? (smoke ? "Smoke" : "Landed") : "Falling");
+                } else {
+                    std::snprintf(obj.label, sizeof(obj.label), "Airdrop");
+                }
                 obj.kind = OBJ_AIRDROP; obj.colorHex = 0xFFFF7043;
                 g_cachedWorldObjs.push_back(obj);
             } else if (ctype == CA_GRENADE && (cfg.player.grenadeWarning || cfg.player.grenadeTimer) && obj.distanceMeters <= 50.0f) {
@@ -973,6 +1128,7 @@ bool CollectWorld(
 
     for (auto obj : g_cachedWorldObjs) {
         obj.distanceMeters = pov.Location.DistToMeters(obj.worldPos);
+        if (obj.kind == OBJ_VEHICLE) RefreshVehicleTelemetry(obj, frameTick);
         obj.onScreen = WorldToScreen(obj.worldPos, pov, screenW, screenH, obj.screenPos);
         if (obj.onScreen) outObjects.push_back(obj);
     }

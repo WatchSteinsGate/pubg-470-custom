@@ -77,6 +77,11 @@ struct WorldObjectSnapshot {
     FVector worldPos;
     FVector2D screenPos;
     bool onScreen = false;
+    // Vehicle telemetry (OBJ_VEHICLE only, refreshed throttled)
+    uint8_t vehCategory = 2;   // 0..26 vehicle toggle category
+    float speedKmh = 0.0f;     // from actor velocity
+    uint8_t occupants = 0;     // occupied seats / driver fallback
+    int8_t healthState = -1;   // ESTExtraVehicleHealthState 0..4, -1 unknown
     // Grenade ESP (fuse countdown, blast ring, trajectory preview)
     int32_t grenadeId = 0;
     float fuseRemain = -1.0f;      // seconds to detonation at sampleTimeSec (-1 = unknown)
@@ -102,6 +107,20 @@ struct DamageEvent {
 const std::vector<DamageEvent>& GetDamageEvents();
 // Running kill confirm count for the current match (reset on level change)
 int32_t GetKillCount();
+
+struct ZoneInfo {
+    bool valid = false;
+    bool blueValid = false;
+    bool whiteValid = false;
+    int32_t circleIndex = -1;
+    FVector blueCircle{};      // X, Y, Radius in cm (current blue zone)
+    FVector whiteCircle{};     // X, Y, Radius in cm (next safe zone)
+    float fromBlueEdgeM = 0.0f;   // + outside, - inside safe radius (meters)
+    float fromWhiteEdgeM = 0.0f;
+    float timeLeftSec = -1.0f;    // seconds to next circle phase (-1 unknown)
+};
+
+bool GetZoneInfo(uintptr_t world, const FVector& playerPos, ZoneInfo& out);
 
 uintptr_t GetGameBase();
 uintptr_t GetGWorld();

@@ -318,6 +318,7 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
 @property (nonatomic, strong) UIButton *blinkBtn;
 @property (nonatomic, strong) UIButton *btBtn;
 @property (nonatomic, strong) UILabel *enemyCountLabel;
+@property (nonatomic, strong) UILabel *zoneInfoLabel;
 @property (nonatomic, assign) BOOL blinkVisualOn;
 @property (nonatomic, assign) BOOL btVisualOn;
 @property (nonatomic, strong) NSMutableArray<UIView *> *tabPages;
@@ -412,6 +413,19 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
         _enemyCountLabel.layer.borderColor = ColBorder().CGColor;
         _enemyCountLabel.clipsToBounds = YES;
         [_espCanvas addSubview:_enemyCountLabel];
+
+        _zoneInfoLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width - 232.0f, 16.0f, 222.0f, 48.0f)];
+        _zoneInfoLabel.numberOfLines = 2;
+        _zoneInfoLabel.textAlignment = NSTextAlignmentRight;
+        _zoneInfoLabel.font = [UIFont boldSystemFontOfSize:10.5f];
+        _zoneInfoLabel.textColor = [UIColor whiteColor];
+        _zoneInfoLabel.backgroundColor = [UIColor colorWithRed:15/255.f green:16/255.f blue:24/255.f alpha:0.75f];
+        _zoneInfoLabel.layer.cornerRadius = 6.0f;
+        _zoneInfoLabel.layer.borderWidth = 1.0f;
+        _zoneInfoLabel.layer.borderColor = ColBorder().CGColor;
+        _zoneInfoLabel.clipsToBounds = YES;
+        _zoneInfoLabel.hidden = YES;
+        [_espCanvas addSubview:_zoneInfoLabel];
 
         [self buildZoloMenu:frame];
 
@@ -1057,11 +1071,14 @@ typedef void (^CycleBlock)(int idx);
 
 - (void)populateItemTab:(UIScrollView *)p {
     auto& it = Config::Get().item;
+    auto& zn = Config::Get().zone;
     CGFloat y = 10.0f;
     y = [self addSectionHeader:p y:y title:@"Loot & Crates"];
     y = [self addToggleRow:p y:y title:@"Draw Items" sub:@"Show ground loot labels" on:it.drawItem cb:^(BOOL v){ Config::Get().item.drawItem = v; }];
     y = [self addToggleRow:p y:y title:@"TombBox / LootBox" sub:@"Player death crates" on:it.drawTombBox cb:^(BOOL v){ Config::Get().item.drawTombBox = v; }];
     y = [self addToggleRow:p y:y title:@"Airdrop Crates" sub:@"Supply drops" on:it.drawAirdrop cb:^(BOOL v){ Config::Get().item.drawAirdrop = v; }];
+    y = [self addToggleRow:p y:y title:@"Zone Info HUD" sub:@"Safe-zone timer + edge distance" on:zn.enabled cb:^(BOOL v){ Config::Get().zone.enabled = v; }];
+    y = [self addToggleRow:p y:y title:@"Airdrop State Labels" sub:@"Falling / landed / smoke / super drop" on:zn.airdropState cb:^(BOOL v){ Config::Get().zone.airdropState = v; }];
     y = [self addSliderRow:p y:y title:@"Item Distance" min:50 max:200 val:it.itemDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.itemDistance = v; }];
 
     y = [self addSectionHeader:p y:y title:@"Weapons"];
@@ -1117,6 +1134,10 @@ typedef void (^CycleBlock)(int idx);
     y = [self addSectionHeader:p y:y title:@"Vehicles"];
     y = [self addToggleRow:p y:y title:@"Draw Vehicles" sub:@"Show vehicle markers" on:it.drawVehicles cb:^(BOOL v){ Config::Get().item.drawVehicles = v; }];
     y = [self addSliderRow:p y:y title:@"Vehicle Distance" min:50 max:300 val:it.vehicleDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().item.vehicleDistance = v; }];
+    y = [self addToggleRow:p y:y title:@"Vehicle Telemetry" sub:@"Name, health, speed & occupants" on:it.vehTelemetry cb:^(BOOL v){ Config::Get().item.vehTelemetry = v; }];
+    y = [self addToggleRow:p y:y title:@"Veh Health Bar" sub:@"Engine health state bar" on:it.vehHealthBar cb:^(BOOL v){ Config::Get().item.vehHealthBar = v; }];
+    y = [self addToggleRow:p y:y title:@"Veh Speed" sub:@"Speed readout (km/h)" on:it.vehSpeed cb:^(BOOL v){ Config::Get().item.vehSpeed = v; }];
+    y = [self addToggleRow:p y:y title:@"Veh Occupants" sub:@"Occupied seat count" on:it.vehOccupants cb:^(BOOL v){ Config::Get().item.vehOccupants = v; }];
     static const char* kVehNames[27] = {
         "Motorbike","Dacia","UAZ","Buggy","Pickup","Mini Bus","Mirado","PG117","Aquarail",
         "Rony","Scooter","Snow Mobile","Tuk Tuk","Snow Bike","Surf Board","Snow Board",
@@ -1639,6 +1660,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _backtrackLayer.frame = b;
     _hitMarkerLayer.frame = b;
     _enemyCountLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 16.0f, 210.0f, 22.0f);
+    _zoneInfoLabel.frame = CGRectMake(b.size.width - 232.0f, 16.0f, 222.0f, 48.0f);
     if (_menuPanel) {
         CGFloat hw = _menuPanel.bounds.size.width * 0.5f;
         CGFloat hh = _menuPanel.bounds.size.height * 0.5f;
@@ -1963,6 +1985,30 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                         }
                     }
                 }
+            } else if (o.kind == UE4::OBJ_VEHICLE) {
+                static const char* kVehHealthNames[5] = { "Good", "Smoking", "Burning", "Destroyed", "Exploded" };
+                UIColor *oc = [UIColor colorWithRed:((o.colorHex >> 16) & 0xFF) / 255.f
+                                              green:((o.colorHex >> 8) & 0xFF) / 255.f
+                                               blue:(o.colorHex & 0xFF) / 255.f alpha:1.0f];
+                NSMutableString *s = [NSMutableString stringWithFormat:@"%s [%.0fm]", o.label, o.distanceMeters];
+                if (cfg.item.vehTelemetry) {
+                    if (cfg.item.vehSpeed) [s appendFormat:@" %.0fkm/h", o.speedKmh];
+                    if (cfg.item.vehOccupants) [s appendFormat:@" Occ:%u", (unsigned)o.occupants];
+                    if (cfg.item.vehHealthBar && o.healthState >= 0 && o.healthState <= 4)
+                        [s appendFormat:@" %s", kVehHealthNames[o.healthState]];
+                }
+                pushLabel(o.screenPos.X, o.screenPos.Y - 6.0f, 160.0f, 12.0f, s, oc);
+                if (cfg.item.vehTelemetry && cfg.item.vehHealthBar && o.healthState >= 0 && o.healthState <= 4) {
+                    float hw = 70.0f, hh = 4.0f;
+                    float hx = o.screenPos.X - hw * 0.5f;
+                    float hy = o.screenPos.Y + 8.0f;
+                    float pct = (o.healthState == 0) ? 1.0f : (o.healthState == 1) ? 0.75f
+                              : (o.healthState == 2) ? 0.45f : (o.healthState == 3) ? 0.20f : 0.0f;
+                    CGPathAddRect(healthPath, nullptr, CGRectMake(hx, hy, hw, hh));
+                    if (pct > 0.0f) {
+                        AddLineSeg(healthPath, hx, hy + hh * 0.5f, hx + hw * pct, hy + hh * 0.5f);
+                    }
+                }
             } else {
                 UIColor *oc = [UIColor colorWithRed:((o.colorHex >> 16) & 0xFF) / 255.f
                                               green:((o.colorHex >> 8) & 0xFF) / 255.f
@@ -2122,6 +2168,15 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
     }
 
+    UE4::ZoneInfo zoneInfo{};
+    if (cfg.zone.enabled && world && localPawn) {
+        float lp[3]{};
+        if (UE4Names::GetActorWorldPos(localPawn, lp)) {
+            FVector lpPos{ lp[0], lp[1], lp[2] };
+            UE4::GetZoneInfo(world, lpPos, zoneInfo);
+        }
+    }
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (int i = lblIdx; i < _prevLblCount && i < (int)_textPool.count; ++i) _textPool[i].hidden = YES;
@@ -2150,6 +2205,26 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
             _enemyCountLabel.text = @"In Lobby (No PC)";
         } else {
             _enemyCountLabel.text = @"Waiting Match (No POV/Actors)";
+        }
+    }
+    _zoneInfoLabel.hidden = !cfg.zone.enabled;
+    if (!_zoneInfoLabel.hidden) {
+        if (zoneInfo.valid) {
+            auto edgeStr = [](float d) -> NSString * {
+                return d >= 0.0f ? [NSString stringWithFormat:@"OUT %.0fm", d]
+                                 : [NSString stringWithFormat:@"IN %.0fm", -d];
+            };
+            NSString *timer = @"--:--";
+            if (zoneInfo.timeLeftSec >= 0.0f) {
+                int sec = (int)zoneInfo.timeLeftSec;
+                timer = [NSString stringWithFormat:@"%d:%02d", sec / 60, sec % 60];
+            }
+            NSString *blueStr = zoneInfo.blueValid ? edgeStr(zoneInfo.fromBlueEdgeM) : @"-";
+            NSString *whiteStr = zoneInfo.whiteValid ? edgeStr(zoneInfo.fromWhiteEdgeM) : @"-";
+            _zoneInfoLabel.text = [NSString stringWithFormat:@"Zone %d  |  Next %@\nBlue %@  |  White %@",
+                                   zoneInfo.circleIndex, timer, blueStr, whiteStr];
+        } else {
+            _zoneInfoLabel.text = @"Zone info unavailable";
         }
     }
     [CATransaction commit];

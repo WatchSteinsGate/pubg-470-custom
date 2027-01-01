@@ -101,6 +101,35 @@ namespace Offsets {
     constexpr uintptr_t TombBox_WeaponID      = 0x604;  // weapon define ID
     constexpr uintptr_t TombBox_AvatarComp    = 0x718;  // box avatar component
     constexpr uintptr_t TombBox_AvatarVIdx    = 0xBF;   // ChangeItemAvatar vtable index (0x5f8)
+    // =========================================================
+    // 5b. Safe zone / CircleMgrComponent + AirDropBoxActor
+    // =========================================================
+    // CircleMgrComponent hangs off UWorld::GameStateBase at +0x1A08
+    // (STExtraGameStateBase::GetCircleStateInfo -> GameState->GetWorld()+0x420 -> +0x1A08).
+    constexpr uintptr_t GameState_CircleMgrComp   = 0x1A08; // UCircleMgrComponent*
+    constexpr uintptr_t CircleMgr_Configs         = 0x270;  // TArray data (phase configs, stride 0xC0)
+    constexpr uintptr_t CircleMgr_ConfigCount     = 0x278;  // int32
+    constexpr uintptr_t CircleMgr_PhaseStride     = 0xC0;
+    constexpr uintptr_t CircleMgr_PhaseExtraTime  = 0x38;   // float added to phase countdown
+    constexpr uintptr_t CircleMgr_InnerCircle     = 0x2B8;  // FVector (x, y, radius cm)
+    constexpr uintptr_t CircleMgr_BlueCircle      = 0x2FC;  // FVector (x, y, radius cm) current blue zone
+    constexpr uintptr_t CircleMgr_WhiteCircle     = 0x308;  // FVector (x, y, radius cm) next safe zone
+    constexpr uintptr_t CircleMgr_CircleIndex     = 0x314;  // int32 (-1 = no active circle)
+    constexpr uintptr_t CircleMgr_PhaseBaseTime   = 0x344;  // float world time base
+    constexpr uintptr_t CircleMgr_PhaseLeft       = 0x348;  // float phase duration (s)
+    constexpr uintptr_t CircleMgr_PhaseStateFlag  = 0x34C;  // uint8 (1 = special/final phase timer)
+    constexpr uintptr_t CircleMgr_PhaseCountdown  = 0x370;  // int32 total (s) for special phase
+    constexpr uintptr_t CircleMgr_PhaseRatio      = 0x378;  // float elapsed ratio for special phase
+    constexpr uintptr_t UWorld_TimeSeconds        = 0xCC8;  // float UWorld::TimeSeconds
+
+    // AirDropBoxActor (STExtraAirDrop)
+    constexpr uintptr_t AirDrop_bIsHitTheGround   = 0x570;  // uint8
+    constexpr uintptr_t AirDrop_bIsShowingSmoke   = 0x58C;  // uint8
+    constexpr uintptr_t AirDrop_AirDropBoxId      = 0x5B0;  // int32
+    constexpr uintptr_t AirDrop_bIsSuperAirdrop   = 0x5C4;  // uint8
+    constexpr uintptr_t AirDrop_bUseFestival      = 0x5D8;  // uint8
+    constexpr uintptr_t AirDrop_DropType          = 0x721;  // uint8 EAirDropType (0 None,1 Normal,2 Super,3 Vehicle,4 Zombie,5 ModExclusive)
+
     constexpr uintptr_t Vehicle_SubComp       = 0xBE8;  // non-null vehicle state comp
     constexpr uintptr_t Vehicle_Type          = 0x70D;  // uint8 (1..51)
     constexpr uintptr_t LobbyVeh_SkinComp     = 0x570;  // ULobbyVehicle skin component

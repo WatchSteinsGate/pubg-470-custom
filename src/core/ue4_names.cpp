@@ -4,6 +4,7 @@
 #include "../../offsets.h"
 #include <unordered_map>
 #include <cstring>
+#include <cmath>
 
 namespace UE4Names {
 
@@ -477,6 +478,51 @@ float GetWeaponBulletFireSpeed(uintptr_t weapon) {
     float ret[4]{};
     ProcessEvent(weapon, s_fn, ret);
     return ret[0];
+}
+
+float GetVehicleSpeedMps(uintptr_t vehicle) {
+    if (!Mem::IsValidPtr(vehicle)) return 0.0f;
+    float v[3]{};
+    if (!GetActorVelocity(vehicle, v)) return 0.0f;
+    float mag = std::sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (!(mag > 0.0f) || mag > 100000.0f) return 0.0f;
+    return mag / 100.0f; // UE4 cm/s -> m/s
+}
+
+uintptr_t GetVehicleDriver(uintptr_t vehicle) {
+    if (!Mem::IsValidPtr(vehicle)) return 0;
+    static uintptr_t s_fn = 0;
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraVehicleBase.GetDriver");
+    if (!s_fn) return 0;
+    uintptr_t ret = 0;
+    ProcessEvent(vehicle, s_fn, &ret);
+    return Mem::IsValidPtr(ret) ? ret : 0;
+}
+
+int32_t GetVehicleHealthState(uintptr_t vehicle) {
+    if (!Mem::IsValidPtr(vehicle)) return -1;
+    static uintptr_t s_fn = 0;
+    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraVehicleBase.GetVehicleHealthState");
+    if (!s_fn) return -1;
+    uint8_t ret[8]{};
+    ret[0] = 0xFF;
+    ProcessEvent(vehicle, s_fn, ret);
+    return (ret[0] <= 4) ? static_cast<int32_t>(ret[0]) : -1;
+}
+
+int32_t GetVehicleOccupantCount(uintptr_t vehicle) {
+    if (!Mem::IsValidPtr(vehicle)) return 0;
+    uintptr_t seatComp = Mem::Read<uintptr_t>(vehicle + Offsets::Vehicle_SubComp);
+    if (Mem::IsValidPtr(seatComp) && IsActorA(seatComp, "VehicleSeatComponent")) {
+        static uintptr_t s_fn = 0;
+        if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.VehicleSeatComponent.GetInUseSeatNum");
+        if (s_fn) {
+            int32_t ret = -1;
+            ProcessEvent(seatComp, s_fn, &ret);
+            if (ret >= 0 && ret <= 8) return ret;
+        }
+    }
+    return GetVehicleDriver(vehicle) ? 1 : 0;
 }
 
 namespace {

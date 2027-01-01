@@ -42,6 +42,10 @@ int32_t GetCharacterCampID(uintptr_t character);
 bool GetActorVelocity(uintptr_t actor, float outVel[3]);
 uintptr_t GetCurrentVehicle(uintptr_t character);
 float GetWeaponBulletFireSpeed(uintptr_t weapon);
+float GetVehicleSpeedMps(uintptr_t vehicle);
+uintptr_t GetVehicleDriver(uintptr_t vehicle);
+int32_t GetVehicleHealthState(uintptr_t vehicle);
+int32_t GetVehicleOccupantCount(uintptr_t vehicle);
 bool IsPointVisible(uintptr_t worldCtx, uintptr_t localPawn, uintptr_t targetActor,
                     const float start[3], const float end[3]);
 
