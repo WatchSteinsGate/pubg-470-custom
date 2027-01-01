@@ -1788,6 +1788,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                                  cfg.mem.noWeaponShake || cfg.mem.noRecoil || cfg.mem.fastChute ||
                                  cfg.backtrack.enabled;
     AutoHeal::Tick(world, pc, localPawn);
+    if ((_frameTick & 3u) == 0u) UE4Names::InstallProcessEventGuard();
     if (localPawn) {
         if (needAntibanZero) Antiban::TickUE4AntiCheat(world, pc, localPawn);
         Features::ApplyMemoryFeatures(world, pc, localPawn);

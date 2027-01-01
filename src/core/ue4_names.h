@@ -25,6 +25,9 @@ void ProcessEvent(uintptr_t obj, uintptr_t func, void* params);
 // True while a cached UFunction still carries the UFunction class vtable (not freed/reused).
 bool IsLiveUFunction(uintptr_t fn);
 
+// Chunked vtable guard install (call from the frame loop): drops blocked report/evidence UFunctions.
+void InstallProcessEventGuard();
+
 // Cached UE4 helpers (fast / O(1) after single-pass warmup)
 void WarmupNameAndObjectCaches();
 bool IsActorA(uintptr_t obj, const char* classNameSubstr);

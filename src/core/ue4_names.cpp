@@ -170,6 +170,80 @@ static bool IsBlockedReportFunction(uintptr_t func) {
     return false;
 }
 
+// --- ProcessEvent vtable guard: drop blocked report/evidence UFunctions -------------------
+// The game calls its own report RPCs through ProcessEvent (vtable[76] / +0x260) — the
+// helper above only covers calls we make. Patch that slot on the vtables of the classes
+// that own the evidence flows so every ProcessEvent call is filtered by name.
+using ProcessEventGuardFn = void(*)(uintptr_t, uintptr_t, void*);
+
+struct ProcessEventGuardEntry {
+    uintptr_t vtable;
+    uintptr_t orig;
+};
+static ProcessEventGuardEntry g_peGuards[256];
+static size_t g_peGuardCount = 0;
+
+static void ProcessEventGuardThunk(uintptr_t obj, uintptr_t func, void* params) {
+    if (IsBlockedReportFunction(func)) return;
+    uintptr_t vtable = Mem::Read<uintptr_t>(obj);
+    for (size_t i = 0; i < g_peGuardCount; ++i) {
+        if (g_peGuards[i].vtable == vtable) {
+            reinterpret_cast<ProcessEventGuardFn>(g_peGuards[i].orig)(obj, func, params);
+            return;
+        }
+    }
+}
+
+void InstallProcessEventGuard() {
+    uintptr_t base = UE4::GetGameBase();
+    if (!base) return;
+    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
+    uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
+    int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
+    if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return;
+
+    static int32_t s_cursor = 0;
+    if (s_cursor >= count) s_cursor = 0;
+    int32_t end = s_cursor + 4000;
+    if (end > count) end = count;
+
+    for (int32_t i = s_cursor; i < end; ++i) {
+        uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
+        if (!Mem::IsValidPtr(obj)) continue;
+        uintptr_t cls = Mem::Read<uintptr_t>(obj + Offsets::UObject_ClassPrivate);
+        if (!Mem::IsValidPtr(cls)) continue;
+        std::string clsName = GetObjectName(cls);
+        if (clsName.find("BaseCharacter") == std::string::npos &&
+            clsName.find("SecuryInfoComponent") == std::string::npos &&
+            clsName.find("PlayerSecurityInfoCollector") == std::string::npos &&
+            clsName.find("TssManager") == std::string::npos) {
+            continue;
+        }
+        uintptr_t vtable = Mem::Read<uintptr_t>(obj);
+        if (!Mem::IsValidPtr(vtable)) continue;
+        uintptr_t slotAddr = vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t);
+        uintptr_t curFn = Mem::Read<uintptr_t>(slotAddr);
+        if (!Mem::IsValidPtr(curFn)) continue;
+        if (curFn == reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk)) continue;
+
+        bool seen = false;
+        for (size_t k = 0; k < g_peGuardCount; ++k) {
+            if (g_peGuards[k].vtable == vtable) { seen = true; break; }
+        }
+        if (seen || g_peGuardCount >= 256) continue;
+
+        vm_address_t page = slotAddr & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+        if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                       VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+            continue;
+        }
+        g_peGuards[g_peGuardCount] = { vtable, curFn };
+        g_peGuardCount++;
+        *reinterpret_cast<uintptr_t*>(slotAddr) = reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk);
+    }
+    s_cursor = end;
+}
+
 void ProcessEvent(uintptr_t obj, uintptr_t func, void* params) {
     if (!Mem::IsValidPtr(obj) || !Mem::IsValidPtr(func)) return;
     if (!IsLiveUFunction(func)) return;
