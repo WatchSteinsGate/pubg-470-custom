@@ -612,8 +612,8 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
             st = @"DISABLED  •  No backtrack active";
         } else if (isRewStyle) {
             st = Backtrack::IsRewinding()
-                ? [NSString stringWithFormat:@"REWINDING  •  %.0fms window  •  0ms self-lag", Config::Get().backtrack.delayMs]
-                : [NSString stringWithFormat:@"ARMED (CLIENT REWIND)  •  %.0fms  •  0ms self-lag", Config::Get().backtrack.delayMs];
+                ? [NSString stringWithFormat:@"REWINDING  •  %dms window  •  0ms self-lag", Backtrack::GetActiveDelayMs()]
+                : [NSString stringWithFormat:@"ARMED (CLIENT REWIND)  •  %dms  •  0ms self-lag", Backtrack::GetActiveDelayMs()];
         } else {
             st = holding
                 ? [NSString stringWithFormat:@"DELAYING UDP  •  %dms  •  %d pkts held", Backtrack::GetActiveDelayMs(), pkts]
@@ -1442,7 +1442,7 @@ typedef void (^CycleBlock)(int idx);
     by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:350.0f max:1800.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Sync Gap" min:80.0f max:400.0f val:bl.pulseGapMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseGapMs = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Unlimited)" min:0.0f max:30.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.25f) ? 0.0f : v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Unlim; Original 7s)" min:0.0f max:30.0f val:bl.maxDurationSec fmt:@"%.1fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.5f) ? 0.0f : v; }];
     by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:6.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Stutter Drain Rate" min:100.0f max:320.0f val:bl.drainRatePps fmt:@"%.0f pps" cb:^(float v){ Config::Get().blink.drainRatePps = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Lag Sync Delay" min:40.0f max:240.0f val:bl.syncDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.syncDelayMs = v; }];
@@ -1455,7 +1455,7 @@ typedef void (^CycleBlock)(int idx);
     tipCard.layer.borderColor = ColBorder().CGColor;
     UILabel *tipLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 5.0f, cardW - 20.0f, 44.0f)];
     tipLbl.numberOfLines = 3;
-    tipLbl.text = @"Pulse mode auto-cycles short 420ms micro-blinks with 200ms server sync gaps + strict FIFO ordering so PUBG never snaps you back. Hold bubble (0.65s) to cancel.";
+    tipLbl.text = @"Original (4dd4813, default): holds all game UDP & burst-flushes on release, 7s auto-flush, no fire auto-flush. Pulse: short auto micro-blinks. Classic/Stutter: ordered FIFO drain. Hold bubble (0.65s) to cancel.";
     tipLbl.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightRegular];
     tipLbl.textColor = ColTextSub();
     [tipCard addSubview:tipLbl];
@@ -1527,10 +1527,10 @@ typedef void (^CycleBlock)(int idx);
     ty = [self addToggleRow:pBt y:ty title:@"Smart Peeker Guard" sub:@"Smart UDP: only delay retreating/strafing targets, never enemies peeking you" on:bt.smartPeekGuard cb:^(BOOL v){ Config::Get().backtrack.smartPeekGuard = v; }];
 
     ty = [self addSectionHeader:pBt y:ty title:@"Timing & Range Window" accent:ColPurple()];
-    ty = [self addSliderRow:pBt y:ty title:@"Rewind / Delay Window" min:40.0f max:400.0f val:bt.delayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.delayMs = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Rewind / Delay Window" min:40.0f max:240.0f val:bt.delayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.delayMs = v; }];
     ty = [self addSliderRow:pBt y:ty title:@"Engage Range" min:15.0f max:200.0f val:bt.maxRangeM fmt:@"%.0fm" cb:^(float v){ Config::Get().backtrack.maxRangeM = v; }];
     ty = [self addSliderRow:pBt y:ty title:@"Combat Sustain" min:150.0f max:1500.0f val:bt.sustainMs fmt:@"%.0fms" cb:^(float v){ Config::Get().backtrack.sustainMs = v; }];
-    ty = [self addSliderRow:pBt y:ty title:@"Max Hold (UDP Mode)" min:1.0f max:6.0f val:bt.maxHoldSec fmt:@"%.1fs" cb:^(float v){ Config::Get().backtrack.maxHoldSec = v; }];
+    ty = [self addSliderRow:pBt y:ty title:@"Max Hold (UDP Mode)" min:0.5f max:1.2f val:bt.maxHoldSec fmt:@"%.1fs" cb:^(float v){ Config::Get().backtrack.maxHoldSec = v; }];
 
     ty = [self addSectionHeader:pBt y:ty title:@"HUD & Visuals" accent:ColPurple()];
     ty = [self addToggleRow:pBt y:ty title:@"Floating BT Bubble" sub:@"Draggable on-screen Backtrack quick toggle" on:bt.showBubble cb:^(BOOL v){

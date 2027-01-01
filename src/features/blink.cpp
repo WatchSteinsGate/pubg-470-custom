@@ -612,8 +612,9 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
         }
     }
 
-    // Auto-cancel on damage: if local HP dropped since Blink started, drop queued packets & snap back
-    if (cfg.cancelOnDamage && currentHp >= 0.0f) {
+    // Auto-cancel on damage: if local HP dropped since Blink started, drop queued packets & snap back.
+    // Original (mode 3) keeps strict 4dd4813 semantics: no auto-cancel.
+    if (cfg.cancelOnDamage && cfg.mode != 3 && currentHp >= 0.0f) {
         bool tookHit = false;
         {
             std::lock_guard<std::mutex> lk(g_stateMtx);
@@ -707,9 +708,12 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
         return;
     }
 
-    // Mode 1 (Classic Hold) & Mode 3 (Original 4dd4813): auto-flush only on optional maxDurationSec
+    // Mode 1 (Classic Hold) & Mode 3 (Original 4dd4813): auto-flush only on optional maxDurationSec.
+    // Original defaults to 4dd4813's 7.0s auto-flush when the slider is left at 0 (Unlimited).
     if (cfg.mode == 1 || cfg.mode == 3) {
-        if (cfg.maxDurationSec > 0.25f && elapsed >= cfg.maxDurationSec) {
+        float maxSec = cfg.maxDurationSec;
+        if (cfg.mode == 3 && maxSec <= 0.5f) maxSec = 7.0f;
+        if (maxSec > 0.5f && elapsed >= maxSec) {
             SetActive(false, currentWorldPos);
         }
         return;

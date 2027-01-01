@@ -72,6 +72,8 @@ struct ActorHistory {
     bool currentlyRewound = false;
     FVector appliedRewindPos{};
     Clock::time_point lastSeen{};
+    Clock::time_point restoredAt{};
+    FVector restoredPos{};
 };
 
 static std::unordered_map<uintptr_t, ActorHistory> g_actorHist;
@@ -514,67 +516,63 @@ void InitHooks() {
 
 // Self-calibrating Engine.Actor.K2_SetActorLocation caller (updates RootComponent + attached Mesh
 // + hitboxes cleanly in UE4's physics Broadphase so client bullet trace hits the rewound enemy!).
-static bool SetActorLocationFast(uintptr_t actor, const FVector& loc) {
-    if (!Mem::IsValidPtr(actor)) return false;
-    struct SetLocLayout {
-        bool init = false;
-        bool valid = false;
-        uintptr_t fn = 0;
-        int32_t offLoc = 0;
-        int32_t offSweep = 12;
-        int32_t offTeleport = -1;
-        int32_t offRet = -1;
-    };
-    static SetLocLayout s_lay;
-    if (!s_lay.init) {
-        s_lay.init = true;
-        uintptr_t fn = UE4Names::GetCachedFunction("Function Engine.Actor.K2_SetActorLocation");
-        if (Mem::IsValidPtr(fn)) {
-            s_lay.fn = fn;
-            uintptr_t children = Mem::Read<uintptr_t>(fn + 0x38);
-            uintptr_t propLoc = 0, propSweep = 0;
-            for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
-                std::string nm = UE4Names::GetObjectName(p);
-                if (nm == "NewLocation") propLoc = p;
-                else if (nm == "bSweep") propSweep = p;
-            }
-            int32_t offField = -1;
-            if (propLoc && propSweep) {
-                for (int32_t cand : { 0x44, 0x48, 0x40, 0x4C, 0x50 }) {
-                    if (Mem::Read<int32_t>(propLoc + cand) == 0 && Mem::Read<int32_t>(propSweep + cand) == 12) {
-                        offField = cand;
-                        break;
-                    }
-                }
-            }
-            if (offField >= 0) {
-                for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
-                    std::string nm = UE4Names::GetObjectName(p);
-                    int32_t off = Mem::Read<int32_t>(p + offField);
-                    if (off < 0 || off >= 384) continue;
-                    if (nm == "NewLocation") s_lay.offLoc = off;
-                    else if (nm == "bSweep") s_lay.offSweep = off;
-                    else if (nm == "bTeleport") s_lay.offTeleport = off;
-                    else if (nm == "ReturnValue") s_lay.offRet = off;
-                }
-                s_lay.valid = true;
-            } else {
-                // Standard UE4 layout fallback: NewLocation@0 (12B), bSweep@12 (1B)
-                s_lay.valid = true;
+struct SetLocLayout {
+    bool valid = false;
+    uintptr_t fn = 0;
+    int32_t offLoc = 0;
+    int32_t offSweep = 12;
+    int32_t offTeleport = -1;
+    int32_t offRet = -1;
+};
+
+static bool ResolveSetLocLayout(SetLocLayout& lay) {
+    lay = SetLocLayout{};
+    uintptr_t fn = UE4Names::GetCachedFunction("Function Engine.Actor.K2_SetActorLocation");
+    if (!Mem::IsValidPtr(fn)) return false;
+    lay.fn = fn;
+    uintptr_t children = Mem::Read<uintptr_t>(fn + 0x38);
+    uintptr_t propLoc = 0, propSweep = 0;
+    for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
+        std::string nm = UE4Names::GetObjectName(p);
+        if (nm == "NewLocation") propLoc = p;
+        else if (nm == "bSweep") propSweep = p;
+    }
+    int32_t offField = -1;
+    if (propLoc && propSweep) {
+        for (int32_t cand : { 0x44, 0x48, 0x40, 0x4C, 0x50 }) {
+            if (Mem::Read<int32_t>(propLoc + cand) == 0 && Mem::Read<int32_t>(propSweep + cand) == 12) {
+                offField = cand;
+                break;
             }
         }
     }
-    if (s_lay.valid && Mem::IsValidPtr(s_lay.fn)) {
-        uint8_t params[384]{};
-        std::memcpy(params + s_lay.offLoc, &loc, sizeof(FVector));
-        params[s_lay.offSweep] = 0; // no sweep blockage
-        if (s_lay.offTeleport >= 0) params[s_lay.offTeleport] = 1; // bTeleport = true
-        UE4Names::ProcessEvent(actor, s_lay.fn, params);
-        return true;
+    if (offField >= 0) {
+        for (uintptr_t p = children; Mem::IsValidPtr(p); p = Mem::Read<uintptr_t>(p + 0x28)) {
+            std::string nm = UE4Names::GetObjectName(p);
+            int32_t off = Mem::Read<int32_t>(p + offField);
+            if (off < 0 || off >= 384) continue;
+            if (nm == "NewLocation") lay.offLoc = off;
+            else if (nm == "bSweep") lay.offSweep = off;
+            else if (nm == "bTeleport") lay.offTeleport = off;
+            else if (nm == "ReturnValue") lay.offRet = off;
+        }
     }
-    uintptr_t root = Mem::Read<uintptr_t>(actor + Offsets::Actor_RootComponent);
-    if (!Mem::IsValidPtr(root)) return false;
-    Mem::Write<FVector>(root + 0x1C0, loc);
+    lay.valid = true;
+    return true;
+}
+
+static bool SetActorLocationFast(uintptr_t actor, const FVector& loc) {
+    if (!Mem::IsValidPtr(actor)) return false;
+    static SetLocLayout s_lay;
+    if (!s_lay.valid || !UE4Names::IsLiveUFunction(s_lay.fn)) {
+        if (!ResolveSetLocLayout(s_lay)) return false;
+    }
+    if (!Mem::IsValidPtr(s_lay.fn)) return false;
+    uint8_t params[384]{};
+    std::memcpy(params + s_lay.offLoc, &loc, sizeof(FVector));
+    params[s_lay.offSweep] = 0; // no sweep blockage
+    if (s_lay.offTeleport >= 0) params[s_lay.offTeleport] = 1; // bTeleport = true
+    UE4Names::ProcessEvent(actor, s_lay.fn, params);
     return true;
 }
 
@@ -585,6 +583,8 @@ static void RestoreAllRewoundActors() {
                 SetActorLocationFast(kv.first, kv.second.lastLivePos);
             }
             kv.second.currentlyRewound = false;
+            kv.second.restoredAt = Clock::now();
+            kv.second.restoredPos = kv.second.lastLivePos;
         }
     }
     g_rewoundActor = 0;
@@ -607,6 +607,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
     g_rewindVisuals.clear();
 
     if (!world || !localPawn) {
+        RestoreAllRewoundActors();
         std::lock_guard<std::mutex> lk(g_mtx);
         g_inQueue.clear();
         g_queuedBytes = 0;
@@ -622,7 +623,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
         return;
     }
 
-    if (!bt.enabled || isDead || Blink::IsActive()) {
+    if (!bt.enabled || isDead || (bt.style == 1 && (Blink::IsActive() || Blink::IsDraining()))) {
         g_holding.store(false, std::memory_order_release);
         g_flushing.store(g_queuedCount.load(std::memory_order_relaxed) > 0, std::memory_order_release);
         RestoreAllRewoundActors();
@@ -667,10 +668,16 @@ void Tick(uintptr_t world, uintptr_t localPawn,
                 (p.worldPos.DistToMeters(h.appliedRewindPos) < 0.18f);
 
             if (!isStillAtRewind) {
+                // After a restore, replication may still report the restored (stale) position for a
+                // few frames; do not push that as a fresh sample (it would look like a recent, far
+                // away position and poison the rewind candidate list).
+                bool justRestored = h.restoredAt.time_since_epoch().count() != 0 &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - h.restoredAt).count() < 120 &&
+                    p.worldPos.DistToMeters(h.restoredPos) < 0.35f;
                 h.lastLivePos = p.worldPos;
                 h.currentlyRewound = false;
-                bool shouldSample = h.samples.empty();
-                if (!shouldSample) {
+                bool shouldSample = !justRestored && h.samples.empty();
+                if (!shouldSample && !justRestored) {
                     auto dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - h.samples.back().ts).count();
                     if (dtMs >= 14) shouldSample = true;
                 }
@@ -911,7 +918,9 @@ void Tick(uintptr_t world, uintptr_t localPawn,
             g_holding.store(true, std::memory_order_release);
         } else {
             float heldSec = std::chrono::duration<float>(now - g_holdStartTime).count();
-            float capSec = (bt.maxHoldSec > 0.5f && bt.maxHoldSec < 1.2f) ? bt.maxHoldSec : 1.2f;
+            float capSec = bt.maxHoldSec;
+            if (capSec < 0.5f) capSec = 0.5f;
+            if (capSec > 1.2f) capSec = 1.2f;
             if (heldSec >= capSec) {
                 g_holding.store(false, std::memory_order_release);
                 g_flushing.store(true, std::memory_order_release);

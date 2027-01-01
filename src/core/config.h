@@ -144,8 +144,8 @@ struct BlinkConfig {
     bool showBubble = false;       // shows floating Blink bubble on screen (OFF by default)
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
     bool cancelOnDamage = false;   // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
-    int  mode = 0;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain), 3=Original (4dd4813), 4=Lag Sync (constant delay, no burst)
-    float maxDurationSec = 0.0f;   // Classic Hold: 0.0s = Unlimited (manual toggle whenever/however long); >0 = optional user timer
+    int  mode = 3;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain), 3=Original (4dd4813, default), 4=Lag Sync (constant delay, no burst)
+    float maxDurationSec = 0.0f;   // Classic Hold: 0.0s = Unlimited; Original: 0.0s = 4dd4813 default 7.0s auto-flush; >0.5 = user timer
     float maxDistanceM = 6.0f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
     float pulseIntervalMs = 280.0f;// Pulse mode: hold duration per micro-blink before auto-bursting (ms)
     float pulseGapMs = 280.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)
@@ -161,7 +161,7 @@ struct BacktrackConfig {
     bool flushOnDamage = true;     // Smart Packet Delay: instantly flush queue if local HP drops
     bool smartPeekGuard = true;    // Smart Packet Delay: only hold on strafing/retreating enemies (never late-peek)
     bool syncAimbot = true;        // suppress forward velocity lead when target is rewound/frozen
-    int style = 1;                 // 0=Client Rewind (0ms Self-Lag), 1=Smart Packet Delay (Pure UDP, 0 ActorLocation writes)
+    int style = 0;                 // 0=Client Rewind (0ms Self-Lag, default), 1=Smart Packet Delay (Pure UDP)
     int mode = 0;                  // 0=Combat (Fire), 1=Range / ADS, 2=Always
     float delayMs = 180.0f;        // rewind history window / packet delay (40..420ms)
     float maxRangeM = 85.0f;       // target distance range to engage backtrack (m)

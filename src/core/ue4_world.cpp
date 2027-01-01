@@ -473,8 +473,13 @@ bool CollectWorld(
     std::vector<uintptr_t> actors;
     if (!DecryptActorArray(level, actors)) return false;
 
-    const bool needBones = cfg.player.bone || cfg.aim.enabled || cfg.custom.enabled;
-    const bool needVis = cfg.player.enabled || (cfg.aim.enabled && cfg.aim.checkVisible) || (cfg.custom.enabled && cfg.custom.checkVisible);
+    const bool btOn = cfg.backtrack.enabled;
+    const bool needBones = cfg.player.bone || cfg.aim.enabled || cfg.custom.enabled || btOn;
+    const bool needVis = cfg.player.enabled || (cfg.aim.enabled && cfg.aim.checkVisible) ||
+                         (cfg.custom.enabled && cfg.custom.checkVisible) ||
+                         (btOn && cfg.backtrack.style == 0);
+    float keepDist = cfg.player.espDistance;
+    if (btOn && cfg.backtrack.maxRangeM > keepDist) keepDist = cfg.backtrack.maxRangeM;
 
     for (uintptr_t actor : actors) {
         if (!Mem::IsValidPtr(actor) || actor == localPawn) continue;
@@ -522,11 +527,11 @@ bool CollectWorld(
             snap.isBot = (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_0) != 0) ||
                          (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_1) != 0) ||
                          (Mem::Read<uint8_t>(actor + Offsets::Char_bIsBot_2) != 0);
-            if (cfg.player.skipBot && snap.isBot) continue;
+            if (cfg.player.skipBot && snap.isBot && !btOn) continue;
 
             snap.worldPos = actorPos;
             snap.distanceMeters = distM;
-            if (snap.distanceMeters > cfg.player.espDistance) continue;
+            if (snap.distanceMeters > keepDist) continue;
 
             if (snap.isBot) { if (!isTeammate) outBotCount++; std::snprintf(snap.name, sizeof(snap.name), "Bot"); }
             else {
@@ -645,7 +650,7 @@ bool CollectWorld(
                 snap.bonesScreenOk[B_PELVIS] = WorldToScreen(snap.bones[B_PELVIS], pov, screenW, screenH, snap.screenBones[B_PELVIS]);
             }
 
-            if (needVis && snap.onScreen && snap.distanceMeters <= cfg.player.espDistance) {
+            if (needVis && snap.onScreen && snap.distanceMeters <= keepDist) {
                 // Keep exact per-bone LineTraceSingle visibility, refreshed staggered per actor.
                 auto& vc = g_visCache[actor];
                 uint32_t stagger = static_cast<uint32_t>((actor >> 6) & 3u);
