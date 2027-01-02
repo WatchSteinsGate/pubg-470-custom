@@ -239,10 +239,10 @@ struct ZoneInfoConfig {
 };
 
 struct AntiBanConfig {
-    bool blockSafeReports = true;     // Tier 1: evidence/alarm UFunctions fired only on anomalies
+    bool blockSafeReports = false;    // Default OFF: avoids overwriting 639 UE4 vtable[76] slots into hidden dylib
     bool blockFlowRecords = false;    // Tier 2: per-match flow records (report evidence)
     bool blockRiskyReports = false;   // Tier 3: gameplay/net/state UFunctions - breaks gameplay
-    bool scrubDetailCounters = true;  // zero UPlayerAntiCheatManager detail counters each frame
+    bool scrubDetailCounters = false; // Default OFF: avoids mutating UPlayerAntiCheatManager counters idle in lobby
 };
 
 struct CheatConfig {

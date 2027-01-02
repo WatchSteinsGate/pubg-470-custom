@@ -307,19 +307,22 @@ static void PatchStockAnogsSvcDispatch(uintptr_t anogsBase, size_t* outSvcCount 
     if (outSvcCount) *outSvcCount = count;
 }
 
+static void HookStockAnogsInit48Scanner0xA1AA8(void* obj) {
+    if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(obj))) {
+        Mem::Write<uint8_t>(reinterpret_cast<uintptr_t>(obj) + 0x48, 1);
+    }
+    HookLog::Record(HookLog::HookId::SvcSwitch, true, "anogs_0xa1aa8", "blocked +0x48 scan");
+}
+
 static void ScrubStockAnogsSvcSwitches(uintptr_t anogsBase) {
     if (!Mem::IsValidPtr(anogsBase)) return;
-    // 0x2d4e68: raw SVC #0x80 syscall bypass mask in 0x106250..0x106680 (open/access/stat/readlink).
-    // 0x2c34d0: raw SVC #0x80 bypass flag in 0x2030c0..0x203150.
+    // 0x2d4e68: raw SVC #0x80 syscall bypass mask in 0x106250..0x106680 (1 = raw SVC 0xadb14, 0 = libc).
+    // Note: 0x2c34d0 has INVERTED polarity (1 = normal libc sleep/gettimeofday/mmap/munmap/mprotect,
+    // 0 = cbz -> 0x23c31c MVM bytecode syscall dispatcher), so leave 0x2c34d0 untouched!
     uint32_t svcMask = 0;
     if (Mem::SafeRead(anogsBase + 0x2d4e68, &svcMask, sizeof(svcMask)) && svcMask != 0) {
         Mem::Write<uint32_t>(anogsBase + 0x2d4e68, 0);
         HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "SVC_mask", "cleared 0x%x -> 0", svcMask);
-    }
-    uint8_t svcFlag = 0;
-    if (Mem::SafeRead(anogsBase + 0x2c34d0, &svcFlag, sizeof(svcFlag)) && svcFlag != 0) {
-        Mem::Write<uint8_t>(anogsBase + 0x2c34d0, 0);
-        HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "SVC_flag", "cleared %u -> 0", svcFlag);
     }
     size_t svcRepatched = 0;
     PatchStockAnogsSvcDispatch(anogsBase, &svcRepatched);
@@ -356,11 +359,19 @@ static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
         struct DataSlotPatch { uint32_t slotRva; uint32_t targetRva; void* hookFn; };
         static const DataSlotPatch kStockSlots[] = {
             { 0x2B1700, 0x0EFBAC, reinterpret_cast<void*>(&HookStockAnogsIntegrityScanner) },
+            { 0x2B4CA8, 0x212A7C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x212A7C>) },
+            { 0x2AF668, 0x0A1AA8, reinterpret_cast<void*>(&HookStockAnogsInit48Scanner0xA1AA8) },
             { 0x2ACF08, 0x00A6D8, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x00A6D8>) },
             { 0x2AD1A0, 0x013BB0, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x013BB0>) },
             { 0x2AD350, 0x033F3C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x033F3C>) },
+            { 0x2AD3B8, 0x03504C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x03504C>) },
             { 0x2AE670, 0x0489F4, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0489F4>) },
+            { 0x2AE6D0, 0x04B274, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x04B274>) },
+            { 0x2AE768, 0x05E3E4, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x05E3E4>) },
             { 0x2AEFD0, 0x07A0C8, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x07A0C8>) },
+            { 0x2AF098, 0x07FACC, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x07FACC>) },
+            { 0x2AF3D0, 0x090544, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x090544>) },
+            { 0x2B14F0, 0x0E9C74, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x0E9C74>) },
             { 0x2BF988, 0x0B20D0, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x0B20D0>) },
             { 0x2C1448, 0x0BED8C, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0BED8C>) },
         };
