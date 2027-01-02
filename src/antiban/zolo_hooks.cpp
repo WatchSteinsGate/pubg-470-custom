@@ -496,7 +496,7 @@ static int HookAccess(const char* path, int mode) {
         return -1;
     }
     HookLog::RecordFmt(HookLog::HookId::FileStat, false, "access", "%s", path ? path : "null");
-    return g_orig_access ? g_orig_access(path, mode) : -1;
+    return g_orig_access ? g_orig_access(path, mode) : ::access(path, mode);
 }
 
 static int (*g_orig_open)(const char*, int, ...) = nullptr;
@@ -568,7 +568,7 @@ static int HookStat(const char* path, struct stat* st) {
         return -1;
     }
     HookLog::RecordFmt(HookLog::HookId::FileStat, false, "stat", "%s", path ? path : "null");
-    return g_orig_stat ? g_orig_stat(path, st) : -1;
+    return g_orig_stat ? g_orig_stat(path, st) : ::stat(path, st);
 }
 
 static int HookLstat(const char* path, struct stat* st) {
@@ -578,7 +578,7 @@ static int HookLstat(const char* path, struct stat* st) {
         return -1;
     }
     HookLog::RecordFmt(HookLog::HookId::FileStat, false, "lstat", "%s", path ? path : "null");
-    return g_orig_lstat ? g_orig_lstat(path, st) : -1;
+    return g_orig_lstat ? g_orig_lstat(path, st) : ::lstat(path, st);
 }
 
 static int HookStatfs(const char* path, struct statfs* buf) {
@@ -588,7 +588,7 @@ static int HookStatfs(const char* path, struct statfs* buf) {
         return -1;
     }
     HookLog::RecordFmt(HookLog::HookId::FileStat, false, "statfs", "%s", path ? path : "null");
-    return g_orig_statfs ? g_orig_statfs(path, buf) : -1;
+    return g_orig_statfs ? g_orig_statfs(path, buf) : ::statfs(path, buf);
 }
 
 static ssize_t HookReadlink(const char* path, char* buf, size_t bufsiz) {
@@ -598,7 +598,7 @@ static ssize_t HookReadlink(const char* path, char* buf, size_t bufsiz) {
         return -1;
     }
     HookLog::RecordFmt(HookLog::HookId::DirScan, false, "readlink", "%s", path ? path : "null");
-    return g_orig_readlink ? g_orig_readlink(path, buf, bufsiz) : -1;
+    return g_orig_readlink ? g_orig_readlink(path, buf, bufsiz) : ::readlink(path, buf, bufsiz);
 }
 
 static DIR* HookOpendir(const char* path) {
@@ -608,13 +608,12 @@ static DIR* HookOpendir(const char* path) {
         return nullptr;
     }
     HookLog::RecordFmt(HookLog::HookId::DirScan, false, "opendir", "%s", path ? path : "null");
-    return g_orig_opendir ? g_orig_opendir(path) : nullptr;
+    return g_orig_opendir ? g_orig_opendir(path) : ::opendir(path);
 }
 
 static struct dirent* HookReaddir(DIR* dirp) {
-    if (!g_orig_readdir) return nullptr;
     for (;;) {
-        struct dirent* e = g_orig_readdir(dirp);
+        struct dirent* e = g_orig_readdir ? g_orig_readdir(dirp) : ::readdir(dirp);
         if (!e) return nullptr;
         if (IsBlockedPath(e->d_name)) {
             HookLog::RecordFmt(HookLog::HookId::DirScan, true, "readdir_blk", "%s", e->d_name);
@@ -1052,46 +1051,91 @@ static BOOL HookClassAddMethod(Class cls, SEL name, IMP imp, const char* types) 
                                    : class_addMethod(cls, name, imp, types);
 }
 
+static void* g_ioctl_old_hook = nullptr;
+static void** g_ioctl_old_orig_out = nullptr;
+
+// CheckNewDylib!_CheckSymbolSource returns 1 when dli_fname matches expectedLib
+// (ShadowTrackerExtra validates both checks return 1).
+static int HookCheckSymbolSource(const void* /*symStr*/, const void* /*libStr*/) {
+    HookLog::Record(HookLog::HookId::Init, true, "ChkSymSrc", "returned 1");
+    return 1;
+}
+
+void* GetSyscallHookPtr() {
+    return reinterpret_cast<void*>(&HookSyscall);
+}
+
+void RegisterAnoSDKIoctlOldHook(void* hookFn, void** origOut) {
+    g_ioctl_old_hook = hookFn;
+    g_ioctl_old_orig_out = origOut;
+}
+
 static void* HookDlsym(void* handle, const char* symbol);
 
-static void* LookupHookForBareSymbol(const char* bare, bool includeAnogsOnly) {
+struct SymbolHookEntry {
+    const char* name;
+    void* rep;
+    void** orig;
+    bool anogsOnly;
+};
+
+static size_t GetSymbolHookTable(const SymbolHookEntry** outEntries) {
+    static SymbolHookEntry entries[] = {
+        { "sysctl",                        reinterpret_cast<void*>(&HookSysctl),                       reinterpret_cast<void**>(&g_orig_sysctl),                       false },
+        { "sysctlbyname",                  reinterpret_cast<void*>(&HookSysctlByName),                 reinterpret_cast<void**>(&g_orig_sysctlbyname),                 false },
+        { "uname",                         reinterpret_cast<void*>(&HookUname),                        reinterpret_cast<void**>(&g_orig_uname),                        false },
+        { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),          reinterpret_cast<void**>(&g_orig_sec_item_copy_matching),       false },
+        { "access",                        reinterpret_cast<void*>(&HookAccess),                       reinterpret_cast<void**>(&g_orig_access),                       false },
+        { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                       nullptr,                                                        false },
+        { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),             reinterpret_cast<void**>(&g_orig_mach_timebase_info),           false },
+        { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                       reinterpret_cast<void**>(&g_orig_gmtime),                       false },
+        { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),           reinterpret_cast<void**>(&g_orig_proc_regionfilename),          false },
+        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                       reinterpret_cast<void**>(&g_orig_dladdr),                       false },
+        { "dlopen",                        reinterpret_cast<void*>(&HookDlopen),                       reinterpret_cast<void**>(&g_orig_dlopen),                       false },
+        { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                        reinterpret_cast<void**>(&g_orig_dlsym),                        false },
+        { "_dyld_image_count",             reinterpret_cast<void*>(&HookDyldImageCount),               nullptr,                                                        false },
+        { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),             nullptr,                                                        false },
+        { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),           nullptr,                                                        false },
+        { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),      nullptr,                                                        false },
+        { "CheckSymbolSource",             reinterpret_cast<void*>(&HookCheckSymbolSource),            nullptr,                                                        false },
+        { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),      reinterpret_cast<void**>(&g_orig_method_get_implementation),      false },
+        { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation), reinterpret_cast<void**>(&g_orig_class_get_method_implementation), false },
+        { "open",                          reinterpret_cast<void*>(&HookOpen),                         reinterpret_cast<void**>(&g_orig_open),                         true  },
+        { "openat",                        reinterpret_cast<void*>(&HookOpenAt),                       reinterpret_cast<void**>(&g_orig_openat),                       true  },
+        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                        reinterpret_cast<void**>(&g_orig_fopen),                        true  },
+        { "stat",                          reinterpret_cast<void*>(&HookStat),                         reinterpret_cast<void**>(&g_orig_stat),                         true  },
+        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                        reinterpret_cast<void**>(&g_orig_lstat),                        true  },
+        { "statfs",                        reinterpret_cast<void*>(&HookStatfs),                       reinterpret_cast<void**>(&g_orig_statfs),                       true  },
+        { "readlink",                      reinterpret_cast<void*>(&HookReadlink),                     reinterpret_cast<void**>(&g_orig_readlink),                     true  },
+        { "opendir",                       reinterpret_cast<void*>(&HookOpendir),                      reinterpret_cast<void**>(&g_orig_opendir),                      true  },
+        { "readdir",                       reinterpret_cast<void*>(&HookReaddir),                      reinterpret_cast<void**>(&g_orig_readdir),                      true  },
+        { "vm_region_64",                  reinterpret_cast<void*>(&HookVmRegion64),                   reinterpret_cast<void**>(&g_orig_vm_region_64),                 true  },
+        { "vm_region_recurse_64",          reinterpret_cast<void*>(&HookVmRegionRecurse64),            reinterpret_cast<void**>(&g_orig_vm_region_recurse_64),         true  },
+        { "mach_vm_region_recurse",        reinterpret_cast<void*>(&HookMachVmRegionRecurse),          reinterpret_cast<void**>(&g_orig_mach_vm_region_recurse),       true  },
+        { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                     reinterpret_cast<void**>(&g_orig_task_info),                    true  },
+        { "method_setImplementation",      reinterpret_cast<void*>(&HookMethodSetImplementation),      reinterpret_cast<void**>(&g_orig_method_set_implementation),      true  },
+        { "class_replaceMethod",           reinterpret_cast<void*>(&HookClassReplaceMethod),           reinterpret_cast<void**>(&g_orig_class_replace_method),           true  },
+        { "class_addMethod",               reinterpret_cast<void*>(&HookClassAddMethod),               reinterpret_cast<void**>(&g_orig_class_add_method),               true  },
+        { "syscall",                       reinterpret_cast<void*>(&HookSyscall),                      reinterpret_cast<void**>(&g_orig_syscall),                      true  },
+    };
+    *outEntries = entries;
+    return sizeof(entries) / sizeof(entries[0]);
+}
+
+static void* LookupHookForBareSymbol(const char* bare, bool includeAnogsOnly, void*** outOrig = nullptr) {
     if (!bare) return nullptr;
-    if (strcmp(bare, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
-    if (strcmp(bare, "_dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
-    if (strcmp(bare, "_dyld_get_image_header") == 0) return reinterpret_cast<void*>(&HookDyldGetImageHeader);
-    if (strcmp(bare, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
-    if (strcmp(bare, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
-    if (strcmp(bare, "dlopen") == 0) return reinterpret_cast<void*>(&HookDlopen);
-    if (strcmp(bare, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
-    if (strcmp(bare, "proc_regionfilename") == 0) return reinterpret_cast<void*>(&HookProcRegionFilename);
-    if (strcmp(bare, "vm_region_64") == 0) return reinterpret_cast<void*>(&HookVmRegion64);
-    if (strcmp(bare, "vm_region_recurse_64") == 0) return reinterpret_cast<void*>(&HookVmRegionRecurse64);
-    if (strcmp(bare, "mach_vm_region_recurse") == 0) return reinterpret_cast<void*>(&HookMachVmRegionRecurse);
-    if (strcmp(bare, "task_info") == 0) return reinterpret_cast<void*>(&HookTaskInfo);
-    if (strcmp(bare, "sysctl") == 0) return reinterpret_cast<void*>(&HookSysctl);
-    if (strcmp(bare, "sysctlbyname") == 0) return reinterpret_cast<void*>(&HookSysctlByName);
-    if (strcmp(bare, "uname") == 0) return reinterpret_cast<void*>(&HookUname);
-    if (strcmp(bare, "SecItemCopyMatching") == 0) return reinterpret_cast<void*>(&HookSecItemCopyMatching);
-    if (strcmp(bare, "access") == 0) return reinterpret_cast<void*>(&HookAccess);
-    if (strcmp(bare, "getuid") == 0) return reinterpret_cast<void*>(&HookGetUid);
-    if (strcmp(bare, "mach_timebase_info") == 0) return reinterpret_cast<void*>(&HookMachTimebaseInfo);
-    if (strcmp(bare, "gmtime") == 0) return reinterpret_cast<void*>(&HookGmtime);
-    if (strcmp(bare, "method_getImplementation") == 0) return reinterpret_cast<void*>(&HookMethodGetImplementation);
-    if (strcmp(bare, "class_getMethodImplementation") == 0) return reinterpret_cast<void*>(&HookClassGetMethodImplementation);
-    if (includeAnogsOnly) {
-        if (strcmp(bare, "open") == 0) return reinterpret_cast<void*>(&HookOpen);
-        if (strcmp(bare, "openat") == 0) return reinterpret_cast<void*>(&HookOpenAt);
-        if (strcmp(bare, "fopen") == 0) return reinterpret_cast<void*>(&HookFopen);
-        if (strcmp(bare, "stat") == 0) return reinterpret_cast<void*>(&HookStat);
-        if (strcmp(bare, "lstat") == 0) return reinterpret_cast<void*>(&HookLstat);
-        if (strcmp(bare, "statfs") == 0) return reinterpret_cast<void*>(&HookStatfs);
-        if (strcmp(bare, "readlink") == 0) return reinterpret_cast<void*>(&HookReadlink);
-        if (strcmp(bare, "opendir") == 0) return reinterpret_cast<void*>(&HookOpendir);
-        if (strcmp(bare, "readdir") == 0) return reinterpret_cast<void*>(&HookReaddir);
-        if (strcmp(bare, "syscall") == 0) return reinterpret_cast<void*>(&HookSyscall);
-        if (strcmp(bare, "method_setImplementation") == 0) return reinterpret_cast<void*>(&HookMethodSetImplementation);
-        if (strcmp(bare, "class_replaceMethod") == 0) return reinterpret_cast<void*>(&HookClassReplaceMethod);
-        if (strcmp(bare, "class_addMethod") == 0) return reinterpret_cast<void*>(&HookClassAddMethod);
+    if (strcmp(bare, "AnoSDKIoctlOld") == 0 && g_ioctl_old_hook) {
+        if (outOrig) *outOrig = g_ioctl_old_orig_out;
+        return g_ioctl_old_hook;
+    }
+    const SymbolHookEntry* entries = nullptr;
+    size_t n = GetSymbolHookTable(&entries);
+    for (size_t i = 0; i < n; ++i) {
+        if (entries[i].anogsOnly && !includeAnogsOnly) continue;
+        if (strcmp(bare, entries[i].name) == 0) {
+            if (outOrig) *outOrig = entries[i].orig;
+            return entries[i].rep;
+        }
     }
     return nullptr;
 }
@@ -1145,45 +1189,6 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide, bool isA
     const char* strs = reinterpret_cast<const char*>(linkeditBase + symtab->stroff);
     const uint32_t* indSyms = reinterpret_cast<const uint32_t*>(linkeditBase + dysymtab->indirectsymoff);
 
-    struct Rebind { const char* name; void* rep; void** orig; bool anogsOnly; };
-    Rebind rebinds[] = {
-        { "sysctl",                        reinterpret_cast<void*>(&HookSysctl),                      reinterpret_cast<void**>(&g_orig_sysctl),                      false },
-        { "sysctlbyname",                  reinterpret_cast<void*>(&HookSysctlByName),                reinterpret_cast<void**>(&g_orig_sysctlbyname),                false },
-        { "uname",                         reinterpret_cast<void*>(&HookUname),                       reinterpret_cast<void**>(&g_orig_uname),                       false },
-        { "SecItemCopyMatching",           reinterpret_cast<void*>(&HookSecItemCopyMatching),         reinterpret_cast<void**>(&g_orig_sec_item_copy_matching),      false },
-        { "access",                        reinterpret_cast<void*>(&HookAccess),                      reinterpret_cast<void**>(&g_orig_access),                      false },
-        { "open",                          reinterpret_cast<void*>(&HookOpen),                        reinterpret_cast<void**>(&g_orig_open),                        true  },
-        { "openat",                        reinterpret_cast<void*>(&HookOpenAt),                      reinterpret_cast<void**>(&g_orig_openat),                      true  },
-        { "fopen",                         reinterpret_cast<void*>(&HookFopen),                       reinterpret_cast<void**>(&g_orig_fopen),                       true  },
-        { "stat",                          reinterpret_cast<void*>(&HookStat),                        reinterpret_cast<void**>(&g_orig_stat),                        true  },
-        { "lstat",                         reinterpret_cast<void*>(&HookLstat),                       reinterpret_cast<void**>(&g_orig_lstat),                       true  },
-        { "statfs",                        reinterpret_cast<void*>(&HookStatfs),                      reinterpret_cast<void**>(&g_orig_statfs),                      true  },
-        { "readlink",                      reinterpret_cast<void*>(&HookReadlink),                    reinterpret_cast<void**>(&g_orig_readlink),                    true  },
-        { "opendir",                       reinterpret_cast<void*>(&HookOpendir),                     reinterpret_cast<void**>(&g_orig_opendir),                     true  },
-        { "readdir",                       reinterpret_cast<void*>(&HookReaddir),                     reinterpret_cast<void**>(&g_orig_readdir),                     true  },
-        { "getuid",                        reinterpret_cast<void*>(&HookGetUid),                      nullptr,                                                       false },
-        { "mach_timebase_info",            reinterpret_cast<void*>(&HookMachTimebaseInfo),            reinterpret_cast<void**>(&g_orig_mach_timebase_info),          false },
-        { "gmtime",                        reinterpret_cast<void*>(&HookGmtime),                      reinterpret_cast<void**>(&g_orig_gmtime),                      false },
-        { "proc_regionfilename",           reinterpret_cast<void*>(&HookProcRegionFilename),          reinterpret_cast<void**>(&g_orig_proc_regionfilename),         false },
-        { "dladdr",                        reinterpret_cast<void*>(&HookDladdr),                      reinterpret_cast<void**>(&g_orig_dladdr),                      false },
-        { "dlopen",                        reinterpret_cast<void*>(&HookDlopen),                      reinterpret_cast<void**>(&g_orig_dlopen),                      false },
-        { "vm_region_64",                  reinterpret_cast<void*>(&HookVmRegion64),                  reinterpret_cast<void**>(&g_orig_vm_region_64),                true  },
-        { "vm_region_recurse_64",          reinterpret_cast<void*>(&HookVmRegionRecurse64),           reinterpret_cast<void**>(&g_orig_vm_region_recurse_64),        true  },
-        { "mach_vm_region_recurse",        reinterpret_cast<void*>(&HookMachVmRegionRecurse),         reinterpret_cast<void**>(&g_orig_mach_vm_region_recurse),      true  },
-        { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                    reinterpret_cast<void**>(&g_orig_task_info),                   true  },
-        { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),     reinterpret_cast<void**>(&g_orig_method_get_implementation),     true  },
-        { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation),reinterpret_cast<void**>(&g_orig_class_get_method_implementation),true  },
-        { "method_setImplementation",      reinterpret_cast<void*>(&HookMethodSetImplementation),     reinterpret_cast<void**>(&g_orig_method_set_implementation),     true  },
-        { "class_replaceMethod",           reinterpret_cast<void*>(&HookClassReplaceMethod),          reinterpret_cast<void**>(&g_orig_class_replace_method),          true  },
-        { "class_addMethod",               reinterpret_cast<void*>(&HookClassAddMethod),              reinterpret_cast<void**>(&g_orig_class_add_method),              true  },
-        { "syscall",                       reinterpret_cast<void*>(&HookSyscall),                     reinterpret_cast<void**>(&g_orig_syscall),                     true  },
-        { "_dyld_image_count",             reinterpret_cast<void*>(&HookDyldImageCount),              nullptr,                                                       false },
-        { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),            nullptr,                                                       false },
-        { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),          nullptr,                                                       false },
-        { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),     nullptr,                                                       false },
-        { "dlsym",                         reinterpret_cast<void*>(&HookDlsym),                       reinterpret_cast<void**>(&g_orig_dlsym),                       false },
-    };
-
     for (size_t s = 0; s < nDataSegs; ++s) {
         const auto* seg = dataSegs[s];
         const bool isConstSeg = (strcmp(seg->segname, "__DATA_CONST") == 0);
@@ -1205,33 +1210,131 @@ static void RebindInImage(const struct mach_header* mh, intptr_t slide, bool isA
                 const char* symName = strs + syms[symIdx].n_un.n_strx;
                 if (symName[0] != '_') continue;
                 const char* bare = symName + 1;
-                for (const auto& rb : rebinds) {
-                    if (rb.anogsOnly && !isAnogs) continue;
-                    if (strcmp(bare, rb.name) == 0) {
-                        if (!unlocked) {
-                            if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
-                                           VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
-                                break;
-                            }
-                            unlocked = true;
-                        }
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
-                            if (type == S_NON_LAZY_SYMBOL_POINTERS) {
-                                *rb.orig = table[k];
-                            } else {
-                                void* resolved = dlsym(RTLD_DEFAULT, bare);
-                                *rb.orig = resolved ? resolved : table[k];
-                            }
-                        }
-                        table[k] = rb.rep;
+                void** origOut = nullptr;
+                void* rep = LookupHookForBareSymbol(bare, isAnogs, &origOut);
+                if (!rep) continue;
+                if (!unlocked) {
+                    if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                   VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
                         break;
                     }
+                    unlocked = true;
+                }
+                if (origOut && !*origOut && table[k] != rep) {
+                    if (type == S_NON_LAZY_SYMBOL_POINTERS) {
+                        *origOut = table[k];
+                    } else {
+                        void* resolved = g_orig_dlsym ? g_orig_dlsym(RTLD_DEFAULT, bare) : dlsym(RTLD_DEFAULT, bare);
+                        *origOut = resolved ? resolved : table[k];
+                    }
+                }
+                table[k] = rep;
+            }
+            if (unlocked && isConstSeg) {
+                vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE, VM_PROT_READ);
+            }
+        }
+    }
+}
+
+static uintptr_t StripPtrAuth(uintptr_t ptr) {
+    return ptr & 0x0000FFFFFFFFFFFFULL;
+}
+
+static void RebindChainedGotInImage(const struct mach_header* mh, intptr_t slide, bool isAnogs) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+    const struct dysymtab_command* dysymtab = nullptr;
+    bool hasChainedFixups = false;
+    const struct segment_command_64* dataSegs[6] = {};
+    size_t nDataSegs = 0;
+
+    for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+        const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_DYSYMTAB) {
+            dysymtab = reinterpret_cast<const struct dysymtab_command*>(lc);
+        } else if (lc->cmd == 0x80000034u /* LC_DYLD_CHAINED_FIXUPS */) {
+            hasChainedFixups = true;
+        } else if (lc->cmd == LC_SEGMENT_64) {
+            const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+            if ((strcmp(seg->segname, SEG_DATA) == 0 ||
+                 strcmp(seg->segname, "__DATA_CONST") == 0 ||
+                 strcmp(seg->segname, "__DATA_DIRTY") == 0) && nDataSegs < 6) {
+                dataSegs[nDataSegs++] = seg;
+            }
+        }
+        ptr += lc->cmdsize;
+    }
+    if (!hasChainedFixups || (dysymtab && dysymtab->nindirectsyms > 0)) return;
+
+    struct ResolvedTarget {
+        uintptr_t strippedReal;
+        void* rep;
+        void** orig;
+    };
+    ResolvedTarget targets[40] = {};
+    size_t nTargets = 0;
+    auto addTarget = [&](const char* bare, void* rep, void** orig) {
+        if (!bare || !rep || nTargets >= 40) return;
+        void* resolved = g_orig_dlsym ? g_orig_dlsym(RTLD_DEFAULT, bare) : dlsym(RTLD_DEFAULT, bare);
+        if (!resolved) return;
+        uintptr_t stripped = StripPtrAuth(reinterpret_cast<uintptr_t>(resolved));
+        if (!stripped || stripped == StripPtrAuth(reinterpret_cast<uintptr_t>(rep))) return;
+        targets[nTargets++] = { stripped, rep, orig };
+    };
+
+    const SymbolHookEntry* entries = nullptr;
+    size_t nEntries = GetSymbolHookTable(&entries);
+    for (size_t i = 0; i < nEntries; ++i) {
+        if (entries[i].anogsOnly && !isAnogs) continue;
+        addTarget(entries[i].name, entries[i].rep, entries[i].orig);
+    }
+    if (g_ioctl_old_hook) {
+        addTarget("AnoSDKIoctlOld", g_ioctl_old_hook, g_ioctl_old_orig_out);
+    }
+    if (nTargets == 0) return;
+
+    size_t rebound = 0;
+    for (size_t s = 0; s < nDataSegs; ++s) {
+        const auto* seg = dataSegs[s];
+        const bool isConstSeg = (strcmp(seg->segname, "__DATA_CONST") == 0);
+        const auto* sects = reinterpret_cast<const struct section_64*>(seg + 1);
+        for (uint32_t j = 0; j < seg->nsects; ++j) {
+            if (strncmp(sects[j].sectname, "__got", 5) != 0) continue;
+            size_t cnt = sects[j].size / sizeof(void*);
+            void** table = reinterpret_cast<void**>(static_cast<uintptr_t>(slide) + sects[j].addr);
+            vm_address_t pageStart = reinterpret_cast<vm_address_t>(table) & ~(vm_page_size - 1);
+            vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
+            bool unlocked = false;
+            for (size_t k = 0; k < cnt; ++k) {
+                uintptr_t cur = StripPtrAuth(reinterpret_cast<uintptr_t>(table[k]));
+                if (!cur) continue;
+                for (size_t t = 0; t < nTargets; ++t) {
+                    if (cur != targets[t].strippedReal) continue;
+                    if (!unlocked) {
+                        if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
+                                       VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+                            break;
+                        }
+                        unlocked = true;
+                    }
+                    if (targets[t].orig && !*targets[t].orig && table[k] != targets[t].rep) {
+                        *targets[t].orig = table[k];
+                    }
+                    table[k] = targets[t].rep;
+                    ++rebound;
+                    break;
                 }
             }
             if (unlocked && isConstSeg) {
                 vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE, VM_PROT_READ);
             }
         }
+    }
+    if (rebound > 0) {
+        HookLog::RecordFmt(HookLog::HookId::Init, true, "rebind_got", "chained %zu slot(s)", rebound);
     }
 }
 
@@ -1292,15 +1395,15 @@ static void SkipDyldSleb(const uint8_t*& p, const uint8_t* end) {
     }
 }
 
-static void* DyldHookForSymbol(const char* sym) {
+static void* DyldHookForSymbol(const char* sym, bool isAnogs, void*** outOrig = nullptr) {
     if (!sym) return nullptr;
     const char* bare = (sym[0] == '_') ? (sym + 1) : sym;
-    return LookupHookForBareSymbol(bare, true);
+    return LookupHookForBareSymbol(bare, isAnogs, outOrig);
 }
 
 static void RebindDyldBindTable(const uint8_t* table, size_t size,
                                 const struct segment_command_64* const* segs, size_t nsegs,
-                                intptr_t slide) {
+                                intptr_t slide, bool isAnogs) {
     const uint8_t* p = table;
     const uint8_t* end = table + size;
     uint32_t segIndex = 0;
@@ -1311,13 +1414,22 @@ static void RebindDyldBindTable(const uint8_t* table, size_t size,
         if (segIndex >= nsegs) return;
         const struct segment_command_64* seg = segs[segIndex];
         uintptr_t addr = static_cast<uintptr_t>(slide) + static_cast<uintptr_t>(seg->vmaddr) + static_cast<uintptr_t>(segOffset);
-        void* hook = DyldHookForSymbol(sym);
+        void** origOut = nullptr;
+        void* hook = DyldHookForSymbol(sym, isAnogs, &origOut);
         if (hook) {
             vm_address_t page = static_cast<vm_address_t>(addr) & ~(vm_page_size - 1);
             const vm_prot_t restoreProt = (seg->initprot & VM_PROT_WRITE)
                 ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
             if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
-                *reinterpret_cast<void**>(addr) = hook;
+                void** slotPtr = reinterpret_cast<void**>(addr);
+                if (origOut && !*origOut && *slotPtr != hook) {
+                    const char* bare = (sym && sym[0] == '_') ? (sym + 1) : sym;
+                    void* resolved = bare
+                        ? (g_orig_dlsym ? g_orig_dlsym(RTLD_DEFAULT, bare) : dlsym(RTLD_DEFAULT, bare))
+                        : nullptr;
+                    if (resolved && resolved != hook) *origOut = resolved;
+                }
+                *slotPtr = hook;
                 vm_protect(mach_task_self(), page, vm_page_size, FALSE, restoreProt);
             }
         }
@@ -1374,7 +1486,7 @@ static void RebindDyldBindTable(const uint8_t* table, size_t size,
     }
 }
 
-static void RebindDyldHooksInAnogs(const struct mach_header* mh, intptr_t slide) {
+static void RebindDyldHooksInImage(const struct mach_header* mh, intptr_t slide, bool isAnogs) {
     if (!mh || mh->magic != MH_MAGIC_64) return;
     const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
@@ -1397,10 +1509,10 @@ static void RebindDyldHooksInAnogs(const struct mach_header* mh, intptr_t slide)
     const uint8_t* linkeditBase = reinterpret_cast<const uint8_t*>(
         static_cast<uintptr_t>(slide) + linkedit->vmaddr - linkedit->fileoff);
     if (info->bind_off && info->bind_size) {
-        RebindDyldBindTable(linkeditBase + info->bind_off, info->bind_size, segs, nsegs, slide);
+        RebindDyldBindTable(linkeditBase + info->bind_off, info->bind_size, segs, nsegs, slide, isAnogs);
     }
     if (info->lazy_bind_off && info->lazy_bind_size) {
-        RebindDyldBindTable(linkeditBase + info->lazy_bind_off, info->lazy_bind_size, segs, nsegs, slide);
+        RebindDyldBindTable(linkeditBase + info->lazy_bind_off, info->lazy_bind_size, segs, nsegs, slide, isAnogs);
     }
 }
 
@@ -1480,6 +1592,8 @@ void PatchHiddenImageLoadCommands() {
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide, bool isAnogs) {
     RecordSelfSpanOnce();
     RebindInImage(mh, slide, isAnogs);
+    RebindDyldHooksInImage(mh, slide, isAnogs);
+    RebindChainedGotInImage(mh, slide, isAnogs);
 }
 
 void RegisterSwizzledMethod(Method m, Class cls, SEL sel, IMP origImp) {
@@ -1503,12 +1617,11 @@ void InstallZoloCHooks(uintptr_t /*anogsBase*/) {
         const char* name = RawDyldNameFn(i);
         intptr_t slide = RawDyldSlideFn(i);
         const bool isAnogs = (name && strstr(name, "anogs") != nullptr);
-        if (IsTargetAppImage(name)) {
-            RebindInImage(mh, slide, isAnogs);
-        }
         if (isAnogs) {
             CacheAnogsRange(mh);
-            RebindDyldHooksInAnogs(mh, slide);
+        }
+        if (IsTargetAppImage(name)) {
+            RebindHooksInImage(mh, slide, isAnogs);
         }
     }
 }

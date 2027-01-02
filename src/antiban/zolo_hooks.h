@@ -18,6 +18,8 @@ struct SpoofedOSVersion {
 const SpoofedOSVersion& GetSpoofedOSVersion();
 void InstallZoloCHooks(uintptr_t anogsBase);
 void RebindHooksInImage(const struct mach_header* mh, intptr_t slide, bool isAnogs = false);
+void* GetSyscallHookPtr();
+void RegisterAnoSDKIoctlOldHook(void* hookFn, void** origOut);
 
 // Rewrite our LC_ID_DYLIB and the main binary's LC_LOAD_DYLIB name strings
 // in memory to a benign same-length-bounded path (load commands are outside

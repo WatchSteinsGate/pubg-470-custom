@@ -54,6 +54,7 @@ bool HasBundleMarker(const char* name) {
 // Zolo 112 anogs.__HOOK_DATA slot handlers
 // ============================================================================
 static uint64_t g_orig_ioctl = 0;
+static void*    g_orig_ioctl_got = nullptr;
 static uint64_t g_orig_chk_a = 0;
 static uint64_t g_orig_chk_b = 0;
 
@@ -112,37 +113,37 @@ static void ScrubStr(char* buf, size_t len, const char* needle) {
 }
 
 static uint64_t HookAnoSDKIoctl(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
-    if (!g_orig_ioctl) return 0;
     using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
-    auto orig = reinterpret_cast<Fn>(g_orig_ioctl);
+    Fn orig = g_orig_ioctl ? reinterpret_cast<Fn>(g_orig_ioctl)
+                           : reinterpret_cast<Fn>(g_orig_ioctl_got);
+    if (!orig) return 0;
     uint64_t ret = orig(cmd, a1, outBuf, outLen, a4);
 
-    if (cmd <= 0x3A) {
+    bool acted = false;
+    if (cmd == 0x12) {
+        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen >= 4 && outLen <= 0x10000) {
+            static const char* kScrub[] = {
+                "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
+                "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
+                "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
+                "Support7ha", "Utility8z53", "Utilityyrq",
+                "UISceneOverlayHostView", "CADisplayTouchObserver",
+                "SecureOverlayField", "FloatingMenu", ".z_idfv",
+                "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
+            };
+            for (const char* s : kScrub) {
+                ScrubStr(outBuf, outLen, s);
+            }
+            acted = true;
+        }
+    } else if (cmd <= 0x3A) {
         constexpr uint64_t kZeroMask = 0x0400000001040000ULL;
         if ((kZeroMask >> cmd) & 1ULL) {
             ret = 0;
+            acted = true;
         }
     }
-    if (cmd == 0x12) {
-        uint64_t ret2 = orig(cmd, a1, outBuf, outLen, a4);
-        if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) && outLen > 0) {
-            if (outLen >= 4 && outLen <= 0x10000) {
-                static const char* kScrub[] = {
-                    "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
-                    "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
-                    "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
-                    "Support7ha", "Utility8z53", "Utilityyrq",
-                    "UISceneOverlayHostView", "CADisplayTouchObserver",
-                    "SecureOverlayField", "FloatingMenu", ".z_idfv",
-                    "jailbreak", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb"
-                };
-                for (const char* s : kScrub) {
-                    ScrubStr(outBuf, outLen, s);
-                }
-            }
-            ret = ret2;
-        }
-    }
+    HookLog::RecordFmt(HookLog::HookId::SvcSwitch, acted, "AnoIoctlOld", "cmd=0x%x", cmd);
     return ret;
 }
 
@@ -248,6 +249,64 @@ static IMP SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
 
 static std::atomic<uintptr_t> g_stockAnogsBase{0};
 
+static void HookStockAnogsIntegrityScanner(void* obj) {
+    if (Mem::IsValidPtr(reinterpret_cast<uintptr_t>(obj))) {
+        Mem::Write<uint8_t>(reinterpret_cast<uintptr_t>(obj) + 0x48, 1);
+    }
+    HookLog::Record(HookLog::HookId::SvcSwitch, true, "anogs_0xefbac", "blocked SVC/cryptid scan");
+}
+
+template <uint32_t Rva>
+static uint64_t HookStockAnogsSlotRet0() {
+    HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "anogs_vt0", "0x%x -> 0", Rva);
+    return 0;
+}
+
+template <uint32_t Rva>
+static void HookStockAnogsSlotVoid() {
+    HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "anogs_vtv", "0x%x -> void", Rva);
+}
+
+static bool WriteAnogsDataPtr(uintptr_t addr, void* val) {
+    uintptr_t cur = 0;
+    if (!Mem::SafeRead(addr, &cur, sizeof(cur))) return false;
+    if (cur == reinterpret_cast<uintptr_t>(val)) return true;
+    vm_address_t page = addr & ~(vm_page_size - 1);
+    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+        return false;
+    }
+    *reinterpret_cast<uintptr_t*>(addr) = reinterpret_cast<uintptr_t>(val);
+    return true;
+}
+
+static void PatchStockAnogsSvcDispatch(uintptr_t anogsBase, size_t* outSvcCount = nullptr) {
+    void* syscallHook = GetSyscallHookPtr();
+    if (!syscallHook || !Mem::IsValidPtr(anogsBase)) return;
+    uintptr_t hookAddr = reinterpret_cast<uintptr_t>(syscallHook);
+    size_t count = 0;
+
+    // 31 indirect SVC #0x80 stubs (0xadb84..0xae64c) indexed via 0x9ffac into 0x2c3bc0
+    for (size_t i = 0; i < 31; ++i) {
+        uintptr_t slot = anogsBase + 0x2AF520 + i * sizeof(uintptr_t);
+        uintptr_t cur = 0;
+        if (Mem::SafeRead(slot, &cur, sizeof(cur)) &&
+            cur >= anogsBase + 0xADB84 && cur < anogsBase + 0xAE6B0 && cur != hookAddr) {
+            if (WriteAnogsDataPtr(slot, syscallHook)) ++count;
+        }
+    }
+    uintptr_t curBB8 = 0;
+    if (Mem::SafeRead(anogsBase + 0x2C3BB8, &curBB8, sizeof(curBB8)) &&
+        (curBB8 == 0 || curBB8 == anogsBase + 0xADB14)) {
+        if (WriteAnogsDataPtr(anogsBase + 0x2C3BB8, syscallHook)) ++count;
+    }
+    uintptr_t curBC0 = 0;
+    if (Mem::SafeRead(anogsBase + 0x2C3BC0, &curBC0, sizeof(curBC0)) &&
+        (curBC0 == 0 || (curBC0 >= anogsBase + 0xADB4C && curBC0 < anogsBase + 0xAE6B0))) {
+        if (WriteAnogsDataPtr(anogsBase + 0x2C3BC0, syscallHook)) ++count;
+    }
+    if (outSvcCount) *outSvcCount = count;
+}
+
 static void ScrubStockAnogsSvcSwitches(uintptr_t anogsBase) {
     if (!Mem::IsValidPtr(anogsBase)) return;
     // 0x2d4e68: raw SVC #0x80 syscall bypass mask in 0x106250..0x106680 (open/access/stat/readlink).
@@ -262,9 +321,16 @@ static void ScrubStockAnogsSvcSwitches(uintptr_t anogsBase) {
         Mem::Write<uint8_t>(anogsBase + 0x2c34d0, 0);
         HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "SVC_flag", "cleared %u -> 0", svcFlag);
     }
+    size_t svcRepatched = 0;
+    PatchStockAnogsSvcDispatch(anogsBase, &svcRepatched);
+    if (svcRepatched > 0) {
+        HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "SVC_tbl", "routed %zu slot(s)", svcRepatched);
+    }
 }
 
-// On stock anogs (no __HOOK_DATA / __HOOK_TEXT), verify __DATA spans 0x2d4e68 and zero raw SVC #0x80 switches.
+// On stock anogs (no __HOOK_DATA / __HOOK_TEXT), patch writable __DATA vtable checks
+// (especially 0x2b1700 -> 0xefbac raw-SVC disk/cryptid/access scanner), route indirect
+// SVC #0x80 dispatch slots through HookSyscall, and clear runtime SVC bypass switches.
 static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
     if (!Mem::IsValidPtr(guardBase)) return;
     const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(guardBase);
@@ -279,7 +345,7 @@ static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
             const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
             if (strcmp(seg->segname, "__HOOK_DATA") == 0) hasHookData = true;
             if (strcmp(seg->segname, SEG_DATA) == 0 &&
-                seg->vmaddr <= 0x2c34d0 && (seg->vmaddr + seg->vmsize) >= 0x2d4e6C) {
+                seg->vmaddr <= 0x2ac000 && (seg->vmaddr + seg->vmsize) >= 0x2d4e6C) {
                 hasStockDataSpan = true;
             }
         }
@@ -287,21 +353,48 @@ static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
     }
     if (!hasHookData && hasStockDataSpan) {
         uintptr_t prev = g_stockAnogsBase.exchange(guardBase, std::memory_order_acq_rel);
-        if (prev != guardBase) {
-            HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "anogs_mode", "stock @0x%llx",
-                               static_cast<unsigned long long>(guardBase));
+        struct DataSlotPatch { uint32_t slotRva; uint32_t targetRva; void* hookFn; };
+        static const DataSlotPatch kStockSlots[] = {
+            { 0x2B1700, 0x0EFBAC, reinterpret_cast<void*>(&HookStockAnogsIntegrityScanner) },
+            { 0x2ACF08, 0x00A6D8, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x00A6D8>) },
+            { 0x2AD1A0, 0x013BB0, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x013BB0>) },
+            { 0x2AD350, 0x033F3C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x033F3C>) },
+            { 0x2AE670, 0x0489F4, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0489F4>) },
+            { 0x2AEFD0, 0x07A0C8, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x07A0C8>) },
+            { 0x2C1448, 0x0BED8C, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0BED8C>) },
+        };
+        size_t vtCount = 0;
+        for (const auto& s : kStockSlots) {
+            uintptr_t cur = 0;
+            if (Mem::SafeRead(guardBase + s.slotRva, &cur, sizeof(cur)) &&
+                cur == guardBase + s.targetRva) {
+                if (WriteAnogsDataPtr(guardBase + s.slotRva, s.hookFn)) ++vtCount;
+            }
+        }
+        size_t svcCount = 0;
+        PatchStockAnogsSvcDispatch(guardBase, &svcCount);
+        if (prev != guardBase || vtCount > 0) {
+            HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "anogs_mode",
+                               "stock @0x%llx vt=%zu svc=%zu",
+                               static_cast<unsigned long long>(guardBase), vtCount, svcCount);
         }
         ScrubStockAnogsSvcSwitches(guardBase);
     }
 }
 
 bool ApplySafeAnogsPatches() {
+    if (!g_skipRebinds) {
+        RegisterAnoSDKIoctlOldHook(reinterpret_cast<void*>(&HookAnoSDKIoctl), &g_orig_ioctl_got);
+    }
     uintptr_t anogs = Mem::GetImageBase("anogs");
-    if (!anogs) return false;
-    bool ok = ActivateZoloHookData(anogs);
-    PatchAnogsWritableDataTables(anogs);
-    InstallZoloCHooks(anogs);
-    return ok;
+    if (anogs) {
+        bool ok = ActivateZoloHookData(anogs);
+        PatchAnogsWritableDataTables(anogs);
+        if (!g_skipRebinds) InstallZoloCHooks(anogs);
+        return ok;
+    }
+    if (!g_skipRebinds) InstallZoloCHooks(0);
+    return false;
 }
 
 // ============================================================================
@@ -621,7 +714,11 @@ void InitOnLoad() {
             HookLog::Record(HookLog::HookId::Init, false, "InitOnLoad", "antiban_off marker");
             return;
         }
+        if (!g_skipRebinds) {
+            RegisterAnoSDKIoctlOldHook(reinterpret_cast<void*>(&HookAnoSDKIoctl), &g_orig_ioctl_got);
+        }
         if (!g_skipAnogsSlots) ApplySafeAnogsPatches();
+        else if (!g_skipRebinds) InstallZoloCHooks(0);
         PatchHiddenImageLoadCommands();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         if (!g_skipObjc) InstallObjCSpoofers();
