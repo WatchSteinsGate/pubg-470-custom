@@ -139,21 +139,21 @@ struct CustomTouchAimConfig {
     bool checkVisible = true;
     int targetBone = 1;       // 0=Head, 1=Neck, 2=Chest, 3=Pelvis, 4=Auto
     int targetPriority = 0;   // 0=Crosshair (FOV), 1=Closest Distance, 2=Lowest Health, 3=Smart (Hybrid)
-    int triggerMode = 0;      // 0=Fire Only, 1=ADS Only, 2=Fire or ADS, 3=Camera Touch, 4=Always
+    int triggerMode = 2;      // 0=Fire Only, 1=ADS Only, 2=Fire or ADS, 3=Camera Touch, 4=Always
     int touchZone = 0;        // 0=Right Half, 1=Full Screen
-    float fovRadius = 42.0f;  // px
-    float maxDistance = 90.0f;
+    float fovRadius = 80.0f;  // px
+    float maxDistance = 160.0f;
     float xSpeed = 1.0f;
     float ySpeed = 1.0f;
-    float smooth = 7.5f;      // 1.5..15.0
-    float maxStepPx = 7.0f;   // 2..35 px/frame
+    float smooth = 5.5f;      // 1.5..15.0
+    float maxStepPx = 16.0f;  // 2..35 px/frame
     float recoilPull = 0.0f;  // 0..8 px/frame while firing
-    float predScale = 0.55f;  // 0..1.5 velocity prediction
+    float predScale = 0.75f;  // 0..1.5 velocity prediction
     float deadzone = 2.0f;    // 0..10 px
     bool humanize = true;     // ramp + organic curve + bone scatter
     bool autoCalib = true;    // closed-loop per-scope sensitivity gain
     bool longRangeAssist = true; // auto long-range aim: Neck/Chest shift + full ballistic lead + bullet drop + tighter lock
-    float switchDelayMs = 300.0f; // 0..400 ms cooldown after target loss
+    float switchDelayMs = 180.0f; // 0..400 ms cooldown after target loss
 };
 
 struct TriggerbotConfig {
@@ -182,7 +182,7 @@ struct BlinkConfig {
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
     bool cancelOnDamage = true;    // auto-cancel Blink (drop queue & snap back) if local HP drops while blinking
     int  mode = 3;                 // 0=Pulse (Auto micro-blinks), 1=Classic Hold (burst flush), 2=Stutter (ordered FIFO drain), 3=Original (4dd4813, default), 4=Lag Sync (constant delay, no burst)
-    float maxDurationSec = 0.25f;  // 0.0s = per-mode safe default (Original/Classic 1.5s); hard-clamped to 2.0s (hold beyond that = multi-second server lag)
+    float maxDurationSec = 0.0f;   // 0.0s = manual hold in Original (mode 3) / 1.5s safe default in Classic; >0 = auto-flush timer (s)
     float maxDistanceM = 3.5f;     // Pulse/Stutter distance cap (meters); ignored in Classic mode
     float pulseIntervalMs = 220.0f;// Pulse mode: hold duration per micro-blink before auto-releasing (clamped 150..600ms)
     float pulseGapMs = 400.0f;     // Pulse mode: live pass-through sync window between micro-blinks (ms)

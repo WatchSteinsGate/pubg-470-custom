@@ -767,6 +767,9 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
     const UE4::PlayerSnapshot* bestP = nullptr;
     FVector2D bestPt{};
     FVector bestBone3D{};
+    bool bestIsBt = false;
+    bool bestUsedGhost = false;
+    const uintptr_t btActor = Backtrack::GetRewoundActor();
 
     for (const auto& p : players) {
         if (!p.onScreen || p.isTeammate) continue;
@@ -788,13 +791,22 @@ AimTargetInfo UpdateZoloAimbot(uintptr_t /*world*/, uintptr_t /*pc*/, uintptr_t 
         }
         float dx = pt.X - cx, dy = pt.Y - cy;
         float d = std::sqrtf(dx * dx + dy * dy);
-        if (d < bestD) { bestD = d; bestP = &p; bestPt = pt; bestBone3D = b3; }
+        bool isBt = (btActor != 0 && p.actor == btActor && d <= aim.fov * 1.6f);
+        if (isBt) {
+            if (!bestIsBt || d < bestD) {
+                bestIsBt = true; bestUsedGhost = usedGhost; bestD = d;
+                bestP = &p; bestPt = pt; bestBone3D = b3;
+            }
+        } else if (!bestIsBt && d < bestD) {
+            bestUsedGhost = usedGhost; bestD = d;
+            bestP = &p; bestPt = pt; bestBone3D = b3;
+        }
     }
     if (!bestP) return out;
 
     WeaponBallistics wb = GetWeaponBallistics(localPawn);
     FVector myVel = GetActorVelocityRobust(localPawn);
-    float zLead = Backtrack::ShouldSuppressAimbotLead(bestP->actor) ? 0.0f : 1.0f;
+    float zLead = (bestUsedGhost || Backtrack::ShouldSuppressAimbotLead(bestP->actor)) ? 0.0f : 1.0f;
     FVector predWorld = SolveBallisticIntercept(pov.Location, myVel, bestBone3D, bestP->velocity, wb, zLead, 1.0f);
     if (aim.distRecoilComp && isFiring) {
         predWorld.Z -= bestP->distanceMeters * aim.recoilValue;
@@ -912,6 +924,8 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     const UE4::PlayerSnapshot* target = nullptr;
     FVector2D targetPt{};
     FVector targetBone3D{};
+    bool targetUsedGhost = false;
+    const uintptr_t btActor = Backtrack::GetRewoundActor();
 
     WeaponBallistics wb = GetWeaponBallistics(localPawn);
     auto effectiveBone = [&](const UE4::PlayerSnapshot& p) -> int {
@@ -931,7 +945,34 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         return ca.targetBone;
     };
 
-    if (s_lockedActor) {
+    // If Backtrack is actively rewinding an enemy inside expanded FOV, break non-BT lock and sync immediately
+    if (btActor != 0 && s_lockedActor != btActor) {
+        for (const auto& p : players) {
+            if (p.actor != btActor || !p.onScreen || p.isTeammate) continue;
+            if (ca.ignoreBots && p.isBot) break;
+            if (ca.ignoreKnock && p.isKnocked) break;
+            if (p.distanceMeters > ca.maxDistance) break;
+            FVector2D pt{};
+            FVector b3{};
+            bool usedGhost = false;
+            bool ghostWasVisible = false;
+            if (PickGhostBone3D(p, effectiveBone(p), pov, screenW, screenH, cx, cy, b3, pt, ghostWasVisible)) {
+                usedGhost = !ca.checkVisible || p.isVisible || ghostWasVisible;
+            }
+            if (!usedGhost) {
+                if (ca.checkVisible && !p.isVisible) break;
+                b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
+            }
+            float d = std::hypotf(pt.X - cx, pt.Y - cy);
+            if (d <= ca.fovRadius * 1.6f) {
+                target = &p; targetPt = pt; targetBone3D = b3; targetUsedGhost = usedGhost;
+                s_lockedActor = btActor;
+            }
+            break;
+        }
+    }
+
+    if (!target && s_lockedActor) {
         for (const auto& p : players) {
             if (p.actor != s_lockedActor || !p.onScreen || p.isTeammate) continue;
             if (ca.ignoreBots && p.isBot) break;
@@ -949,8 +990,9 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
                 b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
             }
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
-            if (d <= ca.fovRadius * 1.35f) {
-                target = &p; targetPt = pt; targetBone3D = b3;
+            float lockFovMult = (p.actor == btActor) ? 1.6f : 1.35f;
+            if (d <= ca.fovRadius * lockFovMult) {
+                target = &p; targetPt = pt; targetBone3D = b3; targetUsedGhost = usedGhost;
             }
             break;
         }
@@ -963,8 +1005,9 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         }
     }
 
-    if (!target && now >= s_cooldownUntil) {
+    if (!target && (now >= s_cooldownUntil || btActor != 0)) {
         float bestScore = 1e9f;
+        bool bestIsBt = false;
         float invFov = (ca.fovRadius > 1.0f) ? (1.0f / ca.fovRadius) : 0.01f;
         float invMaxDist = (ca.maxDistance > 1.0f) ? (1.0f / ca.maxDistance) : 0.005f;
         for (const auto& p : players) {
@@ -984,7 +1027,10 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
                 b3 = PickSmartBone3D(p, effectiveBone(p), ca.checkVisible, cx, cy, pt);
             }
             float d = std::hypotf(pt.X - cx, pt.Y - cy);
-            if (d > ca.fovRadius) continue;
+            bool isBt = (btActor != 0 && p.actor == btActor && d <= ca.fovRadius * 1.6f);
+            if (!isBt) {
+                if (now < s_cooldownUntil || d > ca.fovRadius) continue;
+            }
 
             float score = d; // 0 = Crosshair (closest px to reticle)
             if (ca.targetPriority == 1) {
@@ -1005,7 +1051,15 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
                 if (hpPct > 1.0f) hpPct = 1.0f;
                 score = normFov * 0.45f + normDist * 0.35f + hpPct * 0.20f + (p.isBot ? 0.18f : 0.0f);
             }
-            if (score < bestScore) { bestScore = score; target = &p; targetPt = pt; targetBone3D = b3; }
+            if (isBt) {
+                if (!bestIsBt || score < bestScore) {
+                    bestIsBt = true; bestScore = score;
+                    target = &p; targetPt = pt; targetBone3D = b3; targetUsedGhost = usedGhost;
+                }
+            } else if (!bestIsBt && score < bestScore) {
+                bestScore = score;
+                target = &p; targetPt = pt; targetBone3D = b3; targetUsedGhost = usedGhost;
+            }
         }
         if (target) {
             s_lockedActor = target->actor;
@@ -1039,10 +1093,11 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
         leadMult = leadMult + (1.0f - leadMult) * lrAlpha;
     }
     FVector myVel = GetActorVelocityRobust(localPawn);
-    if (Backtrack::ShouldSuppressAimbotLead(target->actor)) leadMult = 0.0f;
+    const bool btSynced = targetUsedGhost || Backtrack::ShouldSuppressAimbotLead(target->actor);
+    if (btSynced) leadMult = 0.0f;
     FVector predWorld = SolveBallisticIntercept(pov.Location, myVel, targetBone3D, target->velocity, wb, leadMult, lrAlpha);
-    // Attenuate random scatter at long range so shots don't miss a tiny distant hitbox
-    float scatterScale = ca.humanize ? (1.0f - 0.85f * lrAlpha) : 0.0f;
+    // Attenuate random scatter at long range and zero it while Backtrack is locked on a rewound ghost pose
+    float scatterScale = (ca.humanize && !btSynced) ? (1.0f - 0.85f * lrAlpha) : 0.0f;
     predWorld.X += s_scatterX * scatterScale;
     predWorld.Y += s_scatterY * scatterScale;
     predWorld.Z += s_scatterZ * scatterScale;
@@ -1075,15 +1130,16 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     float errX = predScreen.X - cx;
     float errY = predScreen.Y - cy;
     float errMag = std::hypotf(errX, errY);
-    // Shrink deadzone at long range so distant targets stay centered instead of stopping off-target
+    // Shrink deadzone at long range or while Backtrack holds a rewound hitbox
     float effDeadzone = (lrAlpha > 0.0f) ? (ca.deadzone * (1.0f - 0.82f * lrAlpha)) : ca.deadzone;
+    if (btSynced) effDeadzone *= 0.45f;
     if (errMag > effDeadzone) {
-        // Ease-out near target + initial acquisition ramp on new lock
+        // Ease-out near target + initial acquisition ramp on new lock (skip slow ramp when catching BT rewind snap)
         float ramp = (errMag < 16.0f) ? (0.60f + 0.40f * (errMag / 16.0f)) : 1.0f;
-        if (ca.humanize && s_lockFrames <= 4) {
+        if (ca.humanize && !btSynced && s_lockFrames <= 4) {
             ramp *= (0.45f + 0.14f * static_cast<float>(s_lockFrames));
         }
-        float speedJitter = ca.humanize ? (0.94f + (static_cast<float>(arc4random_uniform(121)) / 1000.0f)) : 1.0f;
+        float speedJitter = (ca.humanize && !btSynced) ? (0.94f + (static_cast<float>(arc4random_uniform(121)) / 1000.0f)) : 1.0f;
         // At long range / scoped zoom, damp micro-jitter gently without making tracking sluggish
         float effSmooth = smooth;
         if (lrAlpha > 0.0f) {
@@ -1094,6 +1150,9 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (errMag < 8.0f) {
                 ramp *= (0.65f + 0.35f * (errMag / 8.0f));
             }
+        }
+        if (btSynced) {
+            effSmooth = fminf(effSmooth, (lrAlpha > 0.3f) ? 4.8f : 4.0f);
         }
         float sx = (dYaw * pxPerDeg / effSmooth) * ca.xSpeed * ramp * speedJitter;
         float sy = (-dPitch * pxPerDeg / effSmooth) * ca.ySpeed * ramp * speedJitter;
@@ -1106,8 +1165,8 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             if (std::fabsf(sy) > maxAxisY) sy = (sy > 0.0f ? maxAxisY : -maxAxisY);
         }
 
-        // Subtle perpendicular arc drift (attenuated at long range to prevent skimming off tiny distant hitboxes)
-        if (ca.humanize && lrAlpha < 0.8f) {
+        // Subtle perpendicular arc drift (suppressed when synced to Backtrack ghost or at long range)
+        if (ca.humanize && !btSynced && lrAlpha < 0.8f) {
             float m = std::hypotf(sx, sy);
             if (m > 0.8f) {
                 float curve = std::sinf(s_phase) * 0.22f * (1.0f - lrAlpha);
@@ -1119,6 +1178,7 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
             sy += ca.recoilPull * (isADS ? 0.55f : 0.40f);
         }
         float effMaxStep = (lrAlpha > 0.0f) ? fminf(ca.maxStepPx, 12.0f + (ca.maxStepPx - 12.0f) * (1.0f - 0.45f * lrAlpha)) : ca.maxStepPx;
+        if (btSynced) effMaxStep = fmaxf(effMaxStep, 22.0f);
         float mag = std::hypotf(sx, sy);
         if (mag > effMaxStep && mag > 0.001f) {
             float k = effMaxStep / mag;
@@ -1229,7 +1289,41 @@ static bool IsTargetOnCrosshair(const UE4::PlayerSnapshot& p, float cx, float cy
                                 p.screenFeet.X, p.screenFeet.Y) <= maxBoneSq;
 }
 
+static bool IsGhostOnCrosshair(const UE4::PlayerSnapshot& p,
+                               const FMinimalViewInfo& pov, float screenW, float screenH,
+                               float cx, float cy, float tolerancePx, bool checkVisible)
+{
+    Backtrack::GhostPose gp;
+    if (!Backtrack::GetGhostPose(p.actor, gp)) return false;
+    if (checkVisible && !p.isVisible && !gp.wasVisible) return false;
+
+    const float r = tolerancePx + 4.0f;
+    const float rSq = r * r;
+    const FVector* gWorld[4] = { &gp.head, &gp.neck, &gp.chest, &gp.pelvis };
+    FVector2D gScreen[4]{};
+    bool gOk[4]{};
+    for (int i = 0; i < 4; ++i) {
+        gOk[i] = WorldToScreen(*gWorld[i], pov, screenW, screenH, gScreen[i]);
+        if (gOk[i]) {
+            float dx = gScreen[i].X - cx;
+            float dy = gScreen[i].Y - cy;
+            if ((dx * dx + dy * dy) <= rSq) return true;
+        }
+    }
+    const int segA[3] = { 0, 1, 2 };
+    const int segB[3] = { 1, 2, 3 };
+    for (int s = 0; s < 3; ++s) {
+        int a = segA[s], b = segB[s];
+        if (gOk[a] && gOk[b] &&
+            DistPointToSegmentSq(cx, cy, gScreen[a].X, gScreen[a].Y, gScreen[b].X, gScreen[b].Y) <= rSq) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TriggerDecision UpdateTriggerbot(uintptr_t localPawn,
+    const FMinimalViewInfo& pov,
     const std::vector<UE4::PlayerSnapshot>& players,
     float screenW, float screenH, bool hasScreenTouch)
 {
@@ -1299,7 +1393,8 @@ TriggerDecision UpdateTriggerbot(uintptr_t localPawn,
         if (tr.ignoreBots && p.isBot) continue;
         if (tr.ignoreKnock && p.isKnocked) continue;
         if (p.distanceMeters > maxDist) continue;
-        if (IsTargetOnCrosshair(p, cx, cy, tr.tolerancePx, tr.checkVisible)) {
+        if (IsTargetOnCrosshair(p, cx, cy, tr.tolerancePx, tr.checkVisible) ||
+            IsGhostOnCrosshair(p, pov, screenW, screenH, cx, cy, tr.tolerancePx, tr.checkVisible)) {
             out.wantTap = true;
             return out;
         }

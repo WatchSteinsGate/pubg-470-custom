@@ -1,5 +1,6 @@
 #include "blink.h"
 #include "../antiban/hook_log.h"
+#include "../antiban/zolo_hooks.h"
 #include "../core/config.h"
 #include "../core/safe_mem.h"
 #include "../../offsets.h"
@@ -394,7 +395,15 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
         }
         ptr += lc->cmdsize;
     }
-    if (!symtab || !dysymtab || !linkedit || dysymtab->nindirectsyms == 0) return;
+    if (!symtab || !dysymtab || !linkedit || dysymtab->nindirectsyms == 0) {
+        const Antiban::ChainedGotBinding chained[] = {
+            { "sendto",  reinterpret_cast<void*>(&HookSendTo),  reinterpret_cast<void**>(&g_orig_sendto) },
+            { "send",    reinterpret_cast<void*>(&HookSend),    reinterpret_cast<void**>(&g_orig_send) },
+            { "sendmsg", reinterpret_cast<void*>(&HookSendMsg), reinterpret_cast<void**>(&g_orig_sendmsg) },
+        };
+        Antiban::RebindGotTableInImage(mh, slide, chained, sizeof(chained) / sizeof(chained[0]));
+        return;
+    }
 
     uintptr_t linkeditBase = static_cast<uintptr_t>(slide) + linkedit->vmaddr - linkedit->fileoff;
     const auto* syms = reinterpret_cast<const struct nlist_64*>(linkeditBase + symtab->symoff);
@@ -488,6 +497,28 @@ static void BeginHoldPhase(const FVector& currentWorldPos, float currentHp) {
     }
 }
 
+static void FlushOriginalPacketsAsync() {
+    std::deque<QueuedPacket> batch;
+    {
+        std::lock_guard<std::mutex> lk(g_queueMtx);
+        g_capturing.store(false, std::memory_order_release);
+        g_draining.store(false, std::memory_order_release);
+        batch.swap(g_queue);
+        g_queuedBytes = 0;
+        g_queuedCount.store(0, std::memory_order_relaxed);
+    }
+    if (batch.empty()) return;
+    auto* heapBatch = new std::deque<QueuedPacket>(std::move(batch));
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        g_flushingOrig.store(true, std::memory_order_release);
+        for (const auto& pkt : *heapBatch) {
+            TransmitPacket(pkt);
+        }
+        g_flushingOrig.store(false, std::memory_order_release);
+        delete heapBatch;
+    });
+}
+
 void SetActive(bool active, const FVector& currentWorldPos, float currentHp) {
     if (active) {
         InitHooks();
@@ -502,13 +533,15 @@ void SetActive(bool active, const FVector& currentWorldPos, float currentHp) {
             g_lastHp = -1.0f;
         }
         if (wasActive) {
-            if (Config::Get().blink.mode == 4) {
+            int mode = Config::Get().blink.mode;
+            if (mode == 3) {
+                // Original (4dd4813): flush captured batch directly when toggled OFF.
+                FlushOriginalPacketsAsync();
+            } else if (mode == 4) {
                 // Lag Sync: scheduled packets drain themselves on their own timers — nothing to flush.
                 g_capturing.store(false, std::memory_order_release);
                 g_draining.store(false, std::memory_order_release);
             } else {
-                // Every hold mode (Pulse / Classic / Stutter / Original) releases through the same
-                // capture-time paced strict-FIFO drain — no mode ever burst-dumps the backlog.
                 StartStrictFifoFlush();
             }
         } else {
@@ -656,10 +689,17 @@ void Tick(uintptr_t world, uintptr_t localPawn, const FVector& currentWorldPos, 
         return;
     }
 
-    // Mode 1 (Classic Hold) & Mode 3 (Original 4dd4813): auto-release at maxDurationSec,
-    // defaulting to a short safe cap and hard-clamped so a hold can never create a multi-second
-    // server-side lag. The release itself is paced by StartStrictFifoFlush (1.15x wall clock).
-    if (cfg.mode == 1 || cfg.mode == 3) {
+    // Mode 3 (Original 4dd4813): completely independent — never cancels on damage or fire,
+    // holds manually while maxDurationSec == 0 (only auto-flushes if user explicitly sets a timer > 0.05s).
+    if (cfg.mode == 3) {
+        if (cfg.maxDurationSec > 0.05f && elapsed >= cfg.maxDurationSec) {
+            SetActive(false, currentWorldPos);
+        }
+        return;
+    }
+
+    // Mode 1 (Classic Hold): auto-release at maxDurationSec (1.5s default when slider is 0, 2.0s max).
+    if (cfg.mode == 1) {
         float maxSec = cfg.maxDurationSec;
         if (maxSec <= 0.05f) maxSec = kSafeHoldSecOriginal;
         if (maxSec > kMaxHoldSec) maxSec = kMaxHoldSec;

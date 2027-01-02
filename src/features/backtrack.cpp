@@ -1,6 +1,7 @@
 #include "backtrack.h"
 #include "blink.h"
 #include "../antiban/hook_log.h"
+#include "../antiban/zolo_hooks.h"
 #include "../core/config.h"
 #include "../core/ue4_world.h"
 #include "../core/ue4_names.h"
@@ -749,7 +750,17 @@ void RebindInImage(const ::mach_header* mh, intptr_t slide) {
         }
         ptr += lc->cmdsize;
     }
-    if (!symtab || !dysymtab || !linkedit || dysymtab->nindirectsyms == 0) return;
+    if (!symtab || !dysymtab || !linkedit || dysymtab->nindirectsyms == 0) {
+        const Antiban::ChainedGotBinding chained[] = {
+            { "recvfrom", reinterpret_cast<void*>(&HookRecvFrom), reinterpret_cast<void**>(&g_orig_recvfrom) },
+            { "recv",     reinterpret_cast<void*>(&HookRecv),     reinterpret_cast<void**>(&g_orig_recv) },
+            { "recvmsg",  reinterpret_cast<void*>(&HookRecvMsg),  reinterpret_cast<void**>(&g_orig_recvmsg) },
+            { "select",   reinterpret_cast<void*>(&HookSelect),   reinterpret_cast<void**>(&g_orig_select) },
+            { "poll",     reinterpret_cast<void*>(&HookPoll),     reinterpret_cast<void**>(&g_orig_poll) },
+        };
+        Antiban::RebindGotTableInImage(mh, slide, chained, sizeof(chained) / sizeof(chained[0]));
+        return;
+    }
 
     uintptr_t linkeditBase = static_cast<uintptr_t>(slide) + linkedit->vmaddr - linkedit->fileoff;
     const auto* syms = reinterpret_cast<const struct nlist_64*>(linkeditBase + symtab->symoff);
@@ -933,7 +944,7 @@ void Tick(uintptr_t world, uintptr_t localPawn,
         return;
     }
 
-    if (!bt.enabled || isDead || (bt.style == 1 && (Blink::IsActive() || Blink::IsDraining()))) {
+    if (!bt.enabled || isDead || (bt.style == 1 && Config::Get().blink.mode != 3 && (Blink::IsActive() || Blink::IsDraining()))) {
         g_holding.store(false, std::memory_order_release);
         g_flushing.store(g_queuedCount.load(std::memory_order_relaxed) > 0, std::memory_order_release);
         RestoreAllRewoundActors();
@@ -1321,6 +1332,10 @@ bool IsHolding() {
 
 bool IsRewinding() {
     return g_rewinding.load(std::memory_order_relaxed);
+}
+
+uintptr_t GetRewoundActor() {
+    return g_rewinding.load(std::memory_order_acquire) ? g_rewoundActor : 0;
 }
 
 bool ShouldSuppressAimbotLead(uintptr_t targetActor) {

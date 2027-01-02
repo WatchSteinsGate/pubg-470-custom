@@ -1241,8 +1241,9 @@ static uintptr_t StripPtrAuth(uintptr_t ptr) {
     return ptr & 0x0000FFFFFFFFFFFFULL;
 }
 
-static void RebindChainedGotInImage(const struct mach_header* mh, intptr_t slide, bool isAnogs) {
-    if (!mh || mh->magic != MH_MAGIC_64) return;
+size_t RebindGotTableInImage(const struct mach_header* mh, intptr_t slide,
+                             const ChainedGotBinding* bindings, size_t count) {
+    if (!mh || mh->magic != MH_MAGIC_64 || !bindings || count == 0) return 0;
     const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
     const struct dysymtab_command* dysymtab = nullptr;
@@ -1267,34 +1268,26 @@ static void RebindChainedGotInImage(const struct mach_header* mh, intptr_t slide
         }
         ptr += lc->cmdsize;
     }
-    if (!hasChainedFixups || (dysymtab && dysymtab->nindirectsyms > 0)) return;
+    if (!hasChainedFixups || (dysymtab && dysymtab->nindirectsyms > 0)) return 0;
 
     struct ResolvedTarget {
         uintptr_t strippedReal;
         void* rep;
         void** orig;
     };
-    ResolvedTarget targets[40] = {};
+    ResolvedTarget targets[48] = {};
     size_t nTargets = 0;
-    auto addTarget = [&](const char* bare, void* rep, void** orig) {
-        if (!bare || !rep || nTargets >= 40) return;
+    for (size_t i = 0; i < count && nTargets < 48; ++i) {
+        const char* bare = bindings[i].name;
+        void* rep = bindings[i].replacement;
+        if (!bare || !rep) continue;
         void* resolved = g_orig_dlsym ? g_orig_dlsym(RTLD_DEFAULT, bare) : dlsym(RTLD_DEFAULT, bare);
-        if (!resolved) return;
+        if (!resolved) continue;
         uintptr_t stripped = StripPtrAuth(reinterpret_cast<uintptr_t>(resolved));
-        if (!stripped || stripped == StripPtrAuth(reinterpret_cast<uintptr_t>(rep))) return;
-        targets[nTargets++] = { stripped, rep, orig };
-    };
-
-    const SymbolHookEntry* entries = nullptr;
-    size_t nEntries = GetSymbolHookTable(&entries);
-    for (size_t i = 0; i < nEntries; ++i) {
-        if (entries[i].anogsOnly && !isAnogs) continue;
-        addTarget(entries[i].name, entries[i].rep, entries[i].orig);
+        if (!stripped || stripped == StripPtrAuth(reinterpret_cast<uintptr_t>(rep))) continue;
+        targets[nTargets++] = { stripped, rep, bindings[i].origOut };
     }
-    if (g_ioctl_old_hook) {
-        addTarget("AnoSDKIoctlOld", g_ioctl_old_hook, g_ioctl_old_orig_out);
-    }
-    if (nTargets == 0) return;
+    if (nTargets == 0) return 0;
 
     size_t rebound = 0;
     for (size_t s = 0; s < nDataSegs; ++s) {
@@ -1333,6 +1326,22 @@ static void RebindChainedGotInImage(const struct mach_header* mh, intptr_t slide
             }
         }
     }
+    return rebound;
+}
+
+static void RebindChainedGotInImage(const struct mach_header* mh, intptr_t slide, bool isAnogs) {
+    ChainedGotBinding bindings[40] = {};
+    size_t nBindings = 0;
+    const SymbolHookEntry* entries = nullptr;
+    size_t nEntries = GetSymbolHookTable(&entries);
+    for (size_t i = 0; i < nEntries && nBindings < 39; ++i) {
+        if (entries[i].anogsOnly && !isAnogs) continue;
+        bindings[nBindings++] = { entries[i].name, entries[i].rep, entries[i].orig };
+    }
+    if (g_ioctl_old_hook && nBindings < 40) {
+        bindings[nBindings++] = { "AnoSDKIoctlOld", g_ioctl_old_hook, g_ioctl_old_orig_out };
+    }
+    size_t rebound = RebindGotTableInImage(mh, slide, bindings, nBindings);
     if (rebound > 0) {
         HookLog::RecordFmt(HookLog::HookId::Init, true, "rebind_got", "chained %zu slot(s)", rebound);
     }

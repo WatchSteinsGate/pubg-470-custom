@@ -1734,7 +1734,7 @@ typedef void (^CycleBlock)(int idx);
     by = [self addToggleRow:pBlink y:by title:@"Auto-Cancel When Hit" sub:@"Instantly drop Blink queue & snap back if your HP drops" on:bl.cancelOnDamage cb:^(BOOL v){ Config::Get().blink.cancelOnDamage = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Hold Window" min:150.0f max:600.0f val:bl.pulseIntervalMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseIntervalMs = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Pulse Sync Gap" min:80.0f max:400.0f val:bl.pulseGapMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.pulseGapMs = v; }];
-    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Safe Default 1.5s)" min:0.0f max:2.0f val:bl.maxDurationSec fmt:@"%.2fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.05f) ? 0.0f : v; }];
+    by = [self addSliderRow:pBlink y:by title:@"Max Hold (0 = Manual Original / 1.5s Classic)" min:0.0f max:2.0f val:bl.maxDurationSec fmt:@"%.2fs" cb:^(float v){ Config::Get().blink.maxDurationSec = (v < 0.05f) ? 0.0f : v; }];
     by = [self addSliderRow:pBlink y:by title:@"Max Blink Distance" min:2.0f max:40.0f val:bl.maxDistanceM fmt:@"%.0fm" cb:^(float v){ Config::Get().blink.maxDistanceM = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Release Pace (max 1.20x)" min:1.05f max:1.20f val:bl.releasePace fmt:@"%.2fx" cb:^(float v){ Config::Get().blink.releasePace = v; }];
     by = [self addSliderRow:pBlink y:by title:@"Lag Sync Delay" min:40.0f max:240.0f val:bl.syncDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().blink.syncDelayMs = v; }];
@@ -1747,7 +1747,7 @@ typedef void (^CycleBlock)(int idx);
     tipCard.layer.borderColor = ColBorder().CGColor;
     UILabel *tipLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 5.0f, cardW - 20.0f, 44.0f)];
     tipLbl.numberOfLines = 3;
-    tipLbl.text = @"Original (4dd4813, default): holds all game UDP, auto-releases at 1.5s (hard cap 2.0s), no fire auto-flush. All hold modes release through one capture-time paced FIFO at 1.15x wall-clock (never a burst dump), keeping time discrepancy < 0.6s/3s and speed/path < 1.4x. Hold bubble (0.65s) to cancel.";
+    tipLbl.text = @"Original (4dd4813, default): independent mode. Ignores hit-cancel/firing, holds manually when Max Hold = 0, and flushes held packets directly on release. Classic/Pulse/Stutter use capture-time paced 1.15x FIFO drain.";
     tipLbl.font = [UIFont systemFontOfSize:9.0f weight:UIFontWeightRegular];
     tipLbl.textColor = ColTextSub();
     [tipCard addSubview:tipLbl];
@@ -2220,7 +2220,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
 
     Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, pov, players, W, H);
     Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, g_hasRealCamTouch);
-    Features::TriggerDecision trigDec = Features::UpdateTriggerbot(localPawn, players, W, H, !g_activeRealTouches.empty());
+    Features::TriggerDecision trigDec = Features::UpdateTriggerbot(localPawn, pov, players, W, H, !g_activeRealTouches.empty());
     StepTriggerTap(trigDec, self, W, H, _panelVisible);
 
     // Pure synthetic touch injection into FIOSView (zero ProcessEvent / memory controller writes)

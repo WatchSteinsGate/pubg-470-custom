@@ -42,6 +42,7 @@ struct TriggerDecision {
 
 // Triggerbot (Shotguns + Fast-Tap extension for DMRs / manual-tap rifles)
 TriggerDecision UpdateTriggerbot(uintptr_t localPawn,
+    const FMinimalViewInfo& pov,
     const std::vector<UE4::PlayerSnapshot>& players,
     float screenW, float screenH, bool hasScreenTouch);
 

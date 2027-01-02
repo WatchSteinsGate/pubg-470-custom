@@ -53,6 +53,7 @@ void FlushNow();
 
 bool IsHolding();
 bool IsRewinding();
+uintptr_t GetRewoundActor();
 bool ShouldSuppressAimbotLead(uintptr_t targetActor);
 // Returns the historical bone pose for the actor currently being rewound (style 0 only).
 // Valid while actor == rewound actor and rewind is active; requires cfg.backtrack.enabled && ghostAim.
