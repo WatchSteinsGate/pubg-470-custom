@@ -146,8 +146,11 @@ static void ComputeMachOSpan(const struct mach_header* mh, uintptr_t& outStart, 
         ptr += lc->cmdsize;
     }
     if (minAddr < maxAddr) {
-        outStart = static_cast<uintptr_t>(static_cast<intptr_t>(minAddr) + slide);
-        outEnd = static_cast<uintptr_t>(static_cast<intptr_t>(maxAddr) + slide);
+        uintptr_t start = static_cast<uintptr_t>(static_cast<intptr_t>(minAddr) + slide);
+        uintptr_t end = static_cast<uintptr_t>(static_cast<intptr_t>(maxAddr) + slide);
+        const uintptr_t pageMask = static_cast<uintptr_t>(vm_page_size ? (vm_page_size - 1) : 0x3FFFULL);
+        outStart = start & ~pageMask;
+        outEnd = (end <= UINTPTR_MAX - pageMask) ? ((end + pageMask) & ~pageMask) : UINTPTR_MAX;
     }
 }
 
@@ -699,6 +702,42 @@ static kern_return_t HookTaskInfo(task_name_t target_task, task_flavor_t flavor,
     return kr;
 }
 
+template <typename Fn>
+static kern_return_t QueryNextVisibleRegion(vm_map_t target_task, uintptr_t& ioAddr, uint64_t& ioSize,
+                                            bool& outSkipped, Fn&& queryStep) {
+    outSkipped = false;
+    uintptr_t curAddr = ioAddr;
+    const uintptr_t pageAlign = static_cast<uintptr_t>(vm_page_size ? vm_page_size : 0x4000);
+    for (int iter = 0; iter < 64; ++iter) {
+        uint64_t curSize = 0;
+        kern_return_t kr = queryStep(curAddr, curSize);
+        if (kr != KERN_SUCCESS) return kr;
+        if (target_task != mach_task_self()) {
+            ioAddr = curAddr;
+            ioSize = curSize;
+            return KERN_SUCCESS;
+        }
+        uintptr_t regStart = curAddr;
+        uintptr_t regEnd = SafeRegionEnd(regStart, curSize);
+        uintptr_t skipEnd = 0;
+        if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) {
+            ioAddr = regStart;
+            ioSize = curSize;
+            return KERN_SUCCESS;
+        }
+        outSkipped = true;
+        // XNU returns the same [regStart, regEnd) region for any query < regEnd;
+        // never let a sub-page Mach-O segment end step backward inside regEnd.
+        uintptr_t minAdvance = (curSize > 0) ? regEnd : SafeRegionEnd(regStart, pageAlign);
+        uintptr_t nextAddr = (skipEnd > minAdvance) ? skipEnd : minAdvance;
+        if (nextAddr <= regStart || nextAddr == UINTPTR_MAX) {
+            return KERN_INVALID_ADDRESS;
+        }
+        curAddr = nextAddr;
+    }
+    return KERN_INVALID_ADDRESS;
+}
+
 static kern_return_t HookVmRegion64(vm_map_t target_task, vm_address_t* address, vm_size_t* size,
                                     vm_region_flavor_t flavor, vm_region_info_t info,
                                     mach_msg_type_number_t* infoCnt, mach_port_t* object_name) {
@@ -713,25 +752,39 @@ static kern_return_t HookVmRegion64(vm_map_t target_task, vm_address_t* address,
         return g_orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
     }
     mach_msg_type_number_t inCnt = infoCnt ? *infoCnt : 0;
-    kern_return_t kr = KERN_FAILURE;
+    mach_msg_type_number_t outCnt = inCnt;
+    mach_port_t lastPort = MACH_PORT_NULL;
+    uintptr_t ioAddr = static_cast<uintptr_t>(*address);
+    uint64_t ioSize = 0;
     bool skipped = false;
-    for (int iter = 0; iter < 16; ++iter) {
-        if (infoCnt) *infoCnt = inCnt;
-        kr = g_orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
-        if (kr != KERN_SUCCESS || target_task != mach_task_self()) break;
-        uintptr_t regStart = static_cast<uintptr_t>(*address);
-        uintptr_t regEnd = SafeRegionEnd(regStart, *size);
-        uintptr_t skipEnd = 0;
-        if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) break;
-        skipped = true;
-        if (object_name && *object_name != MACH_PORT_NULL) {
-            mach_port_deallocate(mach_task_self(), *object_name);
-            *object_name = MACH_PORT_NULL;
-        }
-        uintptr_t nextAddr = (skipEnd > regStart) ? skipEnd : regEnd;
-        if (nextAddr <= regStart) break;
-        *address = static_cast<vm_address_t>(nextAddr);
-        *size = 0;
+    kern_return_t kr = QueryNextVisibleRegion(target_task, ioAddr, ioSize, skipped,
+        [&](uintptr_t& stepAddr, uint64_t& stepSize) -> kern_return_t {
+            if (lastPort != MACH_PORT_NULL) {
+                mach_port_deallocate(mach_task_self(), lastPort);
+                lastPort = MACH_PORT_NULL;
+            }
+            vm_address_t a = static_cast<vm_address_t>(stepAddr);
+            vm_size_t s = 0;
+            mach_msg_type_number_t cnt = inCnt;
+            mach_port_t port = MACH_PORT_NULL;
+            kern_return_t stepKr = g_orig_vm_region_64(
+                target_task, &a, &s, flavor, info, infoCnt ? &cnt : nullptr, object_name ? &port : nullptr);
+            if (stepKr == KERN_SUCCESS) {
+                stepAddr = static_cast<uintptr_t>(a);
+                stepSize = static_cast<uint64_t>(s);
+                outCnt = cnt;
+                lastPort = port;
+            }
+            return stepKr;
+        });
+    if (kr == KERN_SUCCESS) {
+        *address = static_cast<vm_address_t>(ioAddr);
+        *size = static_cast<vm_size_t>(ioSize);
+        if (infoCnt) *infoCnt = outCnt;
+        if (object_name) *object_name = lastPort;
+        else if (lastPort != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), lastPort);
+    } else if (lastPort != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), lastPort);
     }
     HookLog::RecordFmt(HookLog::HookId::VmRegion, skipped, skipped ? "vm_reg_hid" : "vm_region64",
                        skipped ? "skipped self span" : "pass");
@@ -752,23 +805,33 @@ static kern_return_t HookVmRegionRecurse64(vm_map_t target_task, vm_address_t* a
         return g_orig_vm_region_recurse_64(target_task, address, size, nesting_depth, info, infoCnt);
     }
     natural_t inDepth = nesting_depth ? *nesting_depth : 0;
+    natural_t outDepth = inDepth;
     mach_msg_type_number_t inCnt = infoCnt ? *infoCnt : 0;
-    kern_return_t kr = KERN_FAILURE;
+    mach_msg_type_number_t outCnt = inCnt;
+    uintptr_t ioAddr = static_cast<uintptr_t>(*address);
+    uint64_t ioSize = 0;
     bool skipped = false;
-    for (int iter = 0; iter < 16; ++iter) {
-        if (nesting_depth) *nesting_depth = inDepth;
-        if (infoCnt) *infoCnt = inCnt;
-        kr = g_orig_vm_region_recurse_64(target_task, address, size, nesting_depth, info, infoCnt);
-        if (kr != KERN_SUCCESS || target_task != mach_task_self()) break;
-        uintptr_t regStart = static_cast<uintptr_t>(*address);
-        uintptr_t regEnd = SafeRegionEnd(regStart, *size);
-        uintptr_t skipEnd = 0;
-        if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) break;
-        skipped = true;
-        uintptr_t nextAddr = (skipEnd > regStart) ? skipEnd : regEnd;
-        if (nextAddr <= regStart) break;
-        *address = static_cast<vm_address_t>(nextAddr);
-        *size = 0;
+    kern_return_t kr = QueryNextVisibleRegion(target_task, ioAddr, ioSize, skipped,
+        [&](uintptr_t& stepAddr, uint64_t& stepSize) -> kern_return_t {
+            vm_address_t a = static_cast<vm_address_t>(stepAddr);
+            vm_size_t s = 0;
+            natural_t depth = inDepth;
+            mach_msg_type_number_t cnt = inCnt;
+            kern_return_t stepKr = g_orig_vm_region_recurse_64(
+                target_task, &a, &s, nesting_depth ? &depth : nullptr, info, infoCnt ? &cnt : nullptr);
+            if (stepKr == KERN_SUCCESS) {
+                stepAddr = static_cast<uintptr_t>(a);
+                stepSize = static_cast<uint64_t>(s);
+                outDepth = depth;
+                outCnt = cnt;
+            }
+            return stepKr;
+        });
+    if (kr == KERN_SUCCESS) {
+        *address = static_cast<vm_address_t>(ioAddr);
+        *size = static_cast<vm_size_t>(ioSize);
+        if (nesting_depth) *nesting_depth = outDepth;
+        if (infoCnt) *infoCnt = outCnt;
     }
     HookLog::RecordFmt(HookLog::HookId::VmRegion, skipped, skipped ? "vm_rec_hid" : "vm_rec64",
                        skipped ? "skipped self span" : "pass");
@@ -798,23 +861,33 @@ static kern_return_t HookMachVmRegionRecurse(vm_map_t target_task, uint64_t* add
         return g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
     }
     uint32_t inDepth = nesting_depth ? *nesting_depth : 0;
+    uint32_t outDepth = inDepth;
     mach_msg_type_number_t inCnt = infoCnt ? *infoCnt : 0;
-    kern_return_t kr = KERN_FAILURE;
+    mach_msg_type_number_t outCnt = inCnt;
+    uintptr_t ioAddr = static_cast<uintptr_t>(*address);
+    uint64_t ioSize = 0;
     bool skipped = false;
-    for (int iter = 0; iter < 16; ++iter) {
-        if (nesting_depth) *nesting_depth = inDepth;
-        if (infoCnt) *infoCnt = inCnt;
-        kr = g_orig_mach_vm_region_recurse(target_task, address, size, nesting_depth, info, infoCnt);
-        if (kr != KERN_SUCCESS || target_task != mach_task_self()) break;
-        uintptr_t regStart = static_cast<uintptr_t>(*address);
-        uintptr_t regEnd = SafeRegionEnd(regStart, *size);
-        uintptr_t skipEnd = 0;
-        if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) break;
-        skipped = true;
-        uintptr_t nextAddr = (skipEnd > regStart) ? skipEnd : regEnd;
-        if (nextAddr <= regStart) break;
-        *address = static_cast<uint64_t>(nextAddr);
-        *size = 0;
+    kern_return_t kr = QueryNextVisibleRegion(target_task, ioAddr, ioSize, skipped,
+        [&](uintptr_t& stepAddr, uint64_t& stepSize) -> kern_return_t {
+            uint64_t a = static_cast<uint64_t>(stepAddr);
+            uint64_t s = 0;
+            uint32_t depth = inDepth;
+            mach_msg_type_number_t cnt = inCnt;
+            kern_return_t stepKr = g_orig_mach_vm_region_recurse(
+                target_task, &a, &s, nesting_depth ? &depth : nullptr, info, infoCnt ? &cnt : nullptr);
+            if (stepKr == KERN_SUCCESS) {
+                stepAddr = static_cast<uintptr_t>(a);
+                stepSize = s;
+                outDepth = depth;
+                outCnt = cnt;
+            }
+            return stepKr;
+        });
+    if (kr == KERN_SUCCESS) {
+        *address = static_cast<uint64_t>(ioAddr);
+        *size = ioSize;
+        if (nesting_depth) *nesting_depth = outDepth;
+        if (infoCnt) *infoCnt = outCnt;
     }
     HookLog::RecordFmt(HookLog::HookId::VmRegion, skipped, skipped ? "mach_vm_hid" : "mach_vm_rec",
                        skipped ? "skipped self span" : "pass");
