@@ -361,6 +361,7 @@ static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
             { 0x2AD350, 0x033F3C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x033F3C>) },
             { 0x2AE670, 0x0489F4, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0489F4>) },
             { 0x2AEFD0, 0x07A0C8, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x07A0C8>) },
+            { 0x2BF988, 0x0B20D0, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x0B20D0>) },
             { 0x2C1448, 0x0BED8C, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0BED8C>) },
         };
         size_t vtCount = 0;

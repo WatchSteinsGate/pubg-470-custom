@@ -912,12 +912,29 @@ static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result
     return g_orig_sec_item_copy_matching ? g_orig_sec_item_copy_matching(query, result) : errSecItemNotFound;
 }
 
+static void* GetSpoofLibobjcBase() {
+    static void* s_base = nullptr;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        Dl_info objcInfo{};
+        const void* sym = reinterpret_cast<const void*>(&sel_registerName);
+        int ok = g_orig_dladdr ? g_orig_dladdr(sym, &objcInfo) : dladdr(sym, &objcInfo);
+        if (ok != 0 && objcInfo.dli_fbase) {
+            s_base = objcInfo.dli_fbase;
+        }
+    });
+    return s_base;
+}
+
 static int HookDladdr(const void* addr, Dl_info* info) {
     RecordSelfSpanOnce();
     int ret = g_orig_dladdr ? g_orig_dladdr(addr, info) : dladdr(addr, info);
     if (ret != 0 && info && ((info->dli_fname && IsSuspiciousImage(info->dli_fname)) ||
                              IsHiddenAddress(reinterpret_cast<uintptr_t>(addr)))) {
         info->dli_fname = "/usr/lib/libobjc.A.dylib";
+        if (void* spoofBase = GetSpoofLibobjcBase()) {
+            info->dli_fbase = spoofBase;
+        }
         info->dli_sname = nullptr;
         info->dli_saddr = nullptr;
         HookLog::RecordFmt(HookLog::HookId::Dladdr, true, "dladdr_hid", "0x%llx",
@@ -1054,13 +1071,6 @@ static BOOL HookClassAddMethod(Class cls, SEL name, IMP imp, const char* types) 
 static void* g_ioctl_old_hook = nullptr;
 static void** g_ioctl_old_orig_out = nullptr;
 
-// CheckNewDylib!_CheckSymbolSource returns 1 when dli_fname matches expectedLib
-// (ShadowTrackerExtra validates both checks return 1).
-static int HookCheckSymbolSource(const void* /*symStr*/, const void* /*libStr*/) {
-    HookLog::Record(HookLog::HookId::Init, true, "ChkSymSrc", "returned 1");
-    return 1;
-}
-
 void* GetSyscallHookPtr() {
     return reinterpret_cast<void*>(&HookSyscall);
 }
@@ -1097,7 +1107,6 @@ static size_t GetSymbolHookTable(const SymbolHookEntry** outEntries) {
         { "_dyld_get_image_name",          reinterpret_cast<void*>(&HookDyldGetImageName),             nullptr,                                                        false },
         { "_dyld_get_image_header",        reinterpret_cast<void*>(&HookDyldGetImageHeader),           nullptr,                                                        false },
         { "_dyld_get_image_vmaddr_slide",  reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide),      nullptr,                                                        false },
-        { "CheckSymbolSource",             reinterpret_cast<void*>(&HookCheckSymbolSource),            nullptr,                                                        false },
         { "method_getImplementation",      reinterpret_cast<void*>(&HookMethodGetImplementation),      reinterpret_cast<void**>(&g_orig_method_get_implementation),      false },
         { "class_getMethodImplementation", reinterpret_cast<void*>(&HookClassGetMethodImplementation), reinterpret_cast<void**>(&g_orig_class_get_method_implementation), false },
         { "open",                          reinterpret_cast<void*>(&HookOpen),                         reinterpret_cast<void**>(&g_orig_open),                         true  },
@@ -1112,7 +1121,7 @@ static size_t GetSymbolHookTable(const SymbolHookEntry** outEntries) {
         { "vm_region_64",                  reinterpret_cast<void*>(&HookVmRegion64),                   reinterpret_cast<void**>(&g_orig_vm_region_64),                 true  },
         { "vm_region_recurse_64",          reinterpret_cast<void*>(&HookVmRegionRecurse64),            reinterpret_cast<void**>(&g_orig_vm_region_recurse_64),         true  },
         { "mach_vm_region_recurse",        reinterpret_cast<void*>(&HookMachVmRegionRecurse),          reinterpret_cast<void**>(&g_orig_mach_vm_region_recurse),       true  },
-        { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                     reinterpret_cast<void**>(&g_orig_task_info),                    true  },
+        { "task_info",                     reinterpret_cast<void*>(&HookTaskInfo),                     reinterpret_cast<void**>(&g_orig_task_info),                    false },
         { "method_setImplementation",      reinterpret_cast<void*>(&HookMethodSetImplementation),      reinterpret_cast<void**>(&g_orig_method_set_implementation),      true  },
         { "class_replaceMethod",           reinterpret_cast<void*>(&HookClassReplaceMethod),           reinterpret_cast<void**>(&g_orig_class_replace_method),           true  },
         { "class_addMethod",               reinterpret_cast<void*>(&HookClassAddMethod),               reinterpret_cast<void**>(&g_orig_class_add_method),               true  },
@@ -1142,10 +1151,21 @@ static void* LookupHookForBareSymbol(const char* bare, bool includeAnogsOnly, vo
 
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
-        const bool fromAnogs = IsCallerInAnogs(__builtin_return_address(0));
-        if (void* hook = LookupHookForBareSymbol(symbol, fromAnogs)) {
-            HookLog::RecordFmt(HookLog::HookId::Dlsym, true, "dlsym_hit", "%s", symbol);
-            return hook;
+        // Match PxExtObjc: only intercept dyld/dl introspection symbols from dlsym.
+        // Returning C++ hook addresses for libc/ObjC/mach APIs breaks anogs 0x94b4
+        // ("spawn_hooked" opcode check) and 0x202fa0 (sym - libBase range check).
+        const bool allowDlsymHook =
+            strcmp(symbol, "_dyld_image_count") == 0 ||
+            strcmp(symbol, "_dyld_get_image_name") == 0 ||
+            strcmp(symbol, "_dyld_get_image_header") == 0 ||
+            strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0 ||
+            strcmp(symbol, "dladdr") == 0 ||
+            strcmp(symbol, "dlsym") == 0;
+        if (allowDlsymHook) {
+            if (void* hook = LookupHookForBareSymbol(symbol, false)) {
+                HookLog::RecordFmt(HookLog::HookId::Dlsym, true, "dlsym_hit", "%s", symbol);
+                return hook;
+            }
         }
         HookLog::RecordFmt(HookLog::HookId::Dlsym, false, "dlsym", "%s", symbol);
     }
