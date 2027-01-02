@@ -263,8 +263,9 @@ static uint64_t HookStockAnogsSlotRet0() {
 }
 
 template <uint32_t Rva>
-static void HookStockAnogsSlotVoid() {
-    HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "anogs_vtv", "0x%x -> void", Rva);
+static void* HookStockAnogsSlotRetSelf(void* obj) {
+    HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "anogs_vts", "0x%x -> self", Rva);
+    return obj;
 }
 
 static bool WriteAnogsDataPtr(uintptr_t addr, void* val) {
@@ -359,20 +360,20 @@ static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
         struct DataSlotPatch { uint32_t slotRva; uint32_t targetRva; void* hookFn; };
         static const DataSlotPatch kStockSlots[] = {
             { 0x2B1700, 0x0EFBAC, reinterpret_cast<void*>(&HookStockAnogsIntegrityScanner) },
-            { 0x2B4CA8, 0x212A7C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x212A7C>) },
+            { 0x2B4CA8, 0x212A7C, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x212A7C>) },
             { 0x2AF668, 0x0A1AA8, reinterpret_cast<void*>(&HookStockAnogsInit48Scanner0xA1AA8) },
             { 0x2ACF08, 0x00A6D8, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x00A6D8>) },
             { 0x2AD1A0, 0x013BB0, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x013BB0>) },
-            { 0x2AD350, 0x033F3C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x033F3C>) },
-            { 0x2AD3B8, 0x03504C, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x03504C>) },
+            { 0x2AD350, 0x033F3C, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x033F3C>) },
+            { 0x2AD3B8, 0x03504C, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x03504C>) },
             { 0x2AE670, 0x0489F4, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0489F4>) },
-            { 0x2AE6D0, 0x04B274, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x04B274>) },
-            { 0x2AE768, 0x05E3E4, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x05E3E4>) },
-            { 0x2AEFD0, 0x07A0C8, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x07A0C8>) },
-            { 0x2AF098, 0x07FACC, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x07FACC>) },
-            { 0x2AF3D0, 0x090544, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x090544>) },
-            { 0x2B14F0, 0x0E9C74, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x0E9C74>) },
-            { 0x2BF988, 0x0B20D0, reinterpret_cast<void*>(&HookStockAnogsSlotVoid<0x0B20D0>) },
+            { 0x2AE6D0, 0x04B274, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x04B274>) },
+            { 0x2AE768, 0x05E3E4, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x05E3E4>) },
+            { 0x2AEFD0, 0x07A0C8, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x07A0C8>) },
+            { 0x2AF098, 0x07FACC, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x07FACC>) },
+            { 0x2AF3D0, 0x090544, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x090544>) },
+            { 0x2B14F0, 0x0E9C74, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x0E9C74>) },
+            { 0x2BF988, 0x0B20D0, reinterpret_cast<void*>(&HookStockAnogsSlotRetSelf<0x0B20D0>) },
             { 0x2C1448, 0x0BED8C, reinterpret_cast<void*>(&HookStockAnogsSlotRet0<0x0BED8C>) },
         };
         size_t vtCount = 0;

@@ -239,10 +239,10 @@ struct ZoneInfoConfig {
 };
 
 struct AntiBanConfig {
-    bool blockSafeReports = false;    // Default OFF: avoids overwriting 639 UE4 vtable[76] slots into hidden dylib
+    bool blockSafeReports = true;     // Tier 1: blocks post-report anomaly/alarm RPCs (stopping post-report client-side error ban)
     bool blockFlowRecords = false;    // Tier 2: per-match flow records (report evidence)
     bool blockRiskyReports = false;   // Tier 3: gameplay/net/state UFunctions - breaks gameplay
-    bool scrubDetailCounters = false; // Default OFF: avoids mutating UPlayerAntiCheatManager counters idle in lobby
+    bool scrubDetailCounters = true;  // scrubs UPlayerAntiCheatManager detail counters alongside Tier-1 report guard
 };
 
 struct CheatConfig {
