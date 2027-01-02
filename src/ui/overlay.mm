@@ -1805,11 +1805,15 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         (cfg.antiban.blockSafeReports || cfg.antiban.blockFlowRecords || cfg.antiban.blockRiskyReports)) {
         UE4Names::InstallProcessEventGuard();
     }
+    if (needAntibanZero) {
+        if (localPawn) {
+            Antiban::TickUE4AntiCheat(world, pc, localPawn);
+        } else if (world || pc) {
+            Antiban::TickUE4AntiCheat(world, pc, 0);
+        }
+    }
     if (localPawn) {
-        Antiban::TickUE4AntiCheat(world, pc, localPawn);
         Features::ApplyMemoryFeatures(world, pc, localPawn);
-    } else if (world || pc) {
-        Antiban::TickUE4AntiCheat(world, pc, 0);
     }
     if ((_frameTick & 15u) == 0u) {
         Features::ApplySkinMod(world, pc, localPawn);

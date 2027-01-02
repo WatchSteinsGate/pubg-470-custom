@@ -228,17 +228,13 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
         return static_cast<ssize_t>(len);
     }
 
-    if (isOriginalMode) {
-        if (!IsGameUdpSocket(sockfd, dest_addr)) {
-            return orig(sockfd, buf, len, flags, dest_addr, addrlen);
-        }
-    } else {
-        // Only hold UE4 FSocketBSD::SendTo packets so Apollo / GRomeLink / TConnd / anogs UDP sockets never freeze.
-        uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-        if (!IsFSocketBSDSendToCaller(lr) || !IsGameUdpSocket(sockfd, dest_addr)) {
-            return orig(sockfd, buf, len, flags, dest_addr, addrlen);
-        }
+    // Only hold UE4 FSocketBSD::SendTo packets so Apollo / GRomeLink / TConnd / anogs UDP sockets never freeze.
+    uintptr_t lr = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (!IsFSocketBSDSendToCaller(lr) || !IsGameUdpSocket(sockfd, dest_addr)) {
+        return orig(sockfd, buf, len, flags, dest_addr, addrlen);
+    }
 
+    if (!isOriginalMode) {
         // GameThread immediate auto-flush if firing starts between UI frames
         if (g_capturing.load(std::memory_order_acquire) &&
             !g_inPulseGap.load(std::memory_order_acquire) &&
@@ -275,80 +271,13 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
 
 static ssize_t HookSend(int sockfd, const void* buf, size_t len, int flags) {
     SendFn orig = g_orig_send ? g_orig_send : &send;
-    if (Config::Get().blink.mode != 3 ||
-        g_flushingOrig.load(std::memory_order_acquire) ||
-        (!g_capturing.load(std::memory_order_acquire) &&
-         !g_draining.load(std::memory_order_acquire)) ||
-        !buf || len == 0 || len > 65536 ||
-        !IsGameUdpSocket(sockfd, nullptr)) {
-        return orig(sockfd, buf, len, flags);
-    }
-
-    std::lock_guard<std::mutex> lk(g_queueMtx);
-    if (g_capturing.load(std::memory_order_acquire) ||
-        g_draining.load(std::memory_order_acquire)) {
-        QueuedPacket pkt;
-        pkt.kind = QueuedPacket::Kind::Send;
-        pkt.sockfd = sockfd;
-        pkt.flags = flags;
-        pkt.captureAt = Clock::now();
-        pkt.payload.assign(static_cast<const uint8_t*>(buf),
-                           static_cast<const uint8_t*>(buf) + len);
-        if (TryEnqueueLocked(std::move(pkt))) {
-            return static_cast<ssize_t>(len);
-        }
-    }
+    // Game traffic uses FSocketBSD::SendTo -> sendto(); pass send() through untouched
+    // so anogs / Apollo / TConnd connected sockets never queue behind Blink.
     return orig(sockfd, buf, len, flags);
 }
 
 static ssize_t HookSendMsg(int sockfd, const struct msghdr* msg, int flags) {
     SendMsgFn orig = g_orig_sendmsg ? g_orig_sendmsg : &sendmsg;
-    if (Config::Get().blink.mode != 3 ||
-        g_flushingOrig.load(std::memory_order_acquire) ||
-        (!g_capturing.load(std::memory_order_acquire) &&
-         !g_draining.load(std::memory_order_acquire)) ||
-        !msg || msg->msg_iovlen <= 0 || !msg->msg_iov) {
-        return orig(sockfd, msg, flags);
-    }
-
-    const struct sockaddr* sa = static_cast<const struct sockaddr*>(msg->msg_name);
-    if (!IsGameUdpSocket(sockfd, sa)) {
-        return orig(sockfd, msg, flags);
-    }
-
-    size_t totalLen = 0;
-    for (int i = 0; i < msg->msg_iovlen; ++i) {
-        totalLen += msg->msg_iov[i].iov_len;
-    }
-    if (totalLen == 0 || totalLen > 65536) {
-        return orig(sockfd, msg, flags);
-    }
-
-    std::vector<uint8_t> flat;
-    flat.reserve(totalLen);
-    for (int i = 0; i < msg->msg_iovlen; ++i) {
-        const auto* base = static_cast<const uint8_t*>(msg->msg_iov[i].iov_base);
-        size_t l = msg->msg_iov[i].iov_len;
-        if (base && l > 0) flat.insert(flat.end(), base, base + l);
-    }
-
-    std::lock_guard<std::mutex> lk(g_queueMtx);
-    if (g_capturing.load(std::memory_order_acquire) ||
-        g_draining.load(std::memory_order_acquire)) {
-        QueuedPacket pkt;
-        pkt.kind = (sa && msg->msg_namelen > 0) ? QueuedPacket::Kind::SendTo : QueuedPacket::Kind::Send;
-        pkt.sockfd = sockfd;
-        pkt.flags = flags;
-        pkt.captureAt = Clock::now();
-        pkt.payload = std::move(flat);
-        if (sa && msg->msg_namelen > 0 && msg->msg_namelen <= sizeof(pkt.destAddr)) {
-            std::memcpy(&pkt.destAddr, sa, msg->msg_namelen);
-            pkt.destLen = msg->msg_namelen;
-        }
-        if (TryEnqueueLocked(std::move(pkt))) {
-            return static_cast<ssize_t>(totalLen);
-        }
-    }
     return orig(sockfd, msg, flags);
 }
 

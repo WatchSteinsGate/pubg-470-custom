@@ -147,7 +147,6 @@ static const char* const kBlockedSafeSubstrings[] = {
     "ReportOpPanelExceptionData",
     "ReportExceptionOnVehicle",
     "ServerVerifyViewTarget",
-    "ServerCheckClientError",
     "ServerCheckClientFlyingHeightLastDuration",
     "ClientUploadFuzzyObjectVerifyFail",
     "ClientCheckCameraModeException",
