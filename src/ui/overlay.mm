@@ -55,6 +55,10 @@ static CADisplayTouchProxy *g_synthTouch = nil;
 static bool g_synthActive = false;
 static CGPoint g_synthAnchor = {0, 0};
 static int g_synthIdleFrames = 0;
+static CADisplayTouchProxy *g_trigTouch = nil;
+static bool g_trigDown = false;
+static NSTimeInterval g_trigDownAt = 0.0;
+static NSTimeInterval g_trigNextTapAt = 0.0;
 
 // Passive UIGestureRecognizer: observes real touch positions without swizzling UIApplication
 @interface CADisplayTouchObserver : UIGestureRecognizer <UIGestureRecognizerDelegate>
@@ -244,6 +248,55 @@ static void StepSyntheticTouch(float dx, float dy, float screenW, float screenH)
     g_synthIdleFrames = 0;
 }
 
+static void EndTriggerTap() {
+    if (!g_trigDown || !g_trigTouch) return;
+    UIView *iosView = FindGameIOSView();
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    g_trigTouch.phase = UITouchPhaseEnded;
+    g_trigTouch.timestamp = (now > g_trigTouch.timestamp) ? now : (g_trigTouch.timestamp + 0.001);
+    if (iosView) {
+        [iosView touchesEnded:[NSSet setWithObject:(UITouch *)g_trigTouch] withEvent:nil];
+    }
+    g_trigDown = false;
+}
+
+static void StepTriggerTap(const Features::TriggerDecision& td, float screenW, float screenH, bool panelVisible) {
+    UIView *iosView = FindGameIOSView();
+    NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+    if (g_trigDown) {
+        // Hold touch across ~16ms (1 frame at 60Hz, 2 frames at 120Hz) so FIOSView registers began+ended.
+        if (panelVisible || !td.armed || (now - g_trigDownAt) >= 0.014) {
+            EndTriggerTap();
+        }
+        return;
+    }
+    if (!iosView || panelVisible || !td.wantTap || now < g_trigNextTapAt) return;
+    if (!g_trigTouch) g_trigTouch = [[CADisplayTouchProxy alloc] init];
+
+    const auto& tr = Config::Get().trigger;
+    float bx = tr.fireBtnX * screenW + ((float)((int)arc4random_uniform(71) - 35)) * 0.1f;
+    float by = tr.fireBtnY * screenH + ((float)((int)arc4random_uniform(71) - 35)) * 0.1f;
+    bx = fmaxf(12.0f, fminf(screenW - 12.0f, bx));
+    by = fmaxf(12.0f, fminf(screenH - 12.0f, by));
+    CGPoint pt = CGPointMake(bx, by);
+
+    g_trigTouch.view = iosView;
+    g_trigTouch.location = pt;
+    g_trigTouch.prevLocation = pt;
+    g_trigTouch.force = 0.0f;
+    g_trigTouch.phase = UITouchPhaseBegan;
+    g_trigTouch.timestamp = now;
+    [iosView touchesBegan:[NSSet setWithObject:(UITouch *)g_trigTouch] withEvent:nil];
+    g_trigDown = true;
+    g_trigDownAt = now;
+
+    // Humanlike ±12% timing variance around the configured tap interval; never drop below 42ms cycle.
+    double jitter = 0.88 + (static_cast<double>(arc4random_uniform(241)) / 1000.0);
+    double intervalSec = (static_cast<double>(td.intervalMs) * 0.001) * jitter;
+    if (intervalSec < 0.042) intervalSec = 0.042;
+    g_trigNextTapAt = now + intervalSec;
+}
+
 static UIColor* ColBgWin()    { return [UIColor colorWithRed:11/255.f green:13/255.f blue:20/255.f alpha:0.96f]; }
 static UIColor* ColBgSide()   { return [UIColor colorWithRed:16/255.f green:19/255.f blue:28/255.f alpha:0.98f]; }
 static UIColor* ColBgCard()   { return [UIColor colorWithRed:21/255.f green:25/255.f blue:37/255.f alpha:0.96f]; }
@@ -252,6 +305,7 @@ static UIColor* ColAccent()   { return [UIColor colorWithRed:88/255.f green:130/
 static UIColor* ColAccentDim(){ return [UIColor colorWithRed:88/255.f green:130/255.f blue:255/255.f alpha:0.15f]; }
 static UIColor* ColCyan()     { return [UIColor colorWithRed:42/255.f green:212/255.f blue:224/255.f alpha:1.0f]; }
 static UIColor* ColPurple()   { return [UIColor colorWithRed:182/255.f green:108/255.f blue:255/255.f alpha:1.0f]; }
+static UIColor* ColOrange()   { return [UIColor colorWithRed:1.0f green:0.56f blue:0.18f alpha:1.0f]; }
 static UIColor* ColBorder()   { return [UIColor colorWithWhite:1.0f alpha:0.08f]; }
 static UIColor* ColBorderHi() { return [UIColor colorWithRed:88/255.f green:130/255.f blue:255/255.f alpha:0.35f]; }
 static UIColor* ColTextMain() { return [UIColor colorWithRed:238/255.f green:241/255.f blue:248/255.f alpha:1.0f]; }
@@ -337,6 +391,8 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
 @property (nonatomic, strong) UILabel *blinkMenuStatusLbl;
 @property (nonatomic, strong) UIButton *blinkMenuToggleBtn;
 @property (nonatomic, strong) UILabel *btMenuStatusLbl;
+@property (nonatomic, strong) UIButton *fireMarkerBtn;
+@property (nonatomic, assign) BOOL draggingFireMarker;
 @property (nonatomic, strong) NSMutableArray<UILabel *> *textPool;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *skinPickBtns;
 @property (nonatomic, assign) BOOL panelVisible;
@@ -523,6 +579,25 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
         _btVisualOn = YES;
         [self applyBacktrackStyle:NO holding:NO pkts:0];
 
+        {
+            const auto& tr = Config::Get().trigger;
+            _fireMarkerBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+            _fireMarkerBtn.frame = CGRectMake(0, 0, 44.0f, 44.0f);
+            _fireMarkerBtn.center = CGPointMake(frame.size.width * tr.fireBtnX, frame.size.height * tr.fireBtnY);
+            _fireMarkerBtn.layer.cornerRadius = 22.0f;
+            _fireMarkerBtn.layer.borderWidth = 2.0f;
+            _fireMarkerBtn.layer.borderColor = ColOrange().CGColor;
+            _fireMarkerBtn.backgroundColor = [ColOrange() colorWithAlphaComponent:0.22f];
+            [_fireMarkerBtn setTitle:@"FIRE" forState:UIControlStateNormal];
+            [_fireMarkerBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            _fireMarkerBtn.titleLabel.font = [UIFont systemFontOfSize:9.5f weight:UIFontWeightHeavy];
+            _fireMarkerBtn.hidden = !tr.showFireMarker;
+            UIPanGestureRecognizer *firePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragFireMarker:)];
+            firePan.cancelsTouchesInView = YES;
+            [_fireMarkerBtn addGestureRecognizer:firePan];
+            [secureCanvas addSubview:_fireMarkerBtn];
+        }
+
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
         _displayLink.preferredFramesPerSecond = 60;
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -537,6 +612,24 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
     CGFloat ny = fmax(26.0f, fmin(self.bounds.size.height - 26.0f, v.center.y + tr.y));
     v.center = CGPointMake(nx, ny);
     [pan setTranslation:CGPointZero inView:self];
+}
+
+- (void)onDragFireMarker:(UIPanGestureRecognizer *)pan {
+    CGFloat w = fmax(1.0f, self.bounds.size.width);
+    CGFloat h = fmax(1.0f, self.bounds.size.height);
+    if (pan.state == UIGestureRecognizerStateBegan) _draggingFireMarker = YES;
+    CGPoint tr = [pan translationInView:self];
+    UIView *v = pan.view;
+    CGFloat nx = fmax(22.0f, fmin(w - 22.0f, v.center.x + tr.x));
+    CGFloat ny = fmax(22.0f, fmin(h - 22.0f, v.center.y + tr.y));
+    v.center = CGPointMake(nx, ny);
+    [pan setTranslation:CGPointZero inView:self];
+    Config::Get().trigger.fireBtnX = static_cast<float>(nx / w);
+    Config::Get().trigger.fireBtnY = static_cast<float>(ny / h);
+    if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        _draggingFireMarker = NO;
+        Config::SavePersisted();
+    }
 }
 
 - (void)toggleMenu {
@@ -1078,7 +1171,7 @@ typedef void (^CycleBlock)(int idx);
     for (int i = 0; i < (int)_customSubPages.count; ++i) {
         BOOL sel = (i == idx);
         _customSubPages[i].hidden = !sel;
-        UIColor *accent = (i == 1) ? ColCyan() : ((i == 2) ? ColPurple() : ColAccent());
+        UIColor *accent = (i == 1) ? ColOrange() : ((i == 2) ? ColCyan() : ((i == 3) ? ColPurple() : ColAccent()));
         _customSubButtons[i].backgroundColor = sel ? [accent colorWithAlphaComponent:0.18f] : [UIColor clearColor];
         _customSubButtons[i].layer.borderWidth = sel ? 0.9f : 0.0f;
         _customSubButtons[i].layer.borderColor = sel ? [accent colorWithAlphaComponent:0.55f].CGColor : [UIColor clearColor].CGColor;
@@ -1461,7 +1554,7 @@ typedef void (^CycleBlock)(int idx);
     CGFloat W = container.bounds.size.width;
     CGFloat H = container.bounds.size.height;
 
-    // Pinned Sub-Tab Bar inside CUSTOM: cleanly separates [ Touch Aimbot ] and [ Blink (Net) ]
+    // Pinned Sub-Tab Bar inside CUSTOM: Aimbot | Trigger | Blink | Backtrack
     CGFloat barH = 44.0f;
     UIView *subBar = [[UIView alloc] initWithFrame:CGRectMake(12.0f, 8.0f, W - 24.0f, 34.0f)];
     subBar.backgroundColor = ColBgSide();
@@ -1470,17 +1563,17 @@ typedef void (^CycleBlock)(int idx);
     subBar.layer.borderColor = ColBorder().CGColor;
     [container addSubview:subBar];
 
-    NSArray<NSString *> *subTitles = @[ @"Touch Aimbot", @"Blink (Out)", @"Backtrack (In)" ];
+    NSArray<NSString *> *subTitles = @[ @"Aimbot", @"Trigger", @"Blink", @"Backtrack" ];
     _customSubButtons = [NSMutableArray array];
     _customSubPages   = [NSMutableArray array];
 
-    CGFloat segW = (subBar.bounds.size.width - 14.0f) / 3.0f;
-    for (int i = 0; i < 3; ++i) {
+    CGFloat segW = (subBar.bounds.size.width - 18.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
         UIButton *sb = [UIButton buttonWithType:UIButtonTypeCustom];
         sb.frame = CGRectMake(3.0f + i * (segW + 4.0f), 3.0f, segW, 28.0f);
         sb.layer.cornerRadius = 7.0f;
         sb.tag = i;
-        sb.titleLabel.font = [UIFont systemFontOfSize:11.0f weight:UIFontWeightBold];
+        sb.titleLabel.font = [UIFont systemFontOfSize:10.5f weight:UIFontWeightBold];
         [sb setTitle:subTitles[i] forState:UIControlStateNormal];
         [sb addTarget:self action:@selector(onCustomSubTap:) forControlEvents:UIControlEventTouchUpInside];
         [subBar addSubview:sb];
@@ -1530,10 +1623,45 @@ typedef void (^CycleBlock)(int idx);
     y = [self addSliderRow:pAim y:y title:@"Target Switch Delay" min:0 max:400 val:c.switchDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().custom.switchDelayMs = v; }];
     pAim.contentSize = CGSizeMake(W, y + 14.0f);
 
-    // ---- Sub-Page 1: Blink (UDP Packet Queue / Desync) ----
-    UIScrollView *pBlink = _customSubPages[1];
-    auto& bl = Config::Get().blink;
+    // ---- Sub-Page 1: Triggerbot & Fast Tap Extension ----
+    UIScrollView *pTrig = _customSubPages[1];
+    auto& tr = Config::Get().trigger;
     __weak UISceneOverlayHostView *weakSelf = self;
+    CGFloat trY = 6.0f;
+    trY = [self addSectionHeader:pTrig y:trY title:@"Triggerbot Master & Fire Pos" accent:ColOrange()];
+    trY = [self addToggleRow:pTrig y:trY title:@"Enable Triggerbot" sub:@"Synthetic FIOSView fire tapper (Shotgun + Fast Tap)" on:tr.enabled cb:^(BOOL v){
+        Config::Get().trigger.enabled = v;
+        if (!v) EndTriggerTap();
+    }];
+    trY = [self addToggleRow:pTrig y:trY title:@"Show HUD FIRE Marker" sub:@"Drag the orange FIRE ring over your Left/Right Fire button" on:tr.showFireMarker cb:^(BOOL v){
+        Config::Get().trigger.showFireMarker = v;
+        weakSelf.fireMarkerBtn.hidden = !v;
+    }];
+    trY = [self addToggleRow:pTrig y:trY title:@"Draw Crosshair Status Ring" sub:@"Tiny ring around reticle when Shotgun/DMR is armed" on:tr.drawIndicator cb:^(BOOL v){ Config::Get().trigger.drawIndicator = v; }];
+
+    trY = [self addSectionHeader:pTrig y:trY title:@"Shotgun Triggerbot" accent:ColOrange()];
+    trY = [self addToggleRow:pTrig y:trY title:@"Shotgun Auto-Fire" sub:@"Auto-shoot S686, S1897, S12K, DBS, M1014, NS2000, Sawed-off" on:tr.shotgun cb:^(BOOL v){ Config::Get().trigger.shotgun = v; }];
+    trY = [self addSliderRow:pTrig y:trY title:@"Shotgun Cooldown" min:80 max:500 val:tr.shotgunDelayMs fmt:@"%.0fms" cb:^(float v){ Config::Get().trigger.shotgunDelayMs = v; }];
+
+    trY = [self addSectionHeader:pTrig y:trY title:@"Fast Tap Extension (Mini14 / SLR / SKS)" accent:ColOrange()];
+    trY = [self addToggleRow:pTrig y:trY title:@"Enable Fast Tap Extension" sub:@"Auto rapid-tap DMRs & manual-tap weapons as Triggerbot extension" on:tr.fastTap cb:^(BOOL v){ Config::Get().trigger.fastTap = v; }];
+    trY = [self addSliderRow:pTrig y:trY title:@"Tap Speed" min:4.0f max:20.0f val:tr.tapCps fmt:@"%.1f /s" cb:^(float v){ Config::Get().trigger.tapCps = v; }];
+    trY = [self addComboRow:pTrig y:trY title:@"Fast Tap Activation" opts:@[@"Trigger (On Target)", @"While ADS", @"Both (Target or ADS)"] idx:tr.fastTapMode cb:^(int i){ Config::Get().trigger.fastTapMode = i; }];
+    trY = [self addToggleRow:pTrig y:trY title:@"Include M16A4 & Mk47" sub:@"Rapid-tap burst/single 5.56 and 7.62 rifles" on:tr.includeBurstAR cb:^(BOOL v){ Config::Get().trigger.includeBurstAR = v; }];
+    trY = [self addToggleRow:pTrig y:trY title:@"Include Semi-Auto Pistols" sub:@"Rapid-tap P92, P1911, R1895, R45, Deagle" on:tr.includePistols cb:^(BOOL v){ Config::Get().trigger.includePistols = v; }];
+
+    trY = [self addSectionHeader:pTrig y:trY title:@"Crosshair Hitbox Rules" accent:ColOrange()];
+    trY = [self addComboRow:pTrig y:trY title:@"Trigger Condition" opts:@[@"Always (Crosshair)", @"While ADS Only", @"While Touching Screen"] idx:tr.condition cb:^(int i){ Config::Get().trigger.condition = i; }];
+    trY = [self addSliderRow:pTrig y:trY title:@"Trigger Tolerance" min:4 max:40 val:tr.tolerancePx fmt:@"%.0fpx" cb:^(float v){ Config::Get().trigger.tolerancePx = v; }];
+    trY = [self addSliderRow:pTrig y:trY title:@"Max Trigger Distance" min:10 max:250 val:tr.maxDistance fmt:@"%.0fm" cb:^(float v){ Config::Get().trigger.maxDistance = v; }];
+    trY = [self addToggleRow:pTrig y:trY title:@"Check Visible" sub:@"Require visible bones (never shoot through cover)" on:tr.checkVisible cb:^(BOOL v){ Config::Get().trigger.checkVisible = v; }];
+    trY = [self addToggleRow:pTrig y:trY title:@"Ignore Bots" sub:@"Skip AI opponents" on:tr.ignoreBots cb:^(BOOL v){ Config::Get().trigger.ignoreBots = v; }];
+    trY = [self addToggleRow:pTrig y:trY title:@"Ignore Knocked" sub:@"Skip downed players" on:tr.ignoreKnock cb:^(BOOL v){ Config::Get().trigger.ignoreKnock = v; }];
+    pTrig.contentSize = CGSizeMake(W, trY + 14.0f);
+
+    // ---- Sub-Page 2: Blink (UDP Packet Queue / Desync) ----
+    UIScrollView *pBlink = _customSubPages[2];
+    auto& bl = Config::Get().blink;
     CGFloat by = 6.0f;
 
     by = [self addSectionHeader:pBlink y:by title:@"Blink Packet Queue" accent:ColCyan()];
@@ -1621,8 +1749,8 @@ typedef void (^CycleBlock)(int idx);
 
     pBlink.contentSize = CGSizeMake(W, by + 14.0f);
 
-    // ---- Sub-Page 2: Backtrack (LiquidBounce-Style Incoming UDP Delay) ----
-    UIScrollView *pBt = _customSubPages[2];
+    // ---- Sub-Page 3: Backtrack (LiquidBounce-Style Incoming UDP Delay) ----
+    UIScrollView *pBt = _customSubPages[3];
     auto& bt = Config::Get().backtrack;
     CGFloat ty = 6.0f;
 
@@ -1894,6 +2022,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         if (_bubbleBtn && _bubbleBtn.superview != resolved) [resolved addSubview:_bubbleBtn];
         if (_blinkBtn && _blinkBtn.superview != resolved) [resolved addSubview:_blinkBtn];
         if (_btBtn && _btBtn.superview != resolved) [resolved addSubview:_btBtn];
+        if (_fireMarkerBtn && _fireMarkerBtn.superview != resolved) [resolved addSubview:_fireMarkerBtn];
     }
 }
 
@@ -1926,6 +2055,10 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     _enemyCountLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 16.0f, 210.0f, 22.0f);
     _zoneInfoLabel.frame = CGRectMake(b.size.width - 232.0f, 16.0f, 222.0f, 48.0f);
     _guardStatusLabel.frame = CGRectMake(b.size.width * 0.5f - 105.0f, 40.0f, 210.0f, 14.0f);
+    if (_fireMarkerBtn && !_draggingFireMarker && b.size.width > 0.0f && b.size.height > 0.0f) {
+        const auto& tr = Config::Get().trigger;
+        _fireMarkerBtn.center = CGPointMake(b.size.width * tr.fireBtnX, b.size.height * tr.fireBtnY);
+    }
     if (_menuPanel) {
         CGFloat hw = _menuPanel.bounds.size.width * 0.5f;
         CGFloat hh = _menuPanel.bounds.size.height * 0.5f;
@@ -1964,11 +2097,11 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
         Blink::Tick(world, localPawn, myPos, hp, isDead);
     }
-    if (!_blinkBtn.hidden || (_panelVisible && Config::Get().activeTab == 5 && _activeCustomSubTab == 1)) {
+    if (!_blinkBtn.hidden || (_panelVisible && Config::Get().activeTab == 5 && _activeCustomSubTab == 2)) {
         [self applyBlinkBubbleStyle:Blink::IsActive() elapsed:Blink::GetElapsedSeconds()];
     }
 
-    const bool needAntibanZero = cfg.aim.enabled || cfg.custom.enabled ||
+    const bool needAntibanZero = cfg.aim.enabled || cfg.custom.enabled || cfg.trigger.enabled ||
                                  cfg.mem.ipadView || cfg.mem.hitX || cfg.mem.smallCrosshair ||
                                  cfg.mem.noWeaponShake || cfg.mem.noRecoil || cfg.mem.fastChute ||
                                  cfg.backtrack.enabled;
@@ -1999,7 +2132,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                                   cfg.item.drawItem || cfg.item.drawTombBox ||
                                   cfg.item.drawAirdrop || cfg.item.drawVehicles ||
                                   cfg.player.grenadeWarning || cfg.player.grenadeTimer ||
-                                  cfg.aim.enabled || cfg.custom.enabled ||
+                                  cfg.aim.enabled || cfg.custom.enabled || cfg.trigger.enabled ||
                                   cfg.backtrack.enabled ||
                                   cfg.hitmarker.enabled ||
                                   (Blink::IsActive() && cfg.blink.drawOriginMarker);
@@ -2074,12 +2207,14 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         }
         Backtrack::Tick(world, localPawn, players, pov, W, H, myFiring, myADS, myHp, myDead);
     }
-    if (!_btBtn.hidden || (_panelVisible && Config::Get().activeTab == 5 && _activeCustomSubTab == 2)) {
+    if (!_btBtn.hidden || (_panelVisible && Config::Get().activeTab == 5 && _activeCustomSubTab == 3)) {
         [self applyBacktrackStyle:cfg.backtrack.enabled holding:Backtrack::IsHolding() pkts:Backtrack::GetQueuedPacketCount()];
     }
 
     Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, pov, players, W, H);
     Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, g_hasRealCamTouch);
+    Features::TriggerDecision trigDec = Features::UpdateTriggerbot(localPawn, players, W, H, !g_activeRealTouches.empty());
+    StepTriggerTap(trigDec, W, H, _panelVisible);
 
     // Pure synthetic touch injection into FIOSView (zero ProcessEvent / memory controller writes)
     if (cfg.custom.enabled && !_panelVisible && (std::fabsf(cAim.dx) > 0.01f || std::fabsf(cAim.dy) > 0.01f)) {
@@ -2334,6 +2469,10 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         if (cfg.aim.drawTargetLine && zAim.hasTarget) {
             AddLineSeg(aimPath, W * 0.5f, H * 0.5f, zAim.targetScreen.X, zAim.targetScreen.Y);
         }
+    }
+    if (cfg.trigger.enabled && cfg.trigger.drawIndicator && trigDec.armed) {
+        float trR = trigDec.wantTap ? 8.5f : 5.0f;
+        CGPathAddEllipseInRect(aimPath, nullptr, CGRectMake(W * 0.5f - trR, H * 0.5f - trR, trR * 2.0f, trR * 2.0f));
     }
 
     if (hasWorld && Blink::IsActive() && !Blink::IsInPulseGap() && cfg.blink.drawOriginMarker) {

@@ -156,6 +156,27 @@ struct CustomTouchAimConfig {
     float switchDelayMs = 300.0f; // 0..400 ms cooldown after target loss
 };
 
+struct TriggerbotConfig {
+    bool enabled = false;
+    bool shotgun = true;           // Auto-fire shotguns (S686, S1897, S12K, DBS, M1014, NS2000, Sawed-off)
+    bool fastTap = true;           // Rapid-tap extension for semi-auto / manual-tap guns (Mini14, SLR, SKS, QBU, Mk12, etc.)
+    bool includeBurstAR = true;    // Include M16A4 and Mk47 Mutant in Fast Tap
+    bool includePistols = false;   // Include semi-auto pistols in Fast Tap
+    bool checkVisible = true;      // Require visible line of sight on target bones
+    bool ignoreBots = false;       // Skip AI bots
+    bool ignoreKnock = true;       // Skip downed players
+    bool showFireMarker = false;   // Show draggable FIRE ring to align with HUD fire button
+    bool drawIndicator = true;     // Draw subtle crosshair status ring when weapon is armed
+    int fastTapMode = 0;           // 0=Triggerbot (On Target), 1=Hold ADS, 2=On Target or ADS
+    int condition = 0;             // 0=Always (Crosshair), 1=While ADS Only, 2=While Touching Screen
+    float tapCps = 12.0f;          // Customizable Fast Tap speed in taps/sec (4.0..20.0)
+    float shotgunDelayMs = 160.0f; // Cooldown between shotgun shots in ms (80..500)
+    float tolerancePx = 16.0f;     // Extra crosshair hitbox slack in px (4..40)
+    float maxDistance = 120.0f;    // Max engagement distance in meters (10..250)
+    float fireBtnX = 0.84f;        // Normalized HUD fire button X (0.05..0.95)
+    float fireBtnY = 0.72f;        // Normalized HUD fire button Y (0.05..0.95)
+};
+
 struct BlinkConfig {
     bool showBubble = false;       // shows floating Blink bubble on screen (OFF by default)
     bool drawOriginMarker = true;  // draws anchor marker + trail at server-side start position
@@ -234,6 +255,7 @@ struct CheatConfig {
     ZoloMemoryConfig mem;
     SkinModConfig skin;
     CustomTouchAimConfig custom;
+    TriggerbotConfig trigger;
     BlinkConfig blink;
     BacktrackConfig backtrack;
     HitMarkerConfig hitmarker;

@@ -1134,4 +1134,177 @@ AimTargetInfo UpdateTouchAimbot(uintptr_t localPawn,
     return out;
 }
 
+static void ClassifyTriggerWeapon(int32_t wid, const Config::TriggerbotConfig& tr,
+                                  bool& outShotgun, bool& outFastTap) {
+    outShotgun = false;
+    outFastTap = false;
+    if (wid <= 0) return;
+
+    const int cat = wid / 1000;
+    if (cat == 104 || wid == 106006) { // Shotguns (S686, S1897, S12K, DBS, M1014, NS2000, Sawed-off)
+        outShotgun = tr.shotgun;
+        return;
+    }
+    if (!tr.fastTap) return;
+
+    // Manual-tap DMRs & semi-auto rifles (exclude bolt-action SRs: AWM/M24/Kar98k/Mosin/AMR/Win94/DSR)
+    switch (wid) {
+        case 103005: // SKS
+        case 103006: // VSS
+        case 103007: // Mini14
+        case 103008: // Mk14
+        case 103009: // SLR
+        case 103010: // QBU
+        case 103100: // Mk12
+        case 103103: // M1 Garand
+            outFastTap = true;
+            return;
+        case 103001: case 103002: case 103003: case 103004:
+        case 103011: case 103012: case 103102:
+            return;
+        case 101002: // M16A4
+        case 101009: // Mk47 Mutant
+            outFastTap = tr.includeBurstAR;
+            return;
+        case 106001: case 106002: case 106003: case 106005: case 106010: // Semi-auto pistols
+            outFastTap = tr.includePistols;
+            return;
+        default:
+            if (cat == 103) outFastTap = true;
+            return;
+    }
+}
+
+static float DistPointToSegmentSq(float px, float py, float ax, float ay, float bx, float by) {
+    float abx = bx - ax, aby = by - ay;
+    float lenSq = abx * abx + aby * aby;
+    if (lenSq < 1e-4f) {
+        float dx = px - ax, dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    float t = ((px - ax) * abx + (py - ay) * aby) / lenSq;
+    if (t < 0.0f) t = 0.0f;
+    else if (t > 1.0f) t = 1.0f;
+    float cx = ax + abx * t;
+    float cy = ay + aby * t;
+    float dx = px - cx, dy = py - cy;
+    return dx * dx + dy * dy;
+}
+
+static bool IsTargetOnCrosshair(const UE4::PlayerSnapshot& p, float cx, float cy,
+                                  float tolerancePx, bool checkVisible) {
+    static const int kHitBones[] = {
+        UE4::B_HEAD, UE4::B_NECK, UE4::B_CHEST, UE4::B_PELVIS,
+        UE4::B_R_UPPERARM, UE4::B_L_UPPERARM, UE4::B_R_THIGH, UE4::B_L_THIGH
+    };
+    const float bodyHeight = std::fabsf(p.screenFeet.Y - p.screenHead.Y);
+    const float adaptivePad = fminf(42.0f, fmaxf(tolerancePx, bodyHeight * 0.20f + tolerancePx * 0.55f));
+    const float maxBoneSq = adaptivePad * adaptivePad;
+
+    if (p.bonesValid) {
+        for (int b : kHitBones) {
+            if (!p.bonesScreenOk[b]) continue;
+            if (checkVisible && !p.boneVisible[b]) continue;
+            float dx = p.screenBones[b].X - cx;
+            float dy = p.screenBones[b].Y - cy;
+            if ((dx * dx + dy * dy) <= maxBoneSq) return true;
+        }
+        // Check neck-to-pelvis spine capsule when either endpoint is visible
+        if (p.bonesScreenOk[UE4::B_NECK] && p.bonesScreenOk[UE4::B_PELVIS] &&
+            (!checkVisible || p.boneVisible[UE4::B_NECK] || p.boneVisible[UE4::B_CHEST] || p.boneVisible[UE4::B_PELVIS])) {
+            const float torsoLen = std::hypotf(p.screenBones[UE4::B_PELVIS].X - p.screenBones[UE4::B_NECK].X,
+                                               p.screenBones[UE4::B_PELVIS].Y - p.screenBones[UE4::B_NECK].Y);
+            const float torsoR = fminf(48.0f, fmaxf(tolerancePx, torsoLen * 0.34f + tolerancePx * 0.5f));
+            if (DistPointToSegmentSq(cx, cy,
+                                     p.screenBones[UE4::B_NECK].X, p.screenBones[UE4::B_NECK].Y,
+                                     p.screenBones[UE4::B_PELVIS].X, p.screenBones[UE4::B_PELVIS].Y) <= (torsoR * torsoR)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (checkVisible && !p.isVisible) return false;
+    return DistPointToSegmentSq(cx, cy, p.screenHead.X, p.screenHead.Y,
+                                p.screenFeet.X, p.screenFeet.Y) <= maxBoneSq;
+}
+
+TriggerDecision UpdateTriggerbot(uintptr_t localPawn,
+    const std::vector<UE4::PlayerSnapshot>& players,
+    float screenW, float screenH, bool hasScreenTouch)
+{
+    TriggerDecision out;
+    const auto& tr = Config::Get().trigger;
+    if (!tr.enabled || !UE4Names::IsLiveUObject(localPawn)) return out;
+    if ((Mem::Read<uint8_t>(localPawn + Offsets::Char_bDead) & 1u) != 0 ||
+        Mem::Read<float>(localPawn + Offsets::Char_Health) <= 0.0f ||
+        Mem::Read<float>(localPawn + Offsets::Char_HealthKnock) > 0.01f) {
+        return out;
+    }
+
+    uintptr_t wMgr = Mem::Read<uintptr_t>(localPawn + Offsets::Char_WeaponMgr);
+    uintptr_t currWpn = Mem::IsValidPtr(wMgr) ? Mem::Read<uintptr_t>(wMgr + Offsets::WeaponMgr_CurrWeapon) : 0;
+    if (!UE4Names::IsLiveUObject(currWpn)) return out;
+
+    int32_t wid = UE4Names::GetWeaponID(currWpn);
+    bool isShotgun = false, isFastTap = false;
+    ClassifyTriggerWeapon(wid, tr, isShotgun, isFastTap);
+    if (!isShotgun && !isFastTap) return out;
+
+    out.armed = true;
+    out.isShotgun = isShotgun;
+    out.isFastTap = isFastTap;
+    float cps = (tr.tapCps < 4.0f) ? 4.0f : (tr.tapCps > 20.0f ? 20.0f : tr.tapCps);
+    float sgMs = (tr.shotgunDelayMs < 80.0f) ? 80.0f : (tr.shotgunDelayMs > 500.0f ? 500.0f : tr.shotgunDelayMs);
+    out.intervalMs = isShotgun ? sgMs : (1000.0f / cps);
+
+    // Pause while reloading or magazine is empty
+    uintptr_t shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntity);
+    if (!Mem::IsValidPtr(shootEnt)) shootEnt = Mem::Read<uintptr_t>(currWpn + Offsets::Weapon_ShootEntityAlt);
+    if (Mem::IsValidPtr(shootEnt) && (Mem::Read<uint8_t>(shootEnt + 0xD51) & 1u) != 0) {
+        return out;
+    }
+    int32_t clip = Mem::Read<int32_t>(currWpn + 0x1038);
+    int32_t maxClip = Mem::Read<int32_t>(currWpn + 0x1050);
+    if (maxClip > 0 && maxClip <= 999 && clip <= 0) return out;
+
+    bool isADS = ((Mem::Read<uint8_t>(localPawn + 0x5D4) & 1u) != 0) ||
+                 ((Mem::Read<uint8_t>(localPawn + 0x114C) & 1u) != 0);
+    if (!isADS) {
+        static uintptr_t fnAds = 0;
+        if (!fnAds || !UE4Names::IsLiveUFunction(fnAds)) fnAds = UE4Names::GetCachedFunction("Function ShadowTrackerExtra.STExtraPlayerCharacter.GetIsGunADS");
+        if (fnAds) {
+            uint8_t adsRet = 0;
+            UE4Names::ProcessEvent(localPawn, fnAds, &adsRet);
+            isADS = (adsRet & 1u) != 0;
+        }
+    }
+
+    const bool condOk = (tr.condition == 0) ||
+                        (tr.condition == 1 && isADS) ||
+                        (tr.condition == 2 && hasScreenTouch);
+
+    if (isFastTap && (tr.fastTapMode == 1 || tr.fastTapMode == 2) && isADS) {
+        out.wantTap = true;
+        return out;
+    }
+    if (!condOk) return out;
+    if (isFastTap && tr.fastTapMode == 1) return out; // ADS-only fast tap requires ADS above
+
+    const float maxDist = isShotgun ? fminf(tr.maxDistance, 55.0f) : tr.maxDistance;
+    const float cx = screenW * 0.5f;
+    const float cy = screenH * 0.5f;
+    for (const auto& p : players) {
+        if (!p.onScreen || p.isTeammate) continue;
+        if (tr.ignoreBots && p.isBot) continue;
+        if (tr.ignoreKnock && p.isKnocked) continue;
+        if (p.distanceMeters > maxDist) continue;
+        if (IsTargetOnCrosshair(p, cx, cy, tr.tolerancePx, tr.checkVisible)) {
+            out.wantTap = true;
+            return out;
+        }
+    }
+    return out;
+}
+
 } // namespace Features

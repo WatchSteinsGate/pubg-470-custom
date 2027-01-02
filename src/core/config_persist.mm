@@ -143,6 +143,15 @@ void SavePersisted() {
         SF(custom, deadzone); SB(custom, humanize); SB(custom, autoCalib);
         SB(custom, longRangeAssist); SF(custom, switchDelayMs);
 
+        SB(trigger, enabled); SB(trigger, shotgun); SB(trigger, fastTap);
+        SB(trigger, includeBurstAR); SB(trigger, includePistols);
+        SB(trigger, checkVisible); SB(trigger, ignoreBots); SB(trigger, ignoreKnock);
+        SB(trigger, showFireMarker); SB(trigger, drawIndicator);
+        SI(trigger, fastTapMode); SI(trigger, condition);
+        SF(trigger, tapCps); SF(trigger, shotgunDelayMs);
+        SF(trigger, tolerancePx); SF(trigger, maxDistance);
+        SF(trigger, fireBtnX); SF(trigger, fireBtnY);
+
         SB(blink, showBubble); SB(blink, drawOriginMarker); SB(blink, cancelOnDamage);
         SI(blink, mode); SF(blink, maxDurationSec); SF(blink, maxDistanceM);
         SF(blink, pulseIntervalMs); SF(blink, pulseGapMs); SF(blink, drainRatePps);
@@ -223,6 +232,15 @@ void LoadPersisted() {
         LF(custom, smooth); LF(custom, maxStepPx); LF(custom, recoilPull); LF(custom, predScale);
         LF(custom, deadzone); LB(custom, humanize); LB(custom, autoCalib);
         LB(custom, longRangeAssist); LF(custom, switchDelayMs);
+
+        LB(trigger, enabled); LB(trigger, shotgun); LB(trigger, fastTap);
+        LB(trigger, includeBurstAR); LB(trigger, includePistols);
+        LB(trigger, checkVisible); LB(trigger, ignoreBots); LB(trigger, ignoreKnock);
+        LB(trigger, showFireMarker); LB(trigger, drawIndicator);
+        LI(trigger, fastTapMode); LI(trigger, condition);
+        LF(trigger, tapCps); LF(trigger, shotgunDelayMs);
+        LF(trigger, tolerancePx); LF(trigger, maxDistance);
+        LF(trigger, fireBtnX); LF(trigger, fireBtnY);
 
         LB(blink, showBubble); LB(blink, drawOriginMarker); LB(blink, cancelOnDamage);
         LI(blink, mode); LF(blink, maxDurationSec); LF(blink, maxDistanceM);
