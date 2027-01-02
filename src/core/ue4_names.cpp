@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstring>
 #include <cmath>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 namespace UE4Names {
 
@@ -351,6 +353,19 @@ static void ProcessEventGuardThunk(uintptr_t obj, uintptr_t func, void* params) 
     }
 }
 
+static vm_prot_t QueryPageProtection(uintptr_t addr) {
+    vm_address_t region = static_cast<vm_address_t>(addr);
+    vm_size_t regionSize = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t objectName = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+                                    reinterpret_cast<vm_region_info_t>(&info), &infoCount, &objectName);
+    if (objectName != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), objectName);
+    if (kr != KERN_SUCCESS) return VM_PROT_READ | VM_PROT_WRITE;
+    return info.protection ? info.protection : static_cast<vm_prot_t>(VM_PROT_READ);
+}
+
 void InstallProcessEventGuard() {
     uintptr_t base = UE4::GetGameBase();
     if (!base) return;
@@ -415,6 +430,7 @@ void InstallProcessEventGuard() {
         vm_address_t pageStart = slotAddr & ~(static_cast<vm_address_t>(vm_page_size) - 1);
         vm_address_t pageLast = (slotAddr + sizeof(uintptr_t) - 1) & ~(static_cast<vm_address_t>(vm_page_size) - 1);
         vm_size_t protLen = static_cast<vm_size_t>(pageLast - pageStart) + vm_page_size;
+        vm_prot_t origProt = QueryPageProtection(slotAddr);
         if (vm_protect(mach_task_self(), pageStart, protLen, FALSE,
                        VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
             continue;
@@ -425,7 +441,7 @@ void InstallProcessEventGuard() {
         g_peGuardCount.store(guardCount + 1, std::memory_order_release);
         __atomic_store_n(reinterpret_cast<uintptr_t*>(slotAddr),
                          reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk), __ATOMIC_RELEASE);
-        vm_protect(mach_task_self(), pageStart, protLen, FALSE, VM_PROT_READ);
+        vm_protect(mach_task_self(), pageStart, protLen, FALSE, origProt);
     }
     s_cursor = end;
 }
