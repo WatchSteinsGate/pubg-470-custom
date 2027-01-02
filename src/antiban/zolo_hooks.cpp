@@ -846,6 +846,8 @@ static BOOL HookClassAddMethod(Class cls, SEL name, IMP imp, const char* types) 
                                    : class_addMethod(cls, name, imp, types);
 }
 
+static void* HookDlsym(void* handle, const char* symbol);
+
 static void* LookupHookForBareSymbol(const char* bare, bool includeAnogsOnly) {
     if (!bare) return nullptr;
     if (strcmp(bare, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
