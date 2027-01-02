@@ -446,8 +446,6 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
         _guardStatusLabel.backgroundColor = [UIColor colorWithRed:15/255.f green:16/255.f blue:24/255.f alpha:0.55f];
         _guardStatusLabel.layer.cornerRadius = 4.0f;
         _guardStatusLabel.clipsToBounds = YES;
-        _guardStatusLabel.adjustsFontSizeToFitWidth = YES;
-        _guardStatusLabel.minimumScaleFactor = 0.55f;
         _guardStatusLabel.hidden = YES;
         [_espCanvas addSubview:_guardStatusLabel];
 

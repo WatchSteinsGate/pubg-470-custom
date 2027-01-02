@@ -14,9 +14,6 @@ void InitOnLoad();
 // Re-apply anogs hooks & symbol rebinding across currently loaded images.
 bool ApplySafeAnogsPatches();
 
-// True once the anogs __HOOK_DATA dispatcher slot for 0x291A4 (HookAnoSDKIoctl) is installed.
-bool IsZoloHookDataIoctlActive();
-
 // Zero UE4 AntiCheat components safely with class validation.
 void ZeroUE4AntiCheat(uintptr_t localPawn);
 
