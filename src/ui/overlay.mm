@@ -260,12 +260,13 @@ static void EndTriggerTap() {
     g_trigDown = false;
 }
 
-static void StepTriggerTap(const Features::TriggerDecision& td, float screenW, float screenH, bool panelVisible) {
+static void StepTriggerTap(const Features::TriggerDecision& td, UIView *overlayView,
+                           float screenW, float screenH, bool panelVisible) {
     UIView *iosView = FindGameIOSView();
     NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
     if (g_trigDown) {
-        // Hold touch across ~16ms (1 frame at 60Hz, 2 frames at 120Hz) so FIOSView registers began+ended.
-        if (panelVisible || !td.armed || (now - g_trigDownAt) >= 0.014) {
+        // Hold ~28ms (2 frames at 60Hz) so FIOSView/UE4 Slate registers press + release cleanly.
+        if (panelVisible || !td.armed || (now - g_trigDownAt) >= 0.028) {
             EndTriggerTap();
         }
         return;
@@ -279,6 +280,9 @@ static void StepTriggerTap(const Features::TriggerDecision& td, float screenW, f
     bx = fmaxf(12.0f, fminf(screenW - 12.0f, bx));
     by = fmaxf(12.0f, fminf(screenH - 12.0f, by));
     CGPoint pt = CGPointMake(bx, by);
+    if (overlayView && iosView != overlayView) {
+        pt = [overlayView convertPoint:pt toView:iosView];
+    }
 
     g_trigTouch.view = iosView;
     g_trigTouch.location = pt;
@@ -290,10 +294,10 @@ static void StepTriggerTap(const Features::TriggerDecision& td, float screenW, f
     g_trigDown = true;
     g_trigDownAt = now;
 
-    // Humanlike ±12% timing variance around the configured tap interval; never drop below 42ms cycle.
+    // Humanlike ±12% timing variance around the configured tap interval; keep >= 45ms cycle for 28ms hold.
     double jitter = 0.88 + (static_cast<double>(arc4random_uniform(241)) / 1000.0);
     double intervalSec = (static_cast<double>(td.intervalMs) * 0.001) * jitter;
-    if (intervalSec < 0.042) intervalSec = 0.042;
+    if (intervalSec < 0.045) intervalSec = 0.045;
     g_trigNextTapAt = now + intervalSec;
 }
 
@@ -792,6 +796,9 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
     }
     if (!_btBtn.hidden && CGRectContainsPoint(_btBtn.frame, point)) {
         return _btBtn;
+    }
+    if (!_fireMarkerBtn.hidden && CGRectContainsPoint(_fireMarkerBtn.frame, point)) {
+        return _fireMarkerBtn;
     }
     return nil;
 }
@@ -2214,7 +2221,7 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     Features::AimTargetInfo zAim = Features::UpdateZoloAimbot(world, pc, localPawn, pov, players, W, H);
     Features::AimTargetInfo cAim = Features::UpdateTouchAimbot(localPawn, pov, players, W, H, g_hasRealCamTouch);
     Features::TriggerDecision trigDec = Features::UpdateTriggerbot(localPawn, players, W, H, !g_activeRealTouches.empty());
-    StepTriggerTap(trigDec, W, H, _panelVisible);
+    StepTriggerTap(trigDec, self, W, H, _panelVisible);
 
     // Pure synthetic touch injection into FIOSView (zero ProcessEvent / memory controller writes)
     if (cfg.custom.enabled && !_panelVisible && (std::fabsf(cAim.dx) > 0.01f || std::fabsf(cAim.dy) > 0.01f)) {

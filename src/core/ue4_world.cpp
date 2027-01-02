@@ -784,8 +784,9 @@ bool CollectWorld(
     if (!DecryptActorArray(level, actors)) return false;
 
     const bool btOn = cfg.backtrack.enabled;
-    const bool needBones = cfg.player.bone || cfg.aim.enabled || cfg.custom.enabled || btOn;
-    const bool needVis = cfg.player.enabled || (cfg.aim.enabled && cfg.aim.checkVisible) ||
+    const bool needBones = cfg.player.bone || cfg.aim.enabled || cfg.custom.enabled || cfg.trigger.enabled || btOn;
+    const bool needVis = cfg.player.enabled || cfg.trigger.enabled ||
+                         (cfg.aim.enabled && cfg.aim.checkVisible) ||
                          (cfg.custom.enabled && cfg.custom.checkVisible) ||
                          (btOn && cfg.backtrack.style == 0);
     float keepDist = cfg.player.espDistance;
