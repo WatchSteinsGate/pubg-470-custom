@@ -1,4 +1,5 @@
 #include "blink.h"
+#include "../antiban/hook_log.h"
 #include "../core/config.h"
 #include "../core/safe_mem.h"
 #include "../../offsets.h"
@@ -261,11 +262,13 @@ static ssize_t HookSendTo(int sockfd, const void* buf, size_t len, int flags,
                 pkt.destLen = addrlen;
             }
             if (TryEnqueueLocked(std::move(pkt))) {
+                HookLog::RecordFmt(HookLog::HookId::BlinkNet, true, "Blink_q", "held %zuB", len);
                 return static_cast<ssize_t>(len);
             }
         }
     }
 
+    HookLog::Record(HookLog::HookId::BlinkNet, false, "sendto", "pass");
     return orig(sockfd, buf, len, flags, dest_addr, addrlen);
 }
 

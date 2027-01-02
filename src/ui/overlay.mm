@@ -20,6 +20,7 @@
 #include "../features/skin_tables.h"
 #include "../../offsets.h"
 #include "../antiban/antiban.h"
+#include "../antiban/hook_log.h"
 
 // Pure synthetic touch proxy injected directly into UE4's FIOSView
 // (zero UIKit method swizzling, zero ProcessEvent controller calls).
@@ -341,6 +342,15 @@ static UIView* ResolveSecureCanvas(UITextField *tf) {
 @property (nonatomic, assign) BOOL panelVisible;
 @property (nonatomic, assign) uint32_t frameTick;
 @property (nonatomic, assign) int prevLblCount;
+@property (nonatomic, strong) UILabel *consoleStatsLbl;
+@property (nonatomic, strong) UITextView *consoleCountersView;
+@property (nonatomic, strong) UITextView *consoleEventsView;
+@property (nonatomic, strong) UIButton *consoleFilterBtn;
+@property (nonatomic, strong) UIButton *consolePauseBtn;
+@property (nonatomic, assign) BOOL consoleActedOnly;
+@property (nonatomic, assign) BOOL consolePaused;
+@property (nonatomic, assign) uint64_t consoleLastToken;
+@property (nonatomic, assign) uint64_t consoleLastSeq;
 @end
 
 @implementation UISceneOverlayHostView
@@ -942,26 +952,26 @@ typedef void (^CycleBlock)(int idx);
     sideSep.backgroundColor = ColBorder();
     [side addSubview:sideSep];
 
-    NSArray *tabs = @[ @"Player", @"Items", @"Aimbot", @"Memory", @"Skins", @"Custom" ];
+    NSArray *tabs = @[ @"Player", @"Items", @"Aimbot", @"Memory", @"Skins", @"Custom", @"Console" ];
     _tabButtons    = [NSMutableArray array];
     _tabIndicators = [NSMutableArray array];
     _tabPages      = [NSMutableArray array];
-    CGFloat ty = 12.0f;
+    CGFloat ty = 10.0f;
     CGFloat pageW = W - sideW;
     CGFloat pageH = bodyH;
 
     for (int i = 0; i < (int)tabs.count; ++i) {
         UIButton *tb = [UIButton buttonWithType:UIButtonTypeCustom];
-        tb.frame = CGRectMake(10.0f, ty, sideW - 20.0f, 36.0f);
+        tb.frame = CGRectMake(10.0f, ty, sideW - 20.0f, 32.0f);
         tb.layer.cornerRadius = 8.0f;
         tb.tag = i;
         tb.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
         tb.titleEdgeInsets = UIEdgeInsetsMake(0, 14.0f, 0, 8.0f);
-        tb.titleLabel.font = [UIFont systemFontOfSize:12.0f weight:UIFontWeightSemibold];
+        tb.titleLabel.font = [UIFont systemFontOfSize:11.5f weight:UIFontWeightSemibold];
         [tb setTitle:tabs[i] forState:UIControlStateNormal];
         [tb addTarget:self action:@selector(onTabTap:) forControlEvents:UIControlEventTouchUpInside];
 
-        UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(4.0f, 9.0f, 3.0f, 18.0f)];
+        UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(4.0f, 8.0f, 3.0f, 16.0f)];
         bar.backgroundColor = ColAccent();
         bar.layer.cornerRadius = 1.5f;
         bar.hidden = (i != 0);
@@ -971,14 +981,14 @@ typedef void (^CycleBlock)(int idx);
         [side addSubview:tb];
         [_tabButtons addObject:tb];
         [_tabIndicators addObject:bar];
-        ty += 42.0f;
+        ty += 37.0f;
 
-        if (i == 5) {
-            UIView *customContainer = [[UIView alloc] initWithFrame:CGRectMake(sideW, 44.0f, pageW, pageH)];
-            customContainer.backgroundColor = [UIColor clearColor];
-            customContainer.hidden = YES;
-            [_menuPanel addSubview:customContainer];
-            [_tabPages addObject:customContainer];
+        if (i == 5 || i == 6) {
+            UIView *container = [[UIView alloc] initWithFrame:CGRectMake(sideW, 44.0f, pageW, pageH)];
+            container.backgroundColor = [UIColor clearColor];
+            container.hidden = YES;
+            [_menuPanel addSubview:container];
+            [_tabPages addObject:container];
         } else {
             UIScrollView *pg = [[UIScrollView alloc] initWithFrame:CGRectMake(sideW, 44.0f, pageW, pageH)];
             pg.hidden = (i != 0);
@@ -1025,6 +1035,7 @@ typedef void (^CycleBlock)(int idx);
     [self populateMemoryTab:(UIScrollView *)_tabPages[3]];
     [self populateSkinTab:(UIScrollView *)_tabPages[4]];
     [self populateCustomTab:_tabPages[5]];
+    [self populateConsoleTab:_tabPages[6]];
     [self selectTab:0];
 }
 
@@ -1052,6 +1063,9 @@ typedef void (^CycleBlock)(int idx);
         _tabButtons[i].layer.borderColor = sel ? ColBorderHi().CGColor : [UIColor clearColor].CGColor;
         [_tabButtons[i] setTitleColor:(sel ? ColTextMain() : ColTextSub()) forState:UIControlStateNormal];
         _tabIndicators[i].hidden = !sel;
+    }
+    if (idx == 6) {
+        [self refreshConsoleIfNeeded:YES];
     }
 }
 
@@ -1685,6 +1699,164 @@ typedef void (^CycleBlock)(int idx);
 
     pBt.contentSize = CGSizeMake(W, ty + 14.0f);
     [self selectCustomSubTab:0];
+}
+
+- (void)populateConsoleTab:(UIView *)container {
+    CGFloat W = container.bounds.size.width;
+    CGFloat H = container.bounds.size.height;
+    CGFloat pad = 10.0f;
+    CGFloat innerW = W - pad * 2.0f;
+
+    UIView *hdrCard = [[UIView alloc] initWithFrame:CGRectMake(pad, 8.0f, innerW, 56.0f)];
+    hdrCard.backgroundColor = ColBgCard();
+    hdrCard.layer.cornerRadius = 8.0f;
+    hdrCard.layer.borderWidth = 0.8f;
+    hdrCard.layer.borderColor = ColBorder().CGColor;
+    [container addSubview:hdrCard];
+
+    _consoleStatsLbl = [[UILabel alloc] initWithFrame:CGRectMake(10.0f, 5.0f, innerW - 20.0f, 15.0f)];
+    _consoleStatsLbl.font = [UIFont monospacedSystemFontOfSize:10.0f weight:UIFontWeightBold];
+    _consoleStatsLbl.textColor = ColCyan();
+    _consoleStatsLbl.text = @"Calls: 0  |  Blocked/Spoofed: 0";
+    [hdrCard addSubview:_consoleStatsLbl];
+
+    CGFloat btnW = (innerW - 29.0f) / 4.0f;
+    auto makeBtn = [&](int idx, NSString *title, SEL action, UIColor *tint) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.frame = CGRectMake(8.0f + idx * (btnW + 4.3f), 25.0f, btnW, 24.0f);
+        b.backgroundColor = [tint colorWithAlphaComponent:0.15f];
+        b.layer.cornerRadius = 6.0f;
+        b.layer.borderWidth = 0.8f;
+        b.layer.borderColor = [tint colorWithAlphaComponent:0.45f].CGColor;
+        [b setTitle:title forState:UIControlStateNormal];
+        [b setTitleColor:tint forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:9.5f weight:UIFontWeightBold];
+        [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+        [hdrCard addSubview:b];
+        return b;
+    };
+
+    _consoleActedOnly = NO;
+    _consolePaused = NO;
+    _consoleFilterBtn = makeBtn(0, @"Filter: All", @selector(onConsoleFilterTap), ColAccent());
+    _consolePauseBtn  = makeBtn(1, @"Pause", @selector(onConsolePauseTap), ColCyan());
+    makeBtn(2, @"Copy Log", @selector(onConsoleCopyTap), ColTextMain());
+    makeBtn(3, @"Clear", @selector(onConsoleClearTap), [UIColor colorWithRed:1.0f green:0.48f blue:0.48f alpha:1.0f]);
+
+    _consoleCountersView = [[UITextView alloc] initWithFrame:CGRectMake(pad, 70.0f, innerW, 74.0f)];
+    _consoleCountersView.backgroundColor = ColBgSide();
+    _consoleCountersView.layer.cornerRadius = 8.0f;
+    _consoleCountersView.layer.borderWidth = 0.8f;
+    _consoleCountersView.layer.borderColor = ColBorder().CGColor;
+    _consoleCountersView.editable = NO;
+    _consoleCountersView.selectable = YES;
+    _consoleCountersView.font = [UIFont monospacedSystemFontOfSize:8.6f weight:UIFontWeightMedium];
+    _consoleCountersView.textColor = ColTextSub();
+    _consoleCountersView.textContainerInset = UIEdgeInsetsMake(5.0f, 7.0f, 5.0f, 7.0f);
+    [container addSubview:_consoleCountersView];
+
+    CGFloat evY = 150.0f;
+    _consoleEventsView = [[UITextView alloc] initWithFrame:CGRectMake(pad, evY, innerW, H - evY - 8.0f)];
+    _consoleEventsView.backgroundColor = [UIColor colorWithRed:8/255.f green:10/255.f blue:16/255.f alpha:0.98f];
+    _consoleEventsView.layer.cornerRadius = 8.0f;
+    _consoleEventsView.layer.borderWidth = 0.8f;
+    _consoleEventsView.layer.borderColor = ColBorder().CGColor;
+    _consoleEventsView.editable = NO;
+    _consoleEventsView.selectable = YES;
+    _consoleEventsView.font = [UIFont monospacedSystemFontOfSize:8.8f weight:UIFontWeightRegular];
+    _consoleEventsView.textColor = [UIColor colorWithRed:210/255.f green:232/255.f blue:220/255.f alpha:1.0f];
+    _consoleEventsView.textContainerInset = UIEdgeInsetsMake(6.0f, 7.0f, 6.0f, 7.0f);
+    [container addSubview:_consoleEventsView];
+
+    [self refreshConsoleIfNeeded:YES];
+}
+
+- (void)onConsoleFilterTap {
+    _consoleActedOnly = !_consoleActedOnly;
+    [_consoleFilterBtn setTitle:(_consoleActedOnly ? @"Filter: Blocks" : @"Filter: All") forState:UIControlStateNormal];
+    [self refreshConsoleIfNeeded:YES];
+}
+
+- (void)onConsolePauseTap {
+    _consolePaused = !_consolePaused;
+    [_consolePauseBtn setTitle:(_consolePaused ? @"Resume" : @"Pause") forState:UIControlStateNormal];
+    if (!_consolePaused) [self refreshConsoleIfNeeded:YES];
+}
+
+- (void)onConsoleCopyTap {
+    NSMutableString *full = [NSMutableString string];
+    if (_consoleStatsLbl.text) [full appendFormat:@"%@\n", _consoleStatsLbl.text];
+    if (_consoleCountersView.text) [full appendFormat:@"--- Hook Counters ---\n%@\n", _consoleCountersView.text];
+    if (_consoleEventsView.text) [full appendFormat:@"--- Events ---\n%@\n", _consoleEventsView.text];
+    [UIPasteboard generalPasteboard].string = full;
+}
+
+- (void)onConsoleClearTap {
+    HookLog::Clear();
+    [self refreshConsoleIfNeeded:YES];
+}
+
+- (void)refreshConsoleIfNeeded:(BOOL)force {
+    if (!_consoleStatsLbl || !_consoleCountersView || !_consoleEventsView) return;
+    uint64_t tok = HookLog::CurrentChangeToken();
+    if (!force && tok == _consoleLastToken) return;
+    _consoleLastToken = tok;
+
+    static constexpr size_t kNumHooks = static_cast<size_t>(HookLog::HookId::Count);
+    HookLog::CounterSnapshot counters[kNumHooks]{};
+    HookLog::EventSnapshot events[96]{};
+    uint64_t totalCalls = 0, totalActed = 0, seq = 0;
+    size_t evCnt = HookLog::ReadSnapshot(counters, kNumHooks, events, 96,
+                                         _consoleActedOnly ? true : false,
+                                         &totalCalls, &totalActed, &seq);
+
+    _consoleStatsLbl.text = [NSString stringWithFormat:@"Calls: %llu   •   Blocked/Spoofed: %llu   •   Events: %zu",
+                             (unsigned long long)totalCalls, (unsigned long long)totalActed, evCnt];
+
+    NSMutableString *cntStr = [NSMutableString string];
+    int col = 0;
+    for (size_t i = 0; i < kNumHooks; ++i) {
+        if (counters[i].calls == 0) continue;
+        if (col > 0) [cntStr appendString:@"   |   "];
+        if (counters[i].acted > 0) {
+            [cntStr appendFormat:@"%s: %llu (%llu!)", counters[i].name,
+             (unsigned long long)counters[i].calls, (unsigned long long)counters[i].acted];
+        } else {
+            [cntStr appendFormat:@"%s: %llu", counters[i].name, (unsigned long long)counters[i].calls];
+        }
+        if (++col == 3) {
+            [cntStr appendString:@"\n"];
+            col = 0;
+        }
+    }
+    if (cntStr.length == 0) [cntStr appendString:@"No hook calls captured yet."];
+    if (![_consoleCountersView.text isEqualToString:cntStr]) {
+        _consoleCountersView.text = cntStr;
+    }
+
+    if (force || seq != _consoleLastSeq || _consoleEventsView.text.length == 0) {
+        _consoleLastSeq = seq;
+        NSMutableString *evStr = [NSMutableString string];
+        for (size_t i = 0; i < evCnt; ++i) {
+            const auto& e = events[i];
+            unsigned long long sec = e.uptimeMs / 1000ULL;
+            unsigned long long ds = (e.uptimeMs % 1000ULL) / 100ULL;
+            const char *lvl = e.acted ? "ACT" : "PASS";
+            if (e.repeats > 1) {
+                [evStr appendFormat:@"[%02llu.%llus][%s] %-11s %s (x%u)\n",
+                 sec, ds, lvl, e.tag, e.detail, e.repeats];
+            } else {
+                [evStr appendFormat:@"[%02llu.%llus][%s] %-11s %s\n",
+                 sec, ds, lvl, e.tag, e.detail];
+            }
+        }
+        if (evStr.length == 0) [evStr appendString:@"Waiting for hook activity..."];
+        _consoleEventsView.text = evStr;
+        if (evStr.length > 0 && !_consolePaused) {
+            NSRange endRange = NSMakeRange(evStr.length - 1, 1);
+            [_consoleEventsView scrollRangeToVisible:endRange];
+        }
+    }
 }
 
 static void AddLineSeg(CGMutablePathRef path, float x1, float y1, float x2, float y2) {
@@ -2395,6 +2567,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
                 : [NSString stringWithFormat:@"Blocked reports: %llu", (unsigned long long)st.total];
             if (![_guardStatusLabel.text isEqualToString:txt]) _guardStatusLabel.text = txt;
         }
+    }
+    if (_panelVisible && Config::Get().activeTab == 6 && !_consolePaused && (_frameTick % 20u) == 0u) {
+        [self refreshConsoleIfNeeded:NO];
     }
     [CATransaction commit];
 

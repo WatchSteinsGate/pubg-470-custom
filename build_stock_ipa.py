@@ -17,10 +17,9 @@ def add_load_dylib(data: bytes, name: str) -> bytes:
     cmdsize = (24 + len(raw) + 7) & ~7
     cmd = struct.pack("<IIIIII", 0x0C, cmdsize, 24, 2, 0x10000, 0x10000) + raw + b"\x00" * (cmdsize - 24 - len(raw))
     off = 32 + sizeofcmds
-    # Insert BEFORE anogs.framework so CoreAudioKitSupport's constructor runs first.
+    # verify there is room before the first section data
     o = 32
     first_sec = None
-    insert_off = None
     for _ in range(ncmds):
         c, cs = struct.unpack_from("<II", buf, o)
         if c == 0x19:
@@ -31,20 +30,11 @@ def add_load_dylib(data: bytes, name: str) -> bytes:
                 if soff > 0 and (first_sec is None or soff < first_sec):
                     first_sec = soff
                 so += 80
-        elif insert_off is None and c in (0x0C, 0x18, 0x80000018):
-            noff = struct.unpack_from("<I", buf, o + 8)[0]
-            dylib_nm = bytes(buf[o + noff:o + cs]).split(b"\x00", 1)[0].decode(errors="ignore")
-            if "anogs" in dylib_nm:
-                insert_off = o
         o += cs
     assert first_sec is None or off + cmdsize <= first_sec, f"no room: {hex(off + cmdsize)} > {hex(first_sec or 0)}"
-    if insert_off is None:
-        insert_off = off
-    if insert_off < off:
-        buf[insert_off + cmdsize:off + cmdsize] = buf[insert_off:off]
-    buf[insert_off:insert_off + cmdsize] = cmd
+    buf[off:off + cmdsize] = cmd
     struct.pack_into("<II", buf, 16, ncmds + 1, sizeofcmds + cmdsize)
-    print(f"[ST] inserted LC_LOAD_DYLIB {name} ({cmdsize} bytes at 0x{insert_off:x}); ncmds {ncmds}->{ncmds+1} sizeofcmds {sizeofcmds}->{sizeofcmds+cmdsize}")
+    print(f"[ST] added LC_LOAD_DYLIB {name} ({cmdsize} bytes at 0x{off:x}); ncmds {ncmds}->{ncmds+1} sizeofcmds {sizeofcmds}->{sizeofcmds+cmdsize}")
     return bytes(buf)
 
 

@@ -1,4 +1,5 @@
 #include "zolo_hooks.h"
+#include "hook_log.h"
 #include "../core/safe_mem.h"
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -257,9 +258,16 @@ static void InitDyldIndexMap() {
 }
 
 static uint32_t HookDyldImageCount() {
-    std::lock_guard<std::mutex> lk(g_dyldMapMtx);
-    EnsureDyldMapLocked();
-    return static_cast<uint32_t>(g_dyldVisToRaw.size());
+    uint32_t vis = 0;
+    uint32_t raw = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_dyldMapMtx);
+        EnsureDyldMapLocked();
+        vis = static_cast<uint32_t>(g_dyldVisToRaw.size());
+        raw = g_dyldRawCount;
+    }
+    HookLog::RecordFmt(HookLog::HookId::Dyld, vis < raw, "_dyld_count", "vis=%u raw=%u", vis, raw);
+    return vis;
 }
 
 static const char* HookDyldGetImageName(uint32_t idx) {
@@ -270,7 +278,9 @@ static const char* HookDyldGetImageName(uint32_t idx) {
         if (idx >= g_dyldVisToRaw.size()) return nullptr;
         rawIdx = g_dyldVisToRaw[idx];
     }
-    return RawDyldNameFn(rawIdx);
+    const char* nm = RawDyldNameFn(rawIdx);
+    HookLog::RecordFmt(HookLog::HookId::Dyld, false, "_dyld_name", "[%u]->%s", idx, nm ? nm : "null");
+    return nm;
 }
 
 static const struct mach_header* HookDyldGetImageHeader(uint32_t idx) {
@@ -281,6 +291,7 @@ static const struct mach_header* HookDyldGetImageHeader(uint32_t idx) {
         if (idx >= g_dyldVisToRaw.size()) return nullptr;
         rawIdx = g_dyldVisToRaw[idx];
     }
+    HookLog::RecordFmt(HookLog::HookId::Dyld, false, "_dyld_hdr", "idx=%u raw=%u", idx, rawIdx);
     return RawDyldHeaderFn(rawIdx);
 }
 
@@ -292,6 +303,7 @@ static intptr_t HookDyldGetImageVmaddrSlide(uint32_t idx) {
         if (idx >= g_dyldVisToRaw.size()) return 0;
         rawIdx = g_dyldVisToRaw[idx];
     }
+    HookLog::RecordFmt(HookLog::HookId::Dyld, false, "_dyld_slide", "idx=%u raw=%u", idx, rawIdx);
     return RawDyldSlideFn(rawIdx);
 }
 
@@ -337,7 +349,13 @@ static void ApplySysctlSpoof(int* name, u_int namelen, void* oldp, size_t* oldle
 
 static int HookSysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
     int ret = g_orig_sysctl ? g_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+    bool spoofed = false;
+    if (namelen == 4 && name && name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID && oldp) spoofed = true;
+    else if (namelen == 2 && name && name[0] == CTL_KERN && oldp && oldlenp && *oldlenp > 0 &&
+             (name[1] == KERN_OSRELEASE || name[1] == KERN_OSVERSION || name[1] == KERN_VERSION)) spoofed = true;
     ApplySysctlSpoof(name, namelen, oldp, oldlenp);
+    HookLog::RecordFmt(HookLog::HookId::Sysctl, spoofed, "sysctl", "len=%u n0=%d n1=%d", namelen,
+                       (name && namelen > 0) ? name[0] : -1, (name && namelen > 1) ? name[1] : -1);
     return ret;
 }
 
@@ -351,6 +369,9 @@ static int HookUname(struct utsname* buf) {
         buf->release[sizeof(buf->release) - 1] = '\0';
         strncpy(buf->version, os.darwinKernel, sizeof(buf->version) - 1);
         buf->version[sizeof(buf->version) - 1] = '\0';
+        HookLog::RecordFmt(HookLog::HookId::Uname, true, "uname", "rel=%s", os.darwinRel);
+    } else {
+        HookLog::Record(HookLog::HookId::Uname, false, "uname", "err");
     }
     return ret;
 }
@@ -388,7 +409,17 @@ static void ApplySysctlByNameSpoof(const char* name, void* oldp, size_t* oldlenp
 
 static int HookSysctlByName(const char* name, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
     int ret = g_orig_sysctlbyname ? g_orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : sysctlbyname(name, oldp, oldlenp, newp, newlen);
-    if (ret == 0) ApplySysctlByNameSpoof(name, oldp, oldlenp);
+    bool spoofed = false;
+    if (ret == 0) {
+        if (name && oldp && oldlenp && *oldlenp >= sizeof(int) &&
+            (strcmp(name, "hw.optional.breakpoint") == 0 || strcmp(name, "hw.optional.watchpoint") == 0 ||
+             strcmp(name, "kern.osversion") == 0 || strcmp(name, "kern.osproductversion") == 0 ||
+             strcmp(name, "kern.osrelease") == 0 || strcmp(name, "kern.version") == 0)) {
+            spoofed = true;
+        }
+        ApplySysctlByNameSpoof(name, oldp, oldlenp);
+    }
+    HookLog::RecordFmt(HookLog::HookId::Sysctl, spoofed, "sysctlbyname", "%s", name ? name : "null");
     return ret;
 }
 
@@ -419,11 +450,15 @@ static long HookSyscall(int number, ...) {
         number == kSyscallStatfs || number == kSyscallStat || number == kSyscallLstat ||
         number == kSyscallStat64 || number == kSyscallLstat64 || number == kSyscallStatfs64) {
         if (Mem::IsValidPtr(args[0]) && IsBlockedPath(reinterpret_cast<const char*>(args[0]))) {
+            HookLog::RecordFmt(HookLog::HookId::Syscall, true, "syscall_blk", "#%d %s",
+                               number, reinterpret_cast<const char*>(args[0]));
             errno = ENOENT;
             return -1;
         }
     } else if (number == kSyscallOpenAt) {
         if (Mem::IsValidPtr(args[1]) && IsBlockedPath(reinterpret_cast<const char*>(args[1]))) {
+            HookLog::RecordFmt(HookLog::HookId::Syscall, true, "syscall_blk", "#%d %s",
+                               number, reinterpret_cast<const char*>(args[1]));
             errno = ENOENT;
             return -1;
         }
@@ -433,6 +468,7 @@ static long HookSyscall(int number, ...) {
         long ret = g_orig_syscall ? g_orig_syscall(number, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]) : -1;
         ApplySysctlSpoof(reinterpret_cast<int*>(args[0]), static_cast<u_int>(args[1]),
                          reinterpret_cast<void*>(args[2]), reinterpret_cast<size_t*>(args[3]));
+        HookLog::Record(HookLog::HookId::Syscall, true, "syscall", "#202 sysctl");
         return ret;
     }
     if (number == kSyscallSysctlByName) {
@@ -441,17 +477,22 @@ static long HookSyscall(int number, ...) {
             ApplySysctlByNameSpoof(reinterpret_cast<const char*>(args[0]),
                                    reinterpret_cast<void*>(args[2]), reinterpret_cast<size_t*>(args[3]));
         }
+        HookLog::RecordFmt(HookLog::HookId::Syscall, ret == 0, "syscall", "#274 %s",
+                           Mem::IsValidPtr(args[0]) ? reinterpret_cast<const char*>(args[0]) : "?");
         return ret;
     }
+    HookLog::RecordFmt(HookLog::HookId::Syscall, false, "syscall", "#%d", number);
     if (!g_orig_syscall) return -1;
     return g_orig_syscall(number, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
 }
 
 static int HookAccess(const char* path, int mode) {
     if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::FileStat, true, "access_blk", "%s", path ? path : "");
         errno = ENOENT;
         return -1;
     }
+    HookLog::RecordFmt(HookLog::HookId::FileStat, false, "access", "%s", path ? path : "null");
     return g_orig_access ? g_orig_access(path, mode) : -1;
 }
 
@@ -474,7 +515,12 @@ static int HookOpen(const char* path, int flags, ...) {
         mode = static_cast<mode_t>(va_arg(ap, int));
         va_end(ap);
     }
-    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::FileOpen, true, "open_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return -1;
+    }
+    HookLog::RecordFmt(HookLog::HookId::FileOpen, false, "open", "%s", path ? path : "null");
     if (g_orig_open) {
         return hasMode ? g_orig_open(path, flags, mode) : g_orig_open(path, flags);
     }
@@ -490,7 +536,12 @@ static int HookOpenAt(int dirfd, const char* path, int flags, ...) {
         mode = static_cast<mode_t>(va_arg(ap, int));
         va_end(ap);
     }
-    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::FileOpen, true, "openat_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return -1;
+    }
+    HookLog::RecordFmt(HookLog::HookId::FileOpen, false, "openat", "%s", path ? path : "null");
     if (g_orig_openat) {
         return hasMode ? g_orig_openat(dirfd, path, flags, mode) : g_orig_openat(dirfd, path, flags);
     }
@@ -498,32 +549,62 @@ static int HookOpenAt(int dirfd, const char* path, int flags, ...) {
 }
 
 static FILE* HookFopen(const char* path, const char* mode) {
-    if (IsBlockedPath(path)) { errno = ENOENT; return nullptr; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::FileOpen, true, "fopen_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return nullptr;
+    }
+    HookLog::RecordFmt(HookLog::HookId::FileOpen, false, "fopen", "%s", path ? path : "null");
     return g_orig_fopen ? g_orig_fopen(path, mode) : ::fopen(path, mode);
 }
 
 static int HookStat(const char* path, struct stat* st) {
-    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::FileStat, true, "stat_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return -1;
+    }
+    HookLog::RecordFmt(HookLog::HookId::FileStat, false, "stat", "%s", path ? path : "null");
     return g_orig_stat ? g_orig_stat(path, st) : -1;
 }
 
 static int HookLstat(const char* path, struct stat* st) {
-    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::FileStat, true, "lstat_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return -1;
+    }
+    HookLog::RecordFmt(HookLog::HookId::FileStat, false, "lstat", "%s", path ? path : "null");
     return g_orig_lstat ? g_orig_lstat(path, st) : -1;
 }
 
 static int HookStatfs(const char* path, struct statfs* buf) {
-    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::FileStat, true, "statfs_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return -1;
+    }
+    HookLog::RecordFmt(HookLog::HookId::FileStat, false, "statfs", "%s", path ? path : "null");
     return g_orig_statfs ? g_orig_statfs(path, buf) : -1;
 }
 
 static ssize_t HookReadlink(const char* path, char* buf, size_t bufsiz) {
-    if (IsBlockedPath(path)) { errno = ENOENT; return -1; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::DirScan, true, "rdlink_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return -1;
+    }
+    HookLog::RecordFmt(HookLog::HookId::DirScan, false, "readlink", "%s", path ? path : "null");
     return g_orig_readlink ? g_orig_readlink(path, buf, bufsiz) : -1;
 }
 
 static DIR* HookOpendir(const char* path) {
-    if (IsBlockedPath(path)) { errno = ENOENT; return nullptr; }
+    if (IsBlockedPath(path)) {
+        HookLog::RecordFmt(HookLog::HookId::DirScan, true, "opendir_blk", "%s", path ? path : "");
+        errno = ENOENT;
+        return nullptr;
+    }
+    HookLog::RecordFmt(HookLog::HookId::DirScan, false, "opendir", "%s", path ? path : "null");
     return g_orig_opendir ? g_orig_opendir(path) : nullptr;
 }
 
@@ -532,7 +613,12 @@ static struct dirent* HookReaddir(DIR* dirp) {
     for (;;) {
         struct dirent* e = g_orig_readdir(dirp);
         if (!e) return nullptr;
-        if (!IsBlockedPath(e->d_name)) return e;
+        if (IsBlockedPath(e->d_name)) {
+            HookLog::RecordFmt(HookLog::HookId::DirScan, true, "readdir_blk", "%s", e->d_name);
+            continue;
+        }
+        HookLog::Record(HookLog::HookId::DirScan, false, "readdir", "entry");
+        return e;
     }
 }
 
@@ -555,6 +641,8 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
         size_t slen = strlen(spoof);
         if (bufsize > slen) {
             memcpy(buf, spoof, slen + 1);
+            HookLog::RecordFmt(HookLog::HookId::ProcPath, true, "proc_reg", "spoofed 0x%llx",
+                               static_cast<unsigned long long>(addr));
             return static_cast<int>(slen);
         }
     }
@@ -568,9 +656,12 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
         size_t slen = strlen(spoof);
         if (bufsize > slen) {
             memcpy(buf, spoof, slen + 1);
+            HookLog::RecordFmt(HookLog::HookId::ProcPath, true, "proc_reg", "hid path @0x%llx",
+                               static_cast<unsigned long long>(addr));
             return static_cast<int>(slen);
         }
     }
+    HookLog::Record(HookLog::HookId::ProcPath, false, "proc_reg", "pass");
     return ret;
 }
 
@@ -582,8 +673,10 @@ static kern_return_t (*g_orig_mach_vm_region_recurse)(vm_map_t, uint64_t*, uint6
 
 static void* HookDlopen(const char* path, int mode) {
     if (path && (IsBlockedPath(path) || IsSuspiciousImage(path))) {
+        HookLog::RecordFmt(HookLog::HookId::Dlopen, true, "dlopen_blk", "%s", path);
         return nullptr;
     }
+    HookLog::RecordFmt(HookLog::HookId::Dlopen, false, "dlopen", "%s", path ? path : "null");
     return g_orig_dlopen ? g_orig_dlopen(path, mode) : dlopen(path, mode);
 }
 
@@ -599,6 +692,9 @@ static kern_return_t HookTaskInfo(task_name_t target_task, task_flavor_t flavor,
         if (totalBytes > 16) {
             memset(reinterpret_cast<uint8_t*>(task_info_out) + 16, 0, totalBytes - 16);
         }
+        HookLog::Record(HookLog::HookId::TaskInfo, true, "task_info", "zeroed EXTMOD_INFO(19)");
+    } else {
+        HookLog::RecordFmt(HookLog::HookId::TaskInfo, false, "task_info", "flavor=%d", static_cast<int>(flavor));
     }
     return kr;
 }
@@ -618,6 +714,7 @@ static kern_return_t HookVmRegion64(vm_map_t target_task, vm_address_t* address,
     }
     mach_msg_type_number_t inCnt = infoCnt ? *infoCnt : 0;
     kern_return_t kr = KERN_FAILURE;
+    bool skipped = false;
     for (int iter = 0; iter < 16; ++iter) {
         if (infoCnt) *infoCnt = inCnt;
         kr = g_orig_vm_region_64(target_task, address, size, flavor, info, infoCnt, object_name);
@@ -626,6 +723,7 @@ static kern_return_t HookVmRegion64(vm_map_t target_task, vm_address_t* address,
         uintptr_t regEnd = SafeRegionEnd(regStart, *size);
         uintptr_t skipEnd = 0;
         if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) break;
+        skipped = true;
         if (object_name && *object_name != MACH_PORT_NULL) {
             mach_port_deallocate(mach_task_self(), *object_name);
             *object_name = MACH_PORT_NULL;
@@ -635,6 +733,8 @@ static kern_return_t HookVmRegion64(vm_map_t target_task, vm_address_t* address,
         *address = static_cast<vm_address_t>(nextAddr);
         *size = 0;
     }
+    HookLog::RecordFmt(HookLog::HookId::VmRegion, skipped, skipped ? "vm_reg_hid" : "vm_region64",
+                       skipped ? "skipped self span" : "pass");
     return kr;
 }
 
@@ -654,6 +754,7 @@ static kern_return_t HookVmRegionRecurse64(vm_map_t target_task, vm_address_t* a
     natural_t inDepth = nesting_depth ? *nesting_depth : 0;
     mach_msg_type_number_t inCnt = infoCnt ? *infoCnt : 0;
     kern_return_t kr = KERN_FAILURE;
+    bool skipped = false;
     for (int iter = 0; iter < 16; ++iter) {
         if (nesting_depth) *nesting_depth = inDepth;
         if (infoCnt) *infoCnt = inCnt;
@@ -663,11 +764,14 @@ static kern_return_t HookVmRegionRecurse64(vm_map_t target_task, vm_address_t* a
         uintptr_t regEnd = SafeRegionEnd(regStart, *size);
         uintptr_t skipEnd = 0;
         if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) break;
+        skipped = true;
         uintptr_t nextAddr = (skipEnd > regStart) ? skipEnd : regEnd;
         if (nextAddr <= regStart) break;
         *address = static_cast<vm_address_t>(nextAddr);
         *size = 0;
     }
+    HookLog::RecordFmt(HookLog::HookId::VmRegion, skipped, skipped ? "vm_rec_hid" : "vm_rec64",
+                       skipped ? "skipped self span" : "pass");
     return kr;
 }
 
@@ -696,6 +800,7 @@ static kern_return_t HookMachVmRegionRecurse(vm_map_t target_task, uint64_t* add
     uint32_t inDepth = nesting_depth ? *nesting_depth : 0;
     mach_msg_type_number_t inCnt = infoCnt ? *infoCnt : 0;
     kern_return_t kr = KERN_FAILURE;
+    bool skipped = false;
     for (int iter = 0; iter < 16; ++iter) {
         if (nesting_depth) *nesting_depth = inDepth;
         if (infoCnt) *infoCnt = inCnt;
@@ -705,11 +810,14 @@ static kern_return_t HookMachVmRegionRecurse(vm_map_t target_task, uint64_t* add
         uintptr_t regEnd = SafeRegionEnd(regStart, *size);
         uintptr_t skipEnd = 0;
         if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) break;
+        skipped = true;
         uintptr_t nextAddr = (skipEnd > regStart) ? skipEnd : regEnd;
         if (nextAddr <= regStart) break;
         *address = static_cast<uint64_t>(nextAddr);
         *size = 0;
     }
+    HookLog::RecordFmt(HookLog::HookId::VmRegion, skipped, skipped ? "mach_vm_hid" : "mach_vm_rec",
+                       skipped ? "skipped self span" : "pass");
     return kr;
 }
 
@@ -721,12 +829,14 @@ static OSStatus HookSecItemCopyMatching(CFDictionaryRef query, CFTypeRef* result
             if (CFStringGetCString(desc, buf, sizeof(buf), kCFStringEncodingUTF8)) {
                 if (strstr(buf, "com.apple.itunes") || strstr(buf, "UDID")) {
                     CFRelease(desc);
+                    HookLog::Record(HookLog::HookId::SecItem, true, "SecItem_blk", "com.apple.itunes/UDID");
                     return errSecItemNotFound;
                 }
             }
             CFRelease(desc);
         }
     }
+    HookLog::Record(HookLog::HookId::SecItem, false, "SecItem", "pass");
     return g_orig_sec_item_copy_matching ? g_orig_sec_item_copy_matching(query, result) : errSecItemNotFound;
 }
 
@@ -738,7 +848,11 @@ static int HookDladdr(const void* addr, Dl_info* info) {
         info->dli_fname = "/usr/lib/libobjc.A.dylib";
         info->dli_sname = nullptr;
         info->dli_saddr = nullptr;
+        HookLog::RecordFmt(HookLog::HookId::Dladdr, true, "dladdr_hid", "0x%llx",
+                           static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addr)));
+        return ret;
     }
+    HookLog::Record(HookLog::HookId::Dladdr, false, "dladdr", "pass");
     return ret;
 }
 
@@ -746,9 +860,13 @@ static IMP HookMethodGetImplementation(Method m) {
     if (m) {
         std::lock_guard<std::mutex> lk(g_swizzleMtx);
         for (const auto& e : g_swizzledMethods) {
-            if (e.m == m && e.origImp) return e.origImp;
+            if (e.m == m && e.origImp) {
+                HookLog::Record(HookLog::HookId::ObjCSwiz, true, "method_getIMP", "hid swizzle");
+                return e.origImp;
+            }
         }
     }
+    HookLog::Record(HookLog::HookId::ObjCSwiz, false, "method_getIMP", "pass");
     return g_orig_method_get_implementation ? g_orig_method_get_implementation(m) : method_getImplementation(m);
 }
 
@@ -756,9 +874,13 @@ static IMP HookClassGetMethodImplementation(Class cls, SEL name) {
     if (cls && name) {
         std::lock_guard<std::mutex> lk(g_swizzleMtx);
         for (const auto& e : g_swizzledMethods) {
-            if (e.cls == cls && e.sel == name && e.origImp) return e.origImp;
+            if (e.cls == cls && e.sel == name && e.origImp) {
+                HookLog::RecordFmt(HookLog::HookId::ObjCSwiz, true, "cls_getIMP", "%s", sel_getName(name));
+                return e.origImp;
+            }
         }
     }
+    HookLog::Record(HookLog::HookId::ObjCSwiz, false, "cls_getIMP", "pass");
     return g_orig_class_get_method_implementation ? g_orig_class_get_method_implementation(cls, name) : class_getMethodImplementation(cls, name);
 }
 
@@ -825,14 +947,21 @@ static IMP LookupProtectedSwizzleOrig(Method m, Class cls, SEL sel) {
 
 static IMP HookMethodSetImplementation(Method m, IMP imp) {
     if (IsCallerInAnogs(__builtin_return_address(0))) {
-        if (IMP orig = LookupProtectedSwizzleOrig(m, nullptr, nullptr)) return orig;
+        if (IMP orig = LookupProtectedSwizzleOrig(m, nullptr, nullptr)) {
+            HookLog::Record(HookLog::HookId::ObjCSwiz, true, "setIMP_blk", "protected swizzle");
+            return orig;
+        }
     }
     return g_orig_method_set_implementation ? g_orig_method_set_implementation(m, imp) : method_setImplementation(m, imp);
 }
 
 static IMP HookClassReplaceMethod(Class cls, SEL name, IMP imp, const char* types) {
     if (IsCallerInAnogs(__builtin_return_address(0))) {
-        if (IMP orig = LookupProtectedSwizzleOrig(nullptr, cls, name)) return orig;
+        if (IMP orig = LookupProtectedSwizzleOrig(nullptr, cls, name)) {
+            HookLog::RecordFmt(HookLog::HookId::ObjCSwiz, true, "repMeth_blk", "%s",
+                               name ? sel_getName(name) : "?");
+            return orig;
+        }
     }
     return g_orig_class_replace_method ? g_orig_class_replace_method(cls, name, imp, types)
                                        : class_replaceMethod(cls, name, imp, types);
@@ -840,7 +969,11 @@ static IMP HookClassReplaceMethod(Class cls, SEL name, IMP imp, const char* type
 
 static BOOL HookClassAddMethod(Class cls, SEL name, IMP imp, const char* types) {
     if (IsCallerInAnogs(__builtin_return_address(0))) {
-        if (LookupProtectedSwizzleOrig(nullptr, cls, name)) return NO;
+        if (LookupProtectedSwizzleOrig(nullptr, cls, name)) {
+            HookLog::RecordFmt(HookLog::HookId::ObjCSwiz, true, "addMeth_blk", "%s",
+                               name ? sel_getName(name) : "?");
+            return NO;
+        }
     }
     return g_orig_class_add_method ? g_orig_class_add_method(cls, name, imp, types)
                                    : class_addMethod(cls, name, imp, types);
@@ -894,8 +1027,10 @@ static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
         const bool fromAnogs = IsCallerInAnogs(__builtin_return_address(0));
         if (void* hook = LookupHookForBareSymbol(symbol, fromAnogs)) {
+            HookLog::RecordFmt(HookLog::HookId::Dlsym, true, "dlsym_hit", "%s", symbol);
             return hook;
         }
+        HookLog::RecordFmt(HookLog::HookId::Dlsym, false, "dlsym", "%s", symbol);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }

@@ -30,6 +30,7 @@ jobs:
             src/core/ue4_world.cpp \
             src/core/ue4_names.cpp \
             src/antiban/antiban.mm \
+            src/antiban/hook_log.cpp \
             src/antiban/zolo_hooks.cpp \
             src/features/features.mm \
             src/features/blink.cpp \

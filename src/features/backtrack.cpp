@@ -1,5 +1,6 @@
 #include "backtrack.h"
 #include "blink.h"
+#include "../antiban/hook_log.h"
 #include "../core/config.h"
 #include "../core/ue4_world.h"
 #include "../core/ue4_names.h"
@@ -341,8 +342,10 @@ static ssize_t HookRecvFrom(int sockfd, void* buf, size_t len, int flags,
     bool holding = HoldingActive();
     bool hasQueued = g_queuedCount.load(std::memory_order_relaxed) > 0;
     if ((!holding && !hasQueued) || (flags & MSG_PEEK) || !buf || len == 0 || !fromUE4) {
+        if (fromUE4) HookLog::Record(HookLog::HookId::Backtrack, false, "recvfrom", "pass");
         return orig(sockfd, buf, len, flags, src_addr, addrlen);
     }
+    HookLog::Record(HookLog::HookId::Backtrack, holding, "recvfrom", holding ? "held UDP" : "drain");
     if (!IsGameUdpSocket(sockfd, nullptr)) {
         return orig(sockfd, buf, len, flags, src_addr, addrlen);
     }

@@ -2,6 +2,7 @@
 #include "ue4_world.h"
 #include "safe_mem.h"
 #include "config.h"
+#include "../antiban/hook_log.h"
 #include "../../offsets.h"
 #include <unordered_map>
 #include <unordered_set>
@@ -335,7 +336,13 @@ static uintptr_t g_peDefaultOrig = 0;
 static const std::string& GetClassHierarchyNames(uintptr_t cls);
 
 static void ProcessEventGuardThunk(uintptr_t obj, uintptr_t func, void* params) {
-    if (IsBlockedReportFunction(func)) return;
+    if (IsBlockedReportFunction(func)) {
+        std::string fnName = GetObjectName(func);
+        HookLog::RecordFmt(HookLog::HookId::Ue4Guard, true, "PE_blocked", "%s",
+                           fnName.empty() ? "unknown" : fnName.c_str());
+        return;
+    }
+    HookLog::Record(HookLog::HookId::Ue4Guard, false, "PE_pass", "allowed");
     if (!Mem::IsValidPtr(obj)) return;
     uintptr_t vtable = Mem::Read<uintptr_t>(obj);
     size_t count = g_peGuardCount.load(std::memory_order_acquire);
@@ -441,6 +448,8 @@ void InstallProcessEventGuard() {
         __atomic_store_n(reinterpret_cast<uintptr_t*>(slotAddr),
                          reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk), __ATOMIC_RELEASE);
         vm_protect(mach_task_self(), pageStart, protLen, FALSE, origProt);
+        HookLog::RecordFmt(HookLog::HookId::Ue4Guard, true, "PE_armed", "%zu vtables (%s)",
+                           guardCount + 1, GetObjectName(cls).c_str());
     }
     s_cursor = end;
 }

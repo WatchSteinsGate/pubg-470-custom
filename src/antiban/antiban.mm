@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include "antiban.h"
+#include "hook_log.h"
 #include "zolo_hooks.h"
 #include "../../offsets.h"
 #include "../core/config.h"
@@ -71,7 +72,10 @@ static uint64_t HookCheckImgA(uintptr_t arg0, uint32_t* outOff, uint32_t* outSiz
         origRet = reinterpret_cast<uint64_t(*)(uintptr_t, uint32_t*, uint32_t*)>(g_orig_chk_a)(arg0, outOff, outSize);
     }
     uintptr_t mainBase = FindMainImageBase();
-    if (mainBase && arg0 == mainBase) return 1;
+    if (mainBase && arg0 == mainBase) {
+        HookLog::Record(HookLog::HookId::Init, true, "ChkImgA", "spoofed cryptid=1");
+        return 1;
+    }
     return origRet;
 }
 
@@ -81,7 +85,10 @@ static uint64_t HookCheckImgB(uintptr_t arg0, uint32_t* outOff, uint32_t* outSiz
         origRet = reinterpret_cast<uint64_t(*)(uintptr_t, uint32_t*, uint32_t*)>(g_orig_chk_b)(arg0, outOff, outSize);
     }
     uintptr_t mainBase = FindMainImageBase();
-    if (mainBase && arg0 == mainBase) return 1;
+    if (mainBase && arg0 == mainBase) {
+        HookLog::Record(HookLog::HookId::Init, true, "ChkImgB", "spoofed cryptid=1");
+        return 1;
+    }
     return origRet;
 }
 
@@ -248,10 +255,12 @@ static void ScrubStockAnogsSvcSwitches(uintptr_t anogsBase) {
     uint32_t svcMask = 0;
     if (Mem::SafeRead(anogsBase + 0x2d4e68, &svcMask, sizeof(svcMask)) && svcMask != 0) {
         Mem::Write<uint32_t>(anogsBase + 0x2d4e68, 0);
+        HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "SVC_mask", "cleared 0x%x -> 0", svcMask);
     }
     uint8_t svcFlag = 0;
     if (Mem::SafeRead(anogsBase + 0x2c34d0, &svcFlag, sizeof(svcFlag)) && svcFlag != 0) {
         Mem::Write<uint8_t>(anogsBase + 0x2c34d0, 0);
+        HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "SVC_flag", "cleared %u -> 0", svcFlag);
     }
 }
 
@@ -277,7 +286,11 @@ static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
         ptr += lc->cmdsize;
     }
     if (!hasHookData && hasStockDataSpan) {
-        g_stockAnogsBase.store(guardBase, std::memory_order_release);
+        uintptr_t prev = g_stockAnogsBase.exchange(guardBase, std::memory_order_acq_rel);
+        if (prev != guardBase) {
+            HookLog::RecordFmt(HookLog::HookId::SvcSwitch, true, "anogs_mode", "stock @0x%llx",
+                               static_cast<unsigned long long>(guardBase));
+        }
         ScrubStockAnogsSvcSwitches(guardBase);
     }
 }
@@ -349,10 +362,12 @@ static id HookIdentifierForVendor(id /*self*/, SEL /*_cmd*/) {
     NSUUID* stored = nil;
     if (ReadKeychainIDFV(&stored)) {
         cached = stored;
+        HookLog::Record(HookLog::HookId::ObjCDev, true, "IDFV", "returned keychain UUID");
         return cached;
     }
     cached = [NSUUID UUID];
     StoreKeychainIDFV(cached);
+    HookLog::Record(HookLog::HookId::ObjCDev, true, "IDFV", "generated + stored UUID");
     return cached;
 }
 
@@ -362,21 +377,25 @@ static id HookAdvertisingIdentifier(id /*self*/, SEL /*_cmd*/) {
     dispatch_once(&once, ^{
         zero = [[NSUUID alloc] initWithUUIDString:@"00000000-0000-0000-0000-000000000000"];
     });
+    HookLog::Record(HookLog::HookId::ObjCDev, true, "IDFA", "spoofed zero UUID");
     return zero;
 }
 
 static id HookSystemVersion(id /*self*/, SEL /*_cmd*/) {
     const auto& os = GetSpoofedOSVersion();
+    HookLog::RecordFmt(HookLog::HookId::ObjCDev, false, "sysVer", "%s", os.versionStr);
     return [NSString stringWithUTF8String:os.versionStr];
 }
 
 static id HookOSVersionString(id /*self*/, SEL /*_cmd*/) {
     const auto& os = GetSpoofedOSVersion();
+    HookLog::RecordFmt(HookLog::HookId::ObjCDev, false, "osVerStr", "%s (%s)", os.versionStr, os.buildStr);
     return [NSString stringWithFormat:@"Version %s (Build %s)", os.versionStr, os.buildStr];
 }
 
 static NSOperatingSystemVersion HookOSVersion(id /*self*/, SEL /*_cmd*/) {
     const auto& os = GetSpoofedOSVersion();
+    HookLog::RecordFmt(HookLog::HookId::ObjCDev, false, "osVer", "%d.%d.%d", os.major, os.minor, os.patch);
     return NSOperatingSystemVersion{ os.major, os.minor, os.patch };
 }
 
@@ -479,28 +498,40 @@ static NSArray* HookViewSubviews(id self, SEL _cmd) {
     using Fn = NSArray*(*)(id, SEL);
     NSArray* orig = g_orig_view_subviews ? reinterpret_cast<Fn>(g_orig_view_subviews)(self, _cmd) : nil;
     if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
-    return FilterOverlayItems(orig);
+    NSArray* res = FilterOverlayItems(orig);
+    HookLog::Record(HookLog::HookId::ObjCUI, res != orig, "UIView.sub",
+                    (res != orig) ? "hid overlay view" : "pass");
+    return res;
 }
 
 static NSArray* HookWindowSubviews(id self, SEL _cmd) {
     using Fn = NSArray*(*)(id, SEL);
     NSArray* orig = g_orig_window_subviews ? reinterpret_cast<Fn>(g_orig_window_subviews)(self, _cmd) : nil;
     if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
-    return FilterOverlayItems(orig);
+    NSArray* res = FilterOverlayItems(orig);
+    HookLog::Record(HookLog::HookId::ObjCUI, res != orig, "UIWin.sub",
+                    (res != orig) ? "hid overlay view" : "pass");
+    return res;
 }
 
 static NSArray* HookViewGestureRecognizers(id self, SEL _cmd) {
     using Fn = NSArray*(*)(id, SEL);
     NSArray* orig = g_orig_view_gestures ? reinterpret_cast<Fn>(g_orig_view_gestures)(self, _cmd) : nil;
     if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
-    return FilterOverlayItems(orig);
+    NSArray* res = FilterOverlayItems(orig);
+    HookLog::Record(HookLog::HookId::ObjCUI, res != orig, "UIView.gest",
+                    (res != orig) ? "hid touch rec" : "pass");
+    return res;
 }
 
 static NSArray* HookWindowGestureRecognizers(id self, SEL _cmd) {
     using Fn = NSArray*(*)(id, SEL);
     NSArray* orig = g_orig_window_gestures ? reinterpret_cast<Fn>(g_orig_window_gestures)(self, _cmd) : nil;
     if (!IsCallerAnogs(__builtin_return_address(0))) return orig;
-    return FilterOverlayItems(orig);
+    NSArray* res = FilterOverlayItems(orig);
+    HookLog::Record(HookLog::HookId::ObjCUI, res != orig, "UIWin.gest",
+                    (res != orig) ? "hid touch rec" : "pass");
+    return res;
 }
 
 static void InstallObjCSpoofers() {
@@ -556,11 +587,16 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         PatchHiddenImageLoadCommands();
         if (isAnogs) {
             uintptr_t base = reinterpret_cast<uintptr_t>(mh);
+            bool zoloOk = false;
             if (!g_skipAnogsSlots) {
-                ActivateZoloHookData(base);
+                zoloOk = ActivateZoloHookData(base);
                 PatchAnogsWritableDataTables(base);
             }
             if (!g_skipRebinds) InstallZoloCHooks(base);
+            HookLog::RecordFmt(HookLog::HookId::Init, true, "anogs_add", "zolo=%d base=0x%llx",
+                               zoloOk ? 1 : 0, static_cast<unsigned long long>(base));
+        } else if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
+            HookLog::Record(HookLog::HookId::Init, true, "ST_add", "rebound shared C hooks");
         }
         if (!g_skipRebinds) RebindHooksInImage(mh, slide, isAnogs);
         if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
@@ -581,11 +617,16 @@ void InitOnLoad() {
         g_skipAnogsSlots = HasBundleMarker("antiban_no_slots");
         g_skipRebinds    = HasBundleMarker("antiban_no_rebind");
         g_skipObjc       = HasBundleMarker("antiban_no_objc");
-        if (g_antibanOff) return;
+        if (g_antibanOff) {
+            HookLog::Record(HookLog::HookId::Init, false, "InitOnLoad", "antiban_off marker");
+            return;
+        }
         if (!g_skipAnogsSlots) ApplySafeAnogsPatches();
         PatchHiddenImageLoadCommands();
         _dyld_register_func_for_add_image(&OnDyldImageAdd);
         if (!g_skipObjc) InstallObjCSpoofers();
+        HookLog::RecordFmt(HookLog::HookId::Init, true, "InitOnLoad", "slots=%d rebind=%d objc=%d",
+                           g_skipAnogsSlots ? 0 : 1, g_skipRebinds ? 0 : 1, g_skipObjc ? 0 : 1);
     });
 }
 
@@ -611,16 +652,24 @@ static void CleanShootWeaponAntiCheat(uintptr_t wpn) {
     if (IsComponentClassMatch(bulletUpload, "BulletHitInfoUploadComponent")) {
         if (Mem::Read<uint8_t>(bulletUpload + 0x1E8) != 1) {
             Mem::Write<uint8_t>(bulletUpload + 0x1E8, 1);
+            HookLog::Record(HookLog::HookId::Ue4Zero, true, "BulletUp", "+0x1E8=1");
         }
         if (Mem::Read<uint32_t>(bulletUpload + 0x1E4) != 0x1000000u) {
             Mem::Write<uint32_t>(bulletUpload + 0x1E4, 0x1000000u);
+            HookLog::Record(HookLog::HookId::Ue4Zero, true, "BulletUp", "+0x1E4=0x1000000");
         }
     }
 
     uintptr_t wpnAc = Mem::Read<uintptr_t>(wpn + 0xCC0);
     if (IsComponentClassMatch(wpnAc, "WeaponAntiCheatComp")) {
-        if (Mem::Read<uint8_t>(wpnAc + 0x284) != 0) Mem::Write<uint8_t>(wpnAc + 0x284, 0);
-        if (Mem::Read<uint8_t>(wpnAc + 0x294) != 0) Mem::Write<uint8_t>(wpnAc + 0x294, 0);
+        if (Mem::Read<uint8_t>(wpnAc + 0x284) != 0) {
+            Mem::Write<uint8_t>(wpnAc + 0x284, 0);
+            HookLog::Record(HookLog::HookId::Ue4Zero, true, "WpnAC", "+0x284=0");
+        }
+        if (Mem::Read<uint8_t>(wpnAc + 0x294) != 0) {
+            Mem::Write<uint8_t>(wpnAc + 0x294, 0);
+            HookLog::Record(HookLog::HookId::Ue4Zero, true, "WpnAC", "+0x294=0");
+        }
     }
 }
 
@@ -711,13 +760,18 @@ static const uint32_t kAntiCheatDetailFields[] = {
 static void ScrubAntiCheatDetailData(uintptr_t pc) {
     uintptr_t mgr = Mem::Read<uintptr_t>(pc + Offsets::PC_AntiCheatManager);
     if (!IsComponentClassMatch(mgr, "PlayerAntiCheatManager")) return;
+    int cleared = 0;
     for (uint32_t off : kAntiCheatDetailFields) {
         uintptr_t obj = mgr + off;
         uintptr_t vt = Mem::Read<uintptr_t>(obj);
         if (vt < 0x100000000ULL || vt >= 0x8000000000ULL) continue;
         if (Mem::Read<uint32_t>(obj + 0x10) != 0) {
             Mem::Write<uint32_t>(obj + 0x10, 0);
+            ++cleared;
         }
+    }
+    if (cleared > 0) {
+        HookLog::RecordFmt(HookLog::HookId::Ue4Detail, true, "AAC_scrub", "zeroed %d counter(s)", cleared);
     }
 }
 
@@ -734,17 +788,22 @@ void ZeroUE4AntiCheat(uintptr_t localPawn) {
         uint8_t fl = Mem::Read<uint8_t>(moveAc + 0x178);
         if (fl & 1u) {
             Mem::Write<uint8_t>(moveAc + 0x178, static_cast<uint8_t>(fl & ~1u));
+            HookLog::Record(HookLog::HookId::Ue4Zero, true, "MoveAC", "cleared flag bit 0");
         }
     }
 
     // 2. LagCompensationComponentBase (+0x1878): clear lag/rewind discrepancy counters (matches PxExtObjc 0x27367d8)
     uintptr_t lagComp = Mem::Read<uintptr_t>(localPawn + 0x1878);
     if (IsComponentClassMatch(lagComp, "LagCompensationComponentBase")) {
-        if (Mem::Read<uint16_t>(lagComp + 0x178) != 0) Mem::Write<uint16_t>(lagComp + 0x178, 0);
-        if (Mem::Read<uint8_t>(lagComp + 0x17A) != 0)  Mem::Write<uint8_t>(lagComp + 0x17A, 0);
-        if (Mem::Read<uint8_t>(lagComp + 0x194) != 0)  Mem::Write<uint8_t>(lagComp + 0x194, 0);
-        if (Mem::Read<uint64_t>(lagComp + 0x184) != 0) Mem::Write<uint64_t>(lagComp + 0x184, 0);
-        if (Mem::Read<uint64_t>(lagComp + 0x18C) != 0) Mem::Write<uint64_t>(lagComp + 0x18C, 0);
+        bool clearedLag = false;
+        if (Mem::Read<uint16_t>(lagComp + 0x178) != 0) { Mem::Write<uint16_t>(lagComp + 0x178, 0); clearedLag = true; }
+        if (Mem::Read<uint8_t>(lagComp + 0x17A) != 0)  { Mem::Write<uint8_t>(lagComp + 0x17A, 0); clearedLag = true; }
+        if (Mem::Read<uint8_t>(lagComp + 0x194) != 0)  { Mem::Write<uint8_t>(lagComp + 0x194, 0); clearedLag = true; }
+        if (Mem::Read<uint64_t>(lagComp + 0x184) != 0) { Mem::Write<uint64_t>(lagComp + 0x184, 0); clearedLag = true; }
+        if (Mem::Read<uint64_t>(lagComp + 0x18C) != 0) { Mem::Write<uint64_t>(lagComp + 0x18C, 0); clearedLag = true; }
+        if (clearedLag) {
+            HookLog::Record(HookLog::HookId::Ue4Zero, true, "LagComp", "zeroed discrepancy");
+        }
     }
 
     // 3. WeaponManagerComponent -> CurrentWeapon + all equipped weapon slots
