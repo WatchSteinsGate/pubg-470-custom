@@ -23,6 +23,7 @@ uintptr_t FindObject(const char* fullName);
 void ProcessEvent(uintptr_t obj, uintptr_t func, void* params);
 
 // True while a cached UFunction still carries the UFunction class vtable (not freed/reused).
+bool IsLiveUObject(uintptr_t obj);
 bool IsLiveUFunction(uintptr_t fn);
 
 // Chunked vtable guard install (call from the frame loop): drops blocked report/evidence UFunctions.
@@ -47,7 +48,7 @@ float GetGrenadeRemainingTime(uintptr_t actor);
 bool LineOfSightTo(uintptr_t pc, uintptr_t targetActor);
 bool IsLocallyControlled(uintptr_t pawn);
 uintptr_t GetPawnController(uintptr_t pawn);
-bool IsSameTeamWithLocal(uintptr_t character);
+bool IsSameTeamWithLocal(uintptr_t character, uintptr_t localPawn = 0);
 int32_t GetCharacterTeamID(uintptr_t character);
 int32_t GetCharacterCampID(uintptr_t character);
 bool GetActorVelocity(uintptr_t actor, float outVel[3]);

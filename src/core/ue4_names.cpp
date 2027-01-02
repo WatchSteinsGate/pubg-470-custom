@@ -22,12 +22,30 @@ static std::unordered_map<uintptr_t, std::string> g_classChainCache;
 static std::unordered_map<std::string, uint64_t> g_fnameCache;
 static uintptr_t g_uFunctionVtable = 0;
 
+// Verifies via GUObjectArray that obj is still the active object at InternalIndex and not PendingKill/Unreachable.
+bool IsLiveUObject(uintptr_t obj) {
+    if (!Mem::IsValidPtr(obj)) return false;
+    int32_t idx = Mem::Read<int32_t>(obj + 0xC);
+    if (idx < 0) return false;
+    uintptr_t base = UE4::GetGameBase();
+    if (!base) return false;
+    uintptr_t objArrayPtr = base + Offsets::GUObjectArray;
+    uintptr_t objects = Mem::Read<uintptr_t>(objArrayPtr + 0x10);
+    int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
+    if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000 || idx >= count) return false;
+    uintptr_t item = objects + static_cast<uintptr_t>(idx) * 0x18;
+    if (Mem::Read<uintptr_t>(item) != obj) return false;
+    uint32_t itemFlags = Mem::Read<uint32_t>(item + 0x8);
+    if ((itemFlags & 0x38000000u) != 0) return false;
+    return Mem::IsValidPtr(Mem::Read<uintptr_t>(obj + Offsets::UObject_ClassPrivate)) &&
+           Mem::IsValidPtr(Mem::Read<uintptr_t>(obj));
+}
+
 // All UFunction instances share the UFunction class vtable. If a cached UFunction was
 // freed/reused (map change, package unload) its first word no longer matches, so skip it.
 bool IsLiveUFunction(uintptr_t fn) {
-    if (!Mem::IsValidPtr(fn)) return false;
+    if (!IsLiveUObject(fn)) return false;
     uintptr_t vt = Mem::Read<uintptr_t>(fn);
-    if (!Mem::IsValidPtr(vt)) return false;
     if (g_uFunctionVtable == 0) {
         // Only lock the UFunction class vtable from an object that really is a UFunction
         // (a stale pointer to freed memory must not poison it for the rest of the session).
@@ -399,7 +417,7 @@ void InstallProcessEventGuard() {
 
     for (int32_t i = s_cursor; i < end; ++i) {
         uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
-        if (!Mem::IsValidPtr(obj)) continue;
+        if (!IsLiveUObject(obj)) continue;
         uintptr_t cls = Mem::Read<uintptr_t>(obj + Offsets::UObject_ClassPrivate);
         if (!Mem::IsValidPtr(cls)) continue;
         if (s_skipClasses.find(cls) != s_skipClasses.end()) continue;
@@ -455,8 +473,7 @@ void InstallProcessEventGuard() {
 }
 
 void ProcessEvent(uintptr_t obj, uintptr_t func, void* params) {
-    if (!Mem::IsValidPtr(obj) || !Mem::IsValidPtr(func)) return;
-    if (!IsLiveUFunction(func)) return;
+    if (!IsLiveUObject(obj) || !IsLiveUFunction(func)) return;
     if (IsBlockedReportFunction(func)) return;
     uintptr_t vtable = Mem::Read<uintptr_t>(obj);
     if (!Mem::IsValidPtr(vtable)) return;
@@ -758,14 +775,23 @@ uintptr_t GetPawnController(uintptr_t pawn) {
     return ret;
 }
 
-bool IsSameTeamWithLocal(uintptr_t character) {
-    if (!Mem::IsValidPtr(character)) return false;
-    static uintptr_t s_fn = 0;
-    if (!s_fn || !IsLiveUFunction(s_fn)) s_fn = GetCachedFunction("Function ShadowTrackerExtra.STExtraBaseCharacter.IsSameTeamWithLocal");
-    if (!s_fn) return false;
-    uint8_t ret[16]{};
-    ProcessEvent(character, s_fn, ret);
-    return (ret[0] & 1) != 0;
+bool IsSameTeamWithLocal(uintptr_t character, uintptr_t localPawn) {
+    if (!IsLiveUObject(character)) return false;
+    if (!Mem::IsValidPtr(localPawn)) {
+        uintptr_t world = UE4::GetGWorld();
+        localPawn = world ? UE4::GetLocalPawn(world) : 0;
+    }
+    if (!IsLiveUObject(localPawn)) return false;
+    if (character == localPawn) return true;
+    // Matches ShadowTrackerExtra STExtraBaseCharacter::IsSameTeamWithLocal (0x1030f0ab4)
+    // via Mem::SafeRead so concurrent GameThread actor/pawn teardown cannot SIGSEGV Thread 0.
+    uintptr_t localInfo = Mem::Read<uintptr_t>(localPawn + 0x2558);
+    uintptr_t charInfo = Mem::Read<uintptr_t>(character + 0x2558);
+    if (!Mem::IsValidPtr(localInfo) || !Mem::IsValidPtr(charInfo)) return false;
+    int32_t charId = Mem::Read<int32_t>(charInfo + 0x700);
+    if (charId < 0) return false;
+    int32_t localId = Mem::Read<int32_t>(localInfo + 0x700);
+    return charId == localId;
 }
 
 int32_t GetCharacterTeamID(uintptr_t character) {

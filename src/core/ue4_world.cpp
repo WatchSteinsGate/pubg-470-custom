@@ -26,12 +26,12 @@ uintptr_t GetGameBase() {
 }
 
 static uintptr_t ResolveWorldFromProxy(uintptr_t obj) {
-    if (!Mem::IsValidPtr(obj)) return 0;
+    if (!UE4Names::IsLiveUObject(obj)) return 0;
     if (!UE4Names::IsActorA(obj, "Engine")) return 0;
     uintptr_t proxy = Mem::Read<uintptr_t>(obj + 0x810);
     if (!Mem::IsValidPtr(proxy)) return 0;
     uintptr_t world = Mem::Read<uintptr_t>(proxy + Offsets::UWorldProxy_World);
-    return Mem::IsValidPtr(world) ? world : 0;
+    return UE4Names::IsLiveUObject(world) ? world : 0;
 }
 
 uintptr_t GetGWorld() {
@@ -46,14 +46,14 @@ uintptr_t GetGWorld() {
     if (g_worldProxyIdx >= 0 && g_worldProxyIdx < count) {
         uintptr_t cachedObj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(g_worldProxyIdx) * 0x18);
         uintptr_t w = ResolveWorldFromProxy(cachedObj);
-        if (w && Mem::IsValidPtr(Mem::Read<uintptr_t>(w + Offsets::UWorld_PersistentLevel))) return w;
+        if (w && UE4Names::IsLiveUObject(Mem::Read<uintptr_t>(w + Offsets::UWorld_PersistentLevel))) return w;
         g_worldProxyIdx = -1;
     }
 
     for (int32_t i = 0; i < count; ++i) {
         uintptr_t obj = Mem::Read<uintptr_t>(objects + static_cast<uintptr_t>(i) * 0x18);
         uintptr_t w = ResolveWorldFromProxy(obj);
-        if (w && Mem::IsValidPtr(Mem::Read<uintptr_t>(w + Offsets::UWorld_PersistentLevel))) {
+        if (w && UE4Names::IsLiveUObject(Mem::Read<uintptr_t>(w + Offsets::UWorld_PersistentLevel))) {
             g_worldProxyIdx = i;
             return w;
         }
@@ -62,7 +62,7 @@ uintptr_t GetGWorld() {
 }
 
 uintptr_t GetLocalPlayerController(uintptr_t world) {
-    if (!Mem::IsValidPtr(world)) return 0;
+    if (!UE4Names::IsLiveUObject(world)) return 0;
     // 1) Try standard UObject::GetFullName cache + Offset 0x30 (APlayerController::PlayerCameraManager? No, PlayerController::AcknowledgedPawn/Character)
     //Wait: check direct world -> NetDriver -> ServerConnection -> PlayerController
     uintptr_t netDriver = Mem::Read<uintptr_t>(world + Offsets::UWorld_NetDriver);
@@ -70,7 +70,7 @@ uintptr_t GetLocalPlayerController(uintptr_t world) {
     uintptr_t conn = Mem::Read<uintptr_t>(netDriver + Offsets::UNetDriver_ServerConnection);
     if (!Mem::IsValidPtr(conn)) return 0;
     uintptr_t pc = Mem::Read<uintptr_t>(conn + Offsets::UNetConnection_PlayerController);
-    return Mem::IsValidPtr(pc) ? pc : 0;
+    return UE4Names::IsLiveUObject(pc) ? pc : 0;
 }
 
 uintptr_t GetLocalPawn(uintptr_t world) {
@@ -83,7 +83,7 @@ uintptr_t GetLocalPawn(uintptr_t world) {
     if (fnGetPawn) {
         uintptr_t pawnRet = 0;
         UE4Names::ProcessEvent(pc, fnGetPawn, &pawnRet);
-        if (Mem::IsValidPtr(pawnRet) &&
+        if (UE4Names::IsLiveUObject(pawnRet) &&
             Mem::IsValidPtr(Mem::Read<uintptr_t>(pawnRet + Offsets::Actor_RootComponent)) &&
             UE4Names::IsActorA(pawnRet, "STExtraBaseCharacter")) {
             return pawnRet;
@@ -94,7 +94,7 @@ uintptr_t GetLocalPawn(uintptr_t world) {
     const uintptr_t pawnOffsets[] = { 0x4F8, 0x500, 0x508, 0x510, 0x518, 0x520, 0x4E8, 0x4F0, 0x2460 };
     for (uintptr_t off : pawnOffsets) {
         uintptr_t pawn = Mem::Read<uintptr_t>(pc + off);
-        if (Mem::IsValidPtr(pawn) &&
+        if (UE4Names::IsLiveUObject(pawn) &&
             Mem::IsValidPtr(Mem::Read<uintptr_t>(pawn + Offsets::Actor_RootComponent)) &&
             UE4Names::IsActorA(pawn, "STExtraBaseCharacter")) {
             return pawn;
@@ -104,7 +104,7 @@ uintptr_t GetLocalPawn(uintptr_t world) {
     // 3) PlayerCameraManager -> ViewTarget.Target
     uintptr_t camMgr = Mem::Read<uintptr_t>(pc + Offsets::PC_PlayerCameraManager);
     uintptr_t camTarget = Mem::IsValidPtr(camMgr) ? Mem::Read<uintptr_t>(camMgr + 0x4D8) : 0;
-    if (Mem::IsValidPtr(camTarget) && UE4Names::IsActorA(camTarget, "STExtraBaseCharacter")) {
+    if (UE4Names::IsLiveUObject(camTarget) && UE4Names::IsActorA(camTarget, "STExtraBaseCharacter")) {
         return camTarget;
     }
 
@@ -122,7 +122,7 @@ uintptr_t GetLocalPawn(uintptr_t world) {
     float bestNearDist = 5.5f;
 
     for (uintptr_t a : actors) {
-        if (!Mem::IsValidPtr(a) || !Mem::IsValidPtr(Mem::Read<uintptr_t>(a + Offsets::Actor_RootComponent))) continue;
+        if (!UE4Names::IsLiveUObject(a) || !Mem::IsValidPtr(Mem::Read<uintptr_t>(a + Offsets::Actor_RootComponent))) continue;
         if (!UE4Names::IsActorA(a, "STExtraPlayerCharacter")) continue;
         if (Mem::Read<uintptr_t>(a + 0x4E8) == pc) return a;
         float wp[3]{};
@@ -418,6 +418,7 @@ static int8_t ReadVehicleHealthState(uintptr_t actor) {
 
 static void RefreshVehicleTelemetry(WorldObjectSnapshot& obj, uint32_t frameTick) {
     if (!Config::Get().item.vehTelemetry) return;
+    if (!UE4Names::IsLiveUObject(obj.actor)) return;
     auto& c = g_vehTelemetry[obj.actor];
     uint32_t nowTick = frameTick ? frameTick : 1u;
     if (c.tick == 0 || (nowTick - c.tick) >= 10u) {
@@ -727,15 +728,22 @@ bool CollectWorld(
     g_damageEvents.clear();
 
     uintptr_t world = GetGWorld();
-    if (!world) return false;
+    if (!UE4Names::IsLiveUObject(world)) {
+        g_cachedWorldObjs.clear();
+        return false;
+    }
     uintptr_t pc = GetLocalPlayerController(world);
-    if (!pc) return false;
+    if (!UE4Names::IsLiveUObject(pc)) {
+        g_cachedWorldObjs.clear();
+        return false;
+    }
     FMinimalViewInfo pov{};
     if (!GetCameraPOV(pc, pov)) return false;
     outPov = pov;
 
     const auto& cfg = Config::Get();
     uintptr_t localPawn = GetLocalPawn(world);
+    if (localPawn && !UE4Names::IsLiveUObject(localPawn)) localPawn = 0;
     int32_t localTeam = localPawn ? Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID) : Mem::Read<int32_t>(pc + Offsets::PC_TeamOrID);
     int32_t localCamp = localPawn ? Mem::Read<int32_t>(localPawn + Offsets::Char_TeamID2) : -1;
     if (localPawn && localTeam <= 0) {
@@ -747,6 +755,7 @@ bool CollectWorld(
     }
     uintptr_t level = Mem::Read<uintptr_t>(world + Offsets::UWorld_PersistentLevel);
     if (level != g_lastLevel) {
+        g_clsTypeCache.clear();
         g_cachedWorldObjs.clear();
         g_grenadeFuseMax.clear();
         g_teamCache.clear();
@@ -785,6 +794,7 @@ bool CollectWorld(
     for (uintptr_t actor : actors) {
         if (!Mem::IsValidPtr(actor) || actor == localPawn) continue;
         if (Mem::Read<uint16_t>(actor + Offsets::Actor_bHiddenFlags) & 1) continue;
+        if (!UE4Names::IsLiveUObject(actor)) continue;
 
         CachedActorType ctype = ClassifyActor(actor);
         if (ctype == CA_PLAYER) {
@@ -811,6 +821,7 @@ bool CollectWorld(
                 continue;
             }
             // Smart self-exclude: authoritative UE4 Pawn ownership checks (never hides nearby enemies)
+            if (Mem::Read<uintptr_t>(actor + 0x4E8) == pc) continue;
             if (UE4Names::IsLocallyControlled(actor)) continue;
             if (UE4Names::GetPawnController(actor) == pc) continue;
             float wp[3]{};
@@ -830,7 +841,7 @@ bool CollectWorld(
                 tc.tick = frameTick ? frameTick : 1;
                 tc.teamId = (team > 0) ? team : UE4Names::GetCharacterTeamID(actor);
                 tc.campId = (camp > 0) ? camp : UE4Names::GetCharacterCampID(actor);
-                tc.sameLocal = UE4Names::IsSameTeamWithLocal(actor);
+                tc.sameLocal = UE4Names::IsSameTeamWithLocal(actor, localPawn);
             }
             if (team <= 0) team = tc.teamId;
             if (camp <= 0) camp = tc.campId;
@@ -966,9 +977,10 @@ bool CollectWorld(
             }
 
             bool actorOk = WorldToScreen(snap.worldPos, pov, screenW, screenH, snap.screenFeet);
+            bool hasMesh = Mem::IsValidPtr(Mem::Read<uintptr_t>(actor + Offsets::Character_Mesh));
             FVector headWorld = { snap.worldPos.X, snap.worldPos.Y, snap.worldPos.Z + 80.0f };
             float headVec[3]{};
-            if (UE4Names::GetBoneWorldPos(actor, "Head", headVec)) {
+            if (hasMesh && UE4Names::GetBoneWorldPos(actor, "Head", headVec)) {
                 FVector cand = { headVec[0], headVec[1], headVec[2] };
                 // Reject stale/uninitialized LOD-culled far bones (> 3.5m from actor root)
                 if (cand.DistToMeters(snap.worldPos) < 3.5f) {
@@ -981,7 +993,7 @@ bool CollectWorld(
                 snap.screenHead.Y >= -40.0f && snap.screenHead.Y <= screenH + 40.0f;
             snap.onScreen = inBounds;
 
-            if (needBones && snap.onScreen && snap.distanceMeters <= cfg.player.espDistance) {
+            if (needBones && hasMesh && snap.onScreen && snap.distanceMeters <= cfg.player.espDistance) {
                 int validCnt = 0;
                 // Reuse already-fetched Head bone instead of calling GetBonePos("Head") twice
                 if (headOk) {
