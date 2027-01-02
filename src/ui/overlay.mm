@@ -1805,9 +1805,9 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
         (cfg.antiban.blockSafeReports || cfg.antiban.blockFlowRecords || cfg.antiban.blockRiskyReports)) {
         UE4Names::InstallProcessEventGuard();
     }
-    if (needAntibanZero) {
+    if (needAntibanZero || cfg.antiban.scrubDetailCounters) {
         if (localPawn) {
-            Antiban::TickUE4AntiCheat(world, pc, localPawn);
+            Antiban::TickUE4AntiCheat(world, pc, needAntibanZero ? localPawn : 0);
         } else if (world || pc) {
             Antiban::TickUE4AntiCheat(world, pc, 0);
         }

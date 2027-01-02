@@ -239,8 +239,47 @@ static IMP SafeSwizzleMethod(Class cls, SEL sel, IMP newImp) {
     return orig;
 }
 
-// Preserve AnoSDK writable data tables (0x2AF1E8 enable_ios_aac) and ScreenShot IMPs intact.
-static void PatchAnogsWritableDataTables(uintptr_t /*guardBase*/) {
+static std::atomic<uintptr_t> g_stockAnogsBase{0};
+
+static void ScrubStockAnogsSvcSwitches(uintptr_t anogsBase) {
+    if (!Mem::IsValidPtr(anogsBase)) return;
+    // 0x2d4e68: raw SVC #0x80 syscall bypass mask in 0x106250..0x106680 (open/access/stat/readlink).
+    // 0x2c34d0: raw SVC #0x80 bypass flag in 0x2030c0..0x203150.
+    uint32_t svcMask = 0;
+    if (Mem::SafeRead(anogsBase + 0x2d4e68, &svcMask, sizeof(svcMask)) && svcMask != 0) {
+        Mem::Write<uint32_t>(anogsBase + 0x2d4e68, 0);
+    }
+    uint8_t svcFlag = 0;
+    if (Mem::SafeRead(anogsBase + 0x2c34d0, &svcFlag, sizeof(svcFlag)) && svcFlag != 0) {
+        Mem::Write<uint8_t>(anogsBase + 0x2c34d0, 0);
+    }
+}
+
+// On stock anogs (no __HOOK_DATA / __HOOK_TEXT), verify __DATA spans 0x2d4e68 and zero raw SVC #0x80 switches.
+static void PatchAnogsWritableDataTables(uintptr_t guardBase) {
+    if (!Mem::IsValidPtr(guardBase)) return;
+    const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(guardBase);
+    if (mh64->magic != MH_MAGIC_64 || mh64->ncmds > 64) return;
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
+    bool hasHookData = false;
+    bool hasStockDataSpan = false;
+    for (uint32_t i = 0; i < mh64->ncmds; ++i) {
+        const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
+        if (lc->cmdsize < 8) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
+            if (strcmp(seg->segname, "__HOOK_DATA") == 0) hasHookData = true;
+            if (strcmp(seg->segname, SEG_DATA) == 0 &&
+                seg->vmaddr <= 0x2c34d0 && (seg->vmaddr + seg->vmsize) >= 0x2d4e6C) {
+                hasStockDataSpan = true;
+            }
+        }
+        ptr += lc->cmdsize;
+    }
+    if (!hasHookData && hasStockDataSpan) {
+        g_stockAnogsBase.store(guardBase, std::memory_order_release);
+        ScrubStockAnogsSvcSwitches(guardBase);
+    }
 }
 
 bool ApplySafeAnogsPatches() {
@@ -525,7 +564,6 @@ static void OnDyldImageAdd(const struct mach_header* mh, intptr_t slide) {
         }
         if (!g_skipRebinds) RebindHooksInImage(mh, slide, isAnogs);
         if (strstr(info.dli_fname, "ShadowTrackerExtra") && !strstr(info.dli_fname, ".dylib")) {
-            if (!g_skipRebinds) RebindShadowAnoSdkInImage(mh, slide);
             if (Blink::IsActive()) {
                 Blink::RebindInImage(mh, slide);
             }
@@ -720,6 +758,9 @@ void ZeroUE4AntiCheat(uintptr_t localPawn) {
 // UE4 ProcessEvent vtable hooks removed (matches PxExtObjc)
 
 void TickUE4AntiCheat(uintptr_t /*world*/, uintptr_t localPC, uintptr_t localPawn) {
+    if (uintptr_t stockAnogs = g_stockAnogsBase.load(std::memory_order_acquire)) {
+        ScrubStockAnogsSvcSwitches(stockAnogs);
+    }
     if (localPawn) {
         ZeroUE4AntiCheat(localPawn);
     }

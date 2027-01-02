@@ -846,107 +846,56 @@ static BOOL HookClassAddMethod(Class cls, SEL name, IMP imp, const char* types) 
                                    : class_addMethod(cls, name, imp, types);
 }
 
+static void* LookupHookForBareSymbol(const char* bare, bool includeAnogsOnly) {
+    if (!bare) return nullptr;
+    if (strcmp(bare, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
+    if (strcmp(bare, "_dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
+    if (strcmp(bare, "_dyld_get_image_header") == 0) return reinterpret_cast<void*>(&HookDyldGetImageHeader);
+    if (strcmp(bare, "_dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
+    if (strcmp(bare, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
+    if (strcmp(bare, "dlopen") == 0) return reinterpret_cast<void*>(&HookDlopen);
+    if (strcmp(bare, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
+    if (strcmp(bare, "proc_regionfilename") == 0) return reinterpret_cast<void*>(&HookProcRegionFilename);
+    if (strcmp(bare, "vm_region_64") == 0) return reinterpret_cast<void*>(&HookVmRegion64);
+    if (strcmp(bare, "vm_region_recurse_64") == 0) return reinterpret_cast<void*>(&HookVmRegionRecurse64);
+    if (strcmp(bare, "mach_vm_region_recurse") == 0) return reinterpret_cast<void*>(&HookMachVmRegionRecurse);
+    if (strcmp(bare, "task_info") == 0) return reinterpret_cast<void*>(&HookTaskInfo);
+    if (strcmp(bare, "sysctl") == 0) return reinterpret_cast<void*>(&HookSysctl);
+    if (strcmp(bare, "sysctlbyname") == 0) return reinterpret_cast<void*>(&HookSysctlByName);
+    if (strcmp(bare, "uname") == 0) return reinterpret_cast<void*>(&HookUname);
+    if (strcmp(bare, "SecItemCopyMatching") == 0) return reinterpret_cast<void*>(&HookSecItemCopyMatching);
+    if (strcmp(bare, "access") == 0) return reinterpret_cast<void*>(&HookAccess);
+    if (strcmp(bare, "getuid") == 0) return reinterpret_cast<void*>(&HookGetUid);
+    if (strcmp(bare, "mach_timebase_info") == 0) return reinterpret_cast<void*>(&HookMachTimebaseInfo);
+    if (strcmp(bare, "gmtime") == 0) return reinterpret_cast<void*>(&HookGmtime);
+    if (strcmp(bare, "method_getImplementation") == 0) return reinterpret_cast<void*>(&HookMethodGetImplementation);
+    if (strcmp(bare, "class_getMethodImplementation") == 0) return reinterpret_cast<void*>(&HookClassGetMethodImplementation);
+    if (includeAnogsOnly) {
+        if (strcmp(bare, "open") == 0) return reinterpret_cast<void*>(&HookOpen);
+        if (strcmp(bare, "openat") == 0) return reinterpret_cast<void*>(&HookOpenAt);
+        if (strcmp(bare, "fopen") == 0) return reinterpret_cast<void*>(&HookFopen);
+        if (strcmp(bare, "stat") == 0) return reinterpret_cast<void*>(&HookStat);
+        if (strcmp(bare, "lstat") == 0) return reinterpret_cast<void*>(&HookLstat);
+        if (strcmp(bare, "statfs") == 0) return reinterpret_cast<void*>(&HookStatfs);
+        if (strcmp(bare, "readlink") == 0) return reinterpret_cast<void*>(&HookReadlink);
+        if (strcmp(bare, "opendir") == 0) return reinterpret_cast<void*>(&HookOpendir);
+        if (strcmp(bare, "readdir") == 0) return reinterpret_cast<void*>(&HookReaddir);
+        if (strcmp(bare, "syscall") == 0) return reinterpret_cast<void*>(&HookSyscall);
+        if (strcmp(bare, "method_setImplementation") == 0) return reinterpret_cast<void*>(&HookMethodSetImplementation);
+        if (strcmp(bare, "class_replaceMethod") == 0) return reinterpret_cast<void*>(&HookClassReplaceMethod);
+        if (strcmp(bare, "class_addMethod") == 0) return reinterpret_cast<void*>(&HookClassAddMethod);
+    }
+    return nullptr;
+}
+
 static void* HookDlsym(void* handle, const char* symbol) {
     if (symbol) {
-        if (strcmp(symbol, "_dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
-        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) {
-            return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
+        const bool fromAnogs = IsCallerInAnogs(__builtin_return_address(0));
+        if (void* hook = LookupHookForBareSymbol(symbol, fromAnogs)) {
+            return hook;
         }
-        if (strcmp(symbol, "_dyld_get_image_header") == 0) {
-            return reinterpret_cast<void*>(&HookDyldGetImageHeader);
-        }
-        if (strcmp(symbol, "dladdr") == 0) {
-            return reinterpret_cast<void*>(&HookDladdr);
-        }
-        if (strcmp(symbol, "_dyld_image_count") == 0) {
-            return reinterpret_cast<void*>(&HookDyldImageCount);
-        }
-        if (strcmp(symbol, "method_getImplementation") == 0) {
-            return reinterpret_cast<void*>(&HookMethodGetImplementation);
-        }
-        if (strcmp(symbol, "class_getMethodImplementation") == 0) {
-            return reinterpret_cast<void*>(&HookClassGetMethodImplementation);
-        }
-        if (strcmp(symbol, "dlopen") == 0) return reinterpret_cast<void*>(&HookDlopen);
-        if (strcmp(symbol, "proc_regionfilename") == 0) return reinterpret_cast<void*>(&HookProcRegionFilename);
-        if (strcmp(symbol, "vm_region_64") == 0) return reinterpret_cast<void*>(&HookVmRegion64);
-        if (strcmp(symbol, "vm_region_recurse_64") == 0) return reinterpret_cast<void*>(&HookVmRegionRecurse64);
-        if (strcmp(symbol, "mach_vm_region_recurse") == 0) return reinterpret_cast<void*>(&HookMachVmRegionRecurse);
-        if (strcmp(symbol, "task_info") == 0) return reinterpret_cast<void*>(&HookTaskInfo);
-        if (strcmp(symbol, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
     }
     return g_orig_dlsym ? g_orig_dlsym(handle, symbol) : dlsym(handle, symbol);
-}
-
-static uintptr_t g_orig_shadow_anosdk_ioctl = 0;
-static uintptr_t g_orig_shadow_anosdk_ioctl_old = 0;
-static uintptr_t g_orig_shadow_anosdk_get_report = 0;
-static uintptr_t g_orig_shadow_anosdk_get_report2 = 0;
-
-static void ScrubAnoBuffer(char* buf, size_t len) {
-    if (!Mem::IsValidPtr(reinterpret_cast<uintptr_t>(buf)) || len < 4 || len > 0x10000) return;
-    static const char* kScrub[] = {
-        "CoreAudioKitSupport", "PxExtObjc", "CustomCheat", "substrate",
-        "CydiaSubstrate", "MobileSubstrate", "libhooker", "ellekit",
-        "substitute", "frida", "Dobby", "AnogsHooks", "Service15we",
-        "Support7ha", "Utility8z53", "Utilityyrq",
-        "jailbreak", "jailbroken", "Cydia", "Sileo", "Zebra", "jbroot", "/var/jb",
-        "libsubstrate", "FlyJB", "Choicy", "Liberty", "SSLKillSwitch",
-        "Dopamine", "Taurine", "palera1n", "checkra1n", "unc0ver",
-        "rootless", "rootful",
-        ".z_idfv", "z_idfv", "UISceneOverlayHostView", "SecureOverlayField",
-        "CADisplayTouchObserver", "identifierForVendor", "advertisingIdentifier"
-    };
-    for (const char* s : kScrub) {
-        size_t nlen = strlen(s);
-        if (nlen == 0 || nlen > len) continue;
-        for (size_t i = 0; i <= len - nlen; ++i) {
-            bool match = true;
-            for (size_t j = 0; j < nlen; ++j) {
-                if (std::tolower(static_cast<unsigned char>(buf[i + j])) !=
-                    std::tolower(static_cast<unsigned char>(s[j]))) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                memset(buf + i, ' ', nlen);
-            }
-        }
-    }
-}
-
-// New AnoSDKIoctl (anogs export 0xFF46C -> 0x2C31C) is 2-arg (cmd, data) -> heap ptr.
-// Forward only: the old 5-arg signature here read stale x2/x3/x4 and double-called orig.
-static void* HookShadowAnoSDKIoctl(uint32_t cmd, void* data) {
-    if (!g_orig_shadow_anosdk_ioctl) return nullptr;
-    using Fn = void*(*)(uint32_t, void*);
-    return reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl)(cmd, data);
-}
-
-// Forward AnoSDKIoctlOld cleanly to anogs 0x291A4 (single call).
-// On cmd == 0x12 (device info string report), scrub cheat/jailbreak tokens if valid plaintext.
-static uint64_t HookShadowAnoSDKIoctlOld(uint32_t cmd, uint64_t a1, char* outBuf, size_t outLen, uint64_t a4) {
-    if (!g_orig_shadow_anosdk_ioctl_old) return 0;
-    using Fn = uint64_t(*)(uint32_t, uint64_t, char*, size_t, uint64_t);
-    uint64_t ret = reinterpret_cast<Fn>(g_orig_shadow_anosdk_ioctl_old)(cmd, a1, outBuf, outLen, a4);
-    if (cmd == 0x12 && Mem::IsValidPtr(reinterpret_cast<uintptr_t>(outBuf)) &&
-        outLen >= 4 && outLen <= 0x10000) {
-        ScrubAnoBuffer(outBuf, outLen);
-    }
-    return ret;
-}
-
-static void* HookShadowAnoSDKGetReportData() {
-    if (!g_orig_shadow_anosdk_get_report) return nullptr;
-    using Fn = void*(*)();
-    return reinterpret_cast<Fn>(g_orig_shadow_anosdk_get_report)();
-}
-
-static void* HookShadowAnoSDKGetReportData2(void* a0, void* a1, void* a2) {
-    if (!g_orig_shadow_anosdk_get_report2) return nullptr;
-    using Fn = void*(*)(void*, void*, void*);
-    return reinterpret_cast<Fn>(g_orig_shadow_anosdk_get_report2)(a0, a1, a2);
 }
 
 // Minimal Mach-O lazy/non-lazy symbol pointer rebinding (fishhook-style) on a single image
@@ -1083,100 +1032,6 @@ static bool IsTargetAppImage(const char* name) {
            strstr(name, "ShadowTrackerExtra") != nullptr;
 }
 
-void RebindShadowAnoSdkInImage(const struct mach_header* mh, intptr_t slide) {
-    if (!mh || mh->magic != MH_MAGIC_64) return;
-    const auto* mh64 = reinterpret_cast<const struct mach_header_64*>(mh);
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(mh64 + 1);
-
-    const struct symtab_command* symtab = nullptr;
-    const struct dysymtab_command* dysymtab = nullptr;
-    const struct segment_command_64* linkedit = nullptr;
-    const struct segment_command_64* dataSegs[6] = {};
-    size_t nDataSegs = 0;
-
-    for (uint32_t i = 0; i < mh64->ncmds; ++i) {
-        const auto* lc = reinterpret_cast<const struct load_command*>(ptr);
-        if (lc->cmd == LC_SYMTAB) {
-            symtab = reinterpret_cast<const struct symtab_command*>(lc);
-        } else if (lc->cmd == LC_DYSYMTAB) {
-            dysymtab = reinterpret_cast<const struct dysymtab_command*>(lc);
-        } else if (lc->cmd == LC_SEGMENT_64) {
-            const auto* seg = reinterpret_cast<const struct segment_command_64*>(lc);
-            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) {
-                linkedit = seg;
-            } else if ((strcmp(seg->segname, SEG_DATA) == 0 ||
-                        strcmp(seg->segname, "__DATA_CONST") == 0 ||
-                        strcmp(seg->segname, "__DATA_DIRTY") == 0) && nDataSegs < 6) {
-                dataSegs[nDataSegs++] = seg;
-            }
-        }
-        ptr += lc->cmdsize;
-    }
-    if (!symtab || !dysymtab || !linkedit || dysymtab->nindirectsyms == 0) return;
-
-    uintptr_t linkeditBase = static_cast<uintptr_t>(slide) + linkedit->vmaddr - linkedit->fileoff;
-    const auto* syms = reinterpret_cast<const struct nlist_64*>(linkeditBase + symtab->symoff);
-    const char* strs = reinterpret_cast<const char*>(linkeditBase + symtab->stroff);
-    const uint32_t* indSyms = reinterpret_cast<const uint32_t*>(linkeditBase + dysymtab->indirectsymoff);
-
-    struct Rebind { const char* name; void* rep; void** orig; };
-    Rebind rebinds[] = {
-        { "AnoSDKIoctl",          reinterpret_cast<void*>(&HookShadowAnoSDKIoctl),        reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl) },
-        { "AnoSDKIoctlOld",       reinterpret_cast<void*>(&HookShadowAnoSDKIoctlOld),     reinterpret_cast<void**>(&g_orig_shadow_anosdk_ioctl_old) },
-        { "AnoSDKGetReportData",  reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData),  reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report) },
-        { "AnoSDKGetReportData2", reinterpret_cast<void*>(&HookShadowAnoSDKGetReportData2), reinterpret_cast<void**>(&g_orig_shadow_anosdk_get_report2) },
-    };
-
-    for (size_t s = 0; s < nDataSegs; ++s) {
-        const auto* seg = dataSegs[s];
-        const bool isConstSeg = (strcmp(seg->segname, "__DATA_CONST") == 0);
-        const auto* sects = reinterpret_cast<const struct section_64*>(seg + 1);
-        for (uint32_t j = 0; j < seg->nsects; ++j) {
-            uint32_t type = sects[j].flags & SECTION_TYPE;
-            if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
-            uint32_t indOff = sects[j].reserved1;
-            size_t cnt = sects[j].size / sizeof(void*);
-            void** table = reinterpret_cast<void**>(static_cast<uintptr_t>(slide) + sects[j].addr);
-            vm_address_t pageStart = reinterpret_cast<vm_address_t>(table) & ~(vm_page_size - 1);
-            vm_address_t pageEnd = (reinterpret_cast<vm_address_t>(table) + sects[j].size + vm_page_size - 1) & ~(vm_page_size - 1);
-            bool unlocked = false;
-            for (size_t k = 0; k < cnt; ++k) {
-                if (indOff + k >= dysymtab->nindirectsyms) break;
-                uint32_t symIdx = indSyms[indOff + k];
-                if (symIdx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) continue;
-                if (symIdx >= symtab->nsyms) continue;
-                const char* symName = strs + syms[symIdx].n_un.n_strx;
-                if (symName[0] != '_') continue;
-                const char* bare = symName + 1;
-                for (const auto& rb : rebinds) {
-                    if (strcmp(bare, rb.name) == 0) {
-                        if (!unlocked) {
-                            if (vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE,
-                                           VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
-                                break;
-                            }
-                            unlocked = true;
-                        }
-                        if (rb.orig && !*rb.orig && table[k] != rb.rep) {
-                            if (type == S_NON_LAZY_SYMBOL_POINTERS) {
-                                *rb.orig = table[k];
-                            } else {
-                                void* resolved = dlsym(RTLD_DEFAULT, bare);
-                                *rb.orig = resolved ? resolved : table[k];
-                            }
-                        }
-                        table[k] = rb.rep;
-                        break;
-                    }
-                }
-            }
-            if (unlocked && isConstSeg) {
-                vm_protect(mach_task_self(), pageStart, pageEnd - pageStart, FALSE, VM_PROT_READ);
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // anogs-only dyld symbol rebinding via LC_DYLD_INFO[_ONLY] bind opcodes.
 // Stock anogs binds the four _dyld_* imports lazily in __la_symbol_ptr and has
@@ -1227,27 +1082,10 @@ static void SkipDyldSleb(const uint8_t*& p, const uint8_t* end) {
     }
 }
 
-static const char* StripUnderscores(const char* s) {
-    while (s && *s == '_') ++s;
-    return s;
-}
-
 static void* DyldHookForSymbol(const char* sym) {
-    const char* bare = StripUnderscores(sym);
-    if (!bare) return nullptr;
-    if (strcmp(bare, "dyld_get_image_name") == 0) return reinterpret_cast<void*>(&HookDyldGetImageName);
-    if (strcmp(bare, "dyld_get_image_header") == 0) return reinterpret_cast<void*>(&HookDyldGetImageHeader);
-    if (strcmp(bare, "dyld_get_image_vmaddr_slide") == 0) return reinterpret_cast<void*>(&HookDyldGetImageVmaddrSlide);
-    if (strcmp(bare, "dyld_image_count") == 0) return reinterpret_cast<void*>(&HookDyldImageCount);
-    if (strcmp(bare, "vm_region_64") == 0) return reinterpret_cast<void*>(&HookVmRegion64);
-    if (strcmp(bare, "vm_region_recurse_64") == 0) return reinterpret_cast<void*>(&HookVmRegionRecurse64);
-    if (strcmp(bare, "mach_vm_region_recurse") == 0) return reinterpret_cast<void*>(&HookMachVmRegionRecurse);
-    if (strcmp(bare, "task_info") == 0) return reinterpret_cast<void*>(&HookTaskInfo);
-    if (strcmp(bare, "dlopen") == 0) return reinterpret_cast<void*>(&HookDlopen);
-    if (strcmp(bare, "dladdr") == 0) return reinterpret_cast<void*>(&HookDladdr);
-    if (strcmp(bare, "dlsym") == 0) return reinterpret_cast<void*>(&HookDlsym);
-    if (strcmp(bare, "proc_regionfilename") == 0) return reinterpret_cast<void*>(&HookProcRegionFilename);
-    return nullptr;
+    if (!sym) return nullptr;
+    const char* bare = (sym[0] == '_') ? (sym + 1) : sym;
+    return LookupHookForBareSymbol(bare, true);
 }
 
 static void RebindDyldBindTable(const uint8_t* table, size_t size,
