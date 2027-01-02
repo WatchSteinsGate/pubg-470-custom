@@ -930,10 +930,22 @@ void TickUE4AntiCheat(uintptr_t /*world*/, uintptr_t localPC, uintptr_t localPaw
     if (uintptr_t stockAnogs = g_stockAnogsBase.load(std::memory_order_acquire)) {
         ScrubStockAnogsSvcSwitches(stockAnogs);
     }
+    const auto& ab = Config::Get().antiban;
+    const bool guardOn = ab.blockSafeReports || ab.blockFlowRecords || ab.blockRiskyReports;
+    if (guardOn) {
+        if (localPC) {
+            UE4Names::EnsureObjectProcessEventGuarded(localPC);
+            uintptr_t mgr = Mem::Read<uintptr_t>(localPC + Offsets::PC_AntiCheatManager);
+            if (mgr) UE4Names::EnsureObjectProcessEventGuarded(mgr);
+        }
+        if (localPawn) {
+            UE4Names::EnsureObjectProcessEventGuarded(localPawn);
+        }
+    }
     if (localPawn) {
         ZeroUE4AntiCheat(localPawn);
     }
-    if (Mem::IsValidPtr(localPC) && Config::Get().antiban.scrubDetailCounters) {
+    if (Mem::IsValidPtr(localPC) && ab.scrubDetailCounters) {
         ScrubAntiCheatDetailData(localPC);
     }
 }

@@ -154,13 +154,15 @@ static void ComputeMachOSpan(const struct mach_header* mh, uintptr_t& outStart, 
     }
 }
 
-static void RecordHiddenSpan(const struct mach_header* mh) {
-    uintptr_t start = 0, end = 0;
-    ComputeMachOSpan(mh, start, end);
+static void RecordHiddenSpanRange(uintptr_t start, uintptr_t end) {
     if (!start || end <= start) return;
     for (size_t i = 0; i < kMaxHiddenSpans; ++i) {
         uintptr_t cur = g_hiddenSpans[i].start.load(std::memory_order_acquire);
-        if (cur == start) return;
+        if (cur == start) {
+            uintptr_t curEnd = g_hiddenSpans[i].end.load(std::memory_order_acquire);
+            if (end > curEnd) g_hiddenSpans[i].end.store(end, std::memory_order_release);
+            return;
+        }
         if (cur == 0) {
             uintptr_t expected = 0;
             if (g_hiddenSpans[i].start.compare_exchange_strong(expected, start, std::memory_order_acq_rel)) {
@@ -169,6 +171,12 @@ static void RecordHiddenSpan(const struct mach_header* mh) {
             }
         }
     }
+}
+
+static void RecordHiddenSpan(const struct mach_header* mh) {
+    uintptr_t start = 0, end = 0;
+    ComputeMachOSpan(mh, start, end);
+    RecordHiddenSpanRange(start, end);
 }
 
 static bool IsHiddenAddress(uintptr_t addr) {
@@ -636,6 +644,15 @@ static struct tm* HookGmtime(const time_t* timer) {
     return g_orig_gmtime ? g_orig_gmtime(timer) : nullptr;
 }
 
+static int (*ResolveOrigProcRegionFilename())(int, uint64_t, void*, uint32_t) {
+    if (!g_orig_proc_regionfilename) {
+        g_orig_proc_regionfilename = reinterpret_cast<int(*)(int, uint64_t, void*, uint32_t)>(
+            g_orig_dlsym ? g_orig_dlsym(RTLD_DEFAULT, "proc_regionfilename")
+                         : dlsym(RTLD_DEFAULT, "proc_regionfilename"));
+    }
+    return g_orig_proc_regionfilename;
+}
+
 static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bufsize) {
     RecordSelfSpanOnce();
     if (buf && bufsize > 0 && IsHiddenAddress(static_cast<uintptr_t>(addr))) {
@@ -648,11 +665,8 @@ static int HookProcRegionFilename(int pid, uint64_t addr, void* buf, uint32_t bu
             return static_cast<int>(slen);
         }
     }
-    if (!g_orig_proc_regionfilename) {
-        g_orig_proc_regionfilename = reinterpret_cast<int(*)(int, uint64_t, void*, uint32_t)>(
-            dlsym(RTLD_DEFAULT, "proc_regionfilename"));
-    }
-    int ret = g_orig_proc_regionfilename ? g_orig_proc_regionfilename(pid, addr, buf, bufsize) : 0;
+    auto origProcReg = ResolveOrigProcRegionFilename();
+    int ret = origProcReg ? origProcReg(pid, addr, buf, bufsize) : 0;
     if (buf && ret > 0 && IsSuspiciousImage(static_cast<const char*>(buf))) {
         const char* spoof = "/usr/lib/libobjc.A.dylib";
         size_t slen = strlen(spoof);
@@ -701,6 +715,33 @@ static kern_return_t HookTaskInfo(task_name_t target_task, task_flavor_t flavor,
     return kr;
 }
 
+static bool IsHiddenRegionAdjacentByPath(uintptr_t regStart, uintptr_t regEnd, uintptr_t& skipEnd) {
+    static constexpr uintptr_t kBoundaryPad = 0x40000;
+    bool nearHidden = false;
+    for (size_t i = 0; i < kMaxHiddenSpans; ++i) {
+        uintptr_t s = g_hiddenSpans[i].start.load(std::memory_order_acquire);
+        if (!s) break;
+        uintptr_t e = g_hiddenSpans[i].end.load(std::memory_order_acquire);
+        uintptr_t lo = (s > kBoundaryPad) ? (s - kBoundaryPad) : 0;
+        uintptr_t hi = (e <= UINTPTR_MAX - kBoundaryPad) ? (e + kBoundaryPad) : UINTPTR_MAX;
+        if (regStart < hi && regEnd > lo) {
+            nearHidden = true;
+            break;
+        }
+    }
+    if (!nearHidden) return false;
+    auto origProcReg = ResolveOrigProcRegionFilename();
+    if (!origProcReg) return false;
+    char pathBuf[512] = {};
+    int len = origProcReg(getpid(), static_cast<uint64_t>(regStart), pathBuf, sizeof(pathBuf));
+    if (len > 0 && IsSuspiciousImage(pathBuf)) {
+        RecordHiddenSpanRange(regStart, regEnd);
+        skipEnd = regEnd;
+        return true;
+    }
+    return false;
+}
+
 template <typename Fn>
 static kern_return_t QueryNextVisibleRegion(vm_map_t target_task, uintptr_t& ioAddr, uint64_t& ioSize,
                                             bool& outSkipped, Fn&& queryStep) {
@@ -719,7 +760,8 @@ static kern_return_t QueryNextVisibleRegion(vm_map_t target_task, uintptr_t& ioA
         uintptr_t regStart = curAddr;
         uintptr_t regEnd = SafeRegionEnd(regStart, curSize);
         uintptr_t skipEnd = 0;
-        if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd)) {
+        if (!OverlapsHiddenSpan(regStart, regEnd, skipEnd) &&
+            !IsHiddenRegionAdjacentByPath(regStart, regEnd, skipEnd)) {
             ioAddr = regStart;
             ioSize = curSize;
             return KERN_SUCCESS;

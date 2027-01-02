@@ -28,6 +28,8 @@ bool IsLiveUFunction(uintptr_t fn);
 
 // Chunked vtable guard install (call from the frame loop): drops blocked report/evidence UFunctions.
 void InstallProcessEventGuard();
+// O(1) immediate vtable guard on a specific live UObject (PC, AntiCheatManager, Pawn) on match entry.
+void EnsureObjectProcessEventGuarded(uintptr_t obj);
 
 // Runtime telemetry for the tiered report/evidence blocklist (proof the guard actually fires).
 struct ReportBlockStats {

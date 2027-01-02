@@ -390,6 +390,49 @@ static vm_prot_t QueryPageProtection(uintptr_t addr) {
     return info.protection ? info.protection : static_cast<vm_prot_t>(VM_PROT_READ);
 }
 
+static bool GuardVtableSlot(uintptr_t vtable, uintptr_t cls) {
+    if (!Mem::IsValidPtr(vtable)) return false;
+    uintptr_t slotAddr = vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t);
+    uintptr_t curFn = Mem::Read<uintptr_t>(slotAddr);
+    if (!Mem::IsValidPtr(curFn)) return false;
+    if (curFn == reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk)) return true;
+
+    size_t guardCount = g_peGuardCount.load(std::memory_order_relaxed);
+    for (size_t k = 0; k < guardCount; ++k) {
+        if (g_peGuards[k].vtable == vtable) return true;
+    }
+    if (guardCount >= kMaxPeGuards) return false;
+
+    vm_address_t pageStart = slotAddr & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+    vm_address_t pageLast = (slotAddr + sizeof(uintptr_t) - 1) & ~(static_cast<vm_address_t>(vm_page_size) - 1);
+    vm_size_t protLen = static_cast<vm_size_t>(pageLast - pageStart) + vm_page_size;
+    vm_prot_t origProt = QueryPageProtection(slotAddr);
+    if (vm_protect(mach_task_self(), pageStart, protLen, FALSE,
+                   VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+        return false;
+    }
+    g_peGuards[guardCount].vtable = vtable;
+    g_peGuards[guardCount].orig = curFn;
+    if (!g_peDefaultOrig) g_peDefaultOrig = curFn;
+    g_peGuardCount.store(guardCount + 1, std::memory_order_release);
+    __atomic_store_n(reinterpret_cast<uintptr_t*>(slotAddr),
+                     reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk), __ATOMIC_RELEASE);
+    vm_protect(mach_task_self(), pageStart, protLen, FALSE, origProt);
+    HookLog::RecordFmt(HookLog::HookId::Ue4Guard, true, "PE_armed", "%zu vtables (%s)",
+                       guardCount + 1, cls ? GetObjectName(cls).c_str() : "direct");
+    return true;
+}
+
+void EnsureObjectProcessEventGuarded(uintptr_t obj) {
+    if (!IsLiveUObject(obj)) return;
+    uintptr_t vtable = Mem::Read<uintptr_t>(obj);
+    if (!Mem::IsValidPtr(vtable)) return;
+    uintptr_t curFn = Mem::Read<uintptr_t>(vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t));
+    if (curFn == reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk)) return;
+    uintptr_t cls = Mem::Read<uintptr_t>(obj + Offsets::UObject_ClassPrivate);
+    GuardVtableSlot(vtable, Mem::IsValidPtr(cls) ? cls : 0);
+}
+
 void InstallProcessEventGuard() {
     uintptr_t base = UE4::GetGameBase();
     if (!base) return;
@@ -398,14 +441,19 @@ void InstallProcessEventGuard() {
     int32_t count = Mem::Read<int32_t>(objArrayPtr + 0x1C);
     if (!Mem::IsValidPtr(objects) || count <= 0 || count > 2000000) return;
 
-    // Two full sweeps cover the class set loaded at injection time; afterwards only re-arm
-    // occasionally so late-loaded classes are still picked up without a permanent per-frame
-    // walk of the whole GUObjectArray.
+    // Two full sweeps cover the class set loaded at injection time; re-sweep on UObject count
+    // bursts (match load/unload) or every ~12s instead of sleeping 60s between matches.
     static int32_t s_cursor = 0;
     static int32_t s_pass = 0;
     static int32_t s_idle = 0;
+    static int32_t s_lastCount = 0;
+    int32_t countDelta = (count > s_lastCount) ? (count - s_lastCount) : (s_lastCount - count);
+    if (s_lastCount > 0 && countDelta > 256) {
+        s_pass = 0; s_cursor = 0; s_idle = 0;
+    }
+    s_lastCount = count;
     if (s_pass >= 2) {
-        if (++s_idle < 900) return;
+        if (++s_idle < 180) return;
         s_idle = 0; s_pass = 0; s_cursor = 0;
     }
     if (s_cursor >= count) { s_cursor = 0; if (++s_pass >= 2) return; }
@@ -422,7 +470,7 @@ void InstallProcessEventGuard() {
         if (!Mem::IsValidPtr(cls)) continue;
         if (s_skipClasses.find(cls) != s_skipClasses.end()) continue;
         // Match the whole superclass chain: report RPCs live on subclasses such as
-        // STExtraPlayerCharacter, whose own class name does not contain "BaseCharacter".
+        // STExtraPlayerCharacter and AntiCheat/LagComp/BulletUpload components.
         const std::string& chain = GetClassHierarchyNames(cls);
         if (chain.find("BaseCharacter") == std::string::npos &&
             chain.find("SecuryInfoComponent") == std::string::npos &&
@@ -430,7 +478,9 @@ void InstallProcessEventGuard() {
             chain.find("TssManager") == std::string::npos &&
             chain.find("PlayerController") == std::string::npos &&
             chain.find("PlayerState") == std::string::npos &&
-            chain.find("AntiCheatManager") == std::string::npos &&
+            chain.find("AntiCheat") == std::string::npos &&
+            chain.find("BulletHitInfoUpload") == std::string::npos &&
+            chain.find("LagCompensation") == std::string::npos &&
             chain.find("Vehicle") == std::string::npos &&
             chain.find("ShootWeapon") == std::string::npos &&
             chain.find("BugReporter") == std::string::npos) {
@@ -438,36 +488,7 @@ void InstallProcessEventGuard() {
             continue;
         }
         uintptr_t vtable = Mem::Read<uintptr_t>(obj);
-        if (!Mem::IsValidPtr(vtable)) continue;
-        uintptr_t slotAddr = vtable + Offsets::UObject_ProcessEvent_VIdx * sizeof(uintptr_t);
-        uintptr_t curFn = Mem::Read<uintptr_t>(slotAddr);
-        if (!Mem::IsValidPtr(curFn)) continue;
-        if (curFn == reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk)) continue;
-
-        size_t guardCount = g_peGuardCount.load(std::memory_order_relaxed);
-        bool seen = false;
-        for (size_t k = 0; k < guardCount; ++k) {
-            if (g_peGuards[k].vtable == vtable) { seen = true; break; }
-        }
-        if (seen || guardCount >= kMaxPeGuards) continue;
-
-        vm_address_t pageStart = slotAddr & ~(static_cast<vm_address_t>(vm_page_size) - 1);
-        vm_address_t pageLast = (slotAddr + sizeof(uintptr_t) - 1) & ~(static_cast<vm_address_t>(vm_page_size) - 1);
-        vm_size_t protLen = static_cast<vm_size_t>(pageLast - pageStart) + vm_page_size;
-        vm_prot_t origProt = QueryPageProtection(slotAddr);
-        if (vm_protect(mach_task_self(), pageStart, protLen, FALSE,
-                       VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
-            continue;
-        }
-        g_peGuards[guardCount].vtable = vtable;
-        g_peGuards[guardCount].orig = curFn;
-        if (!g_peDefaultOrig) g_peDefaultOrig = curFn;
-        g_peGuardCount.store(guardCount + 1, std::memory_order_release);
-        __atomic_store_n(reinterpret_cast<uintptr_t*>(slotAddr),
-                         reinterpret_cast<uintptr_t>(&ProcessEventGuardThunk), __ATOMIC_RELEASE);
-        vm_protect(mach_task_self(), pageStart, protLen, FALSE, origProt);
-        HookLog::RecordFmt(HookLog::HookId::Ue4Guard, true, "PE_armed", "%zu vtables (%s)",
-                           guardCount + 1, GetObjectName(cls).c_str());
+        GuardVtableSlot(vtable, cls);
     }
     s_cursor = end;
 }

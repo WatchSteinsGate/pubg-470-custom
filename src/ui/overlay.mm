@@ -2111,7 +2111,8 @@ static void DrawBoneLink(CGMutablePathRef visPath, CGMutablePathRef occPath, con
     const bool needAntibanZero = cfg.aim.enabled || cfg.custom.enabled || cfg.trigger.enabled ||
                                  cfg.mem.ipadView || cfg.mem.hitX || cfg.mem.smallCrosshair ||
                                  cfg.mem.noWeaponShake || cfg.mem.noRecoil || cfg.mem.fastChute ||
-                                 cfg.backtrack.enabled;
+                                 cfg.backtrack.enabled ||
+                                 Blink::IsActive() || Blink::IsDraining();
     AutoHeal::Tick(world, pc, localPawn);
     if ((_frameTick & 3u) == 0u &&
         (cfg.antiban.blockSafeReports || cfg.antiban.blockFlowRecords || cfg.antiban.blockRiskyReports)) {
