@@ -770,7 +770,7 @@ void TickUE4AntiCheat(uintptr_t /*world*/, uintptr_t localPC, uintptr_t localPaw
     if (localPawn) {
         ZeroUE4AntiCheat(localPawn);
     }
-    if (Mem::IsValidPtr(localPC)) {
+    if (Mem::IsValidPtr(localPC) && Config::Get().antiban.scrubDetailCounters) {
         ScrubAntiCheatDetailData(localPC);
     }
 }
